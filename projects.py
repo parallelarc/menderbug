@@ -1,0 +1,165 @@
+"""Local project policy and read-only access to GitLab."""
+
+import json
+import logging
+import os
+import re
+import subprocess
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
+
+HOST = os.environ.get("GITLAB_HOST", "").lower()
+if HOST and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", HOST):
+    raise ValueError("GITLAB_HOST must be a hostname without a scheme, port or path")
+CONFIG = Path(__file__).with_name("projects.toml")
+DATA = Path.home() / "Library/Application Support/gitlab-review-bot"
+
+
+class Failure(Exception):
+    """Only non-sensitive messages may be logged."""
+
+
+def glab(*args):
+    result = subprocess.run(
+        ["glab", *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=25,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def api(endpoint):
+    args = ("api", "--hostname", HOST, "--method", "GET", f"projects/{endpoint}")
+    for retry in range(2):
+        try:
+            return json.loads(glab(*args))
+        except subprocess.TimeoutExpired:
+            logging.getLogger("review").warning(
+                "GET_TIMEOUT project=%s retry=%d", endpoint.split("/")[0], retry + 1
+            )
+    return json.loads(glab(*args))
+
+
+@dataclass(frozen=True)
+class Policy:
+    path: str
+    listen: bool = True
+    auto_review: bool = False
+    review_mrs: tuple[int, ...] | str = ()
+    publish: bool | tuple[int, ...] | str = False
+
+    def allows(self, iid):
+        return (
+            self.listen
+            and self.auto_review
+            and (self.review_mrs == "all" or int(iid) in self.review_mrs)
+        )
+
+    def publishes(self, iid):
+        return (
+            self.allows(iid)
+            and self.publish != "queue"
+            and bool(self.publish)
+            and (self.publish == "all" or int(iid) in self.publish)
+        )
+
+    def resolve(self):
+        info = api(quote(self.path, safe=""))
+        if info["path_with_namespace"] != self.path or type(info["id"]) is not int:
+            raise Failure("unexpected project identity")
+        return Project(self, info["id"])
+
+
+@dataclass(frozen=True)
+class Project:
+    policy: Policy
+    id: int
+
+    @property
+    def state_file(self):
+        return DATA / f"{self.id}.json"
+
+    def get(self, endpoint):
+        return api(f"{self.id}/merge_requests{endpoint}")
+
+    def pages(self, endpoint):
+        sep = "&" if "?" in endpoint else "?"
+        page = 1
+        while True:
+            rows = self.get(f"{endpoint}{sep}per_page=100&page={page}")
+            if not isinstance(rows, list):
+                raise Failure("unexpected GitLab response")
+            yield from rows
+            if len(rows) < 100:
+                return
+            page += 1
+
+
+def load(path=CONFIG):
+    if not HOST:
+        raise ValueError("Set GITLAB_HOST to your GitLab hostname")
+    with path.open("rb") as f:
+        data = tomllib.load(f)
+    if set(data) != {"projects"} or not isinstance(data["projects"], list):
+        raise ValueError("Expected [[projects]] entries")
+    seen = set()
+    enabled = []
+    for row in data["projects"]:
+        if not isinstance(row, dict):
+            raise TypeError("Expected a project table")
+        for field in ("review_mrs", "publish"):
+            mrs = row.get(field, [] if field == "review_mrs" else False)
+            if mrs == "all" or (
+                field == "publish" and (mrs is False or mrs == "queue")
+            ):
+                continue
+            if (
+                not isinstance(mrs, list)
+                or not all(type(x) is int and x > 0 for x in mrs)
+                or len(set(mrs)) != len(mrs)
+            ):
+                raise ValueError(f'{field} requires unique positive integers or "all"')
+            row[field] = tuple(mrs)
+        try:
+            policy = Policy(**row)
+        except TypeError as exc:
+            raise ValueError("Missing path or unknown project setting") from exc
+        name = policy.path
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(
+                r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name
+            )
+            or name.endswith(".git")
+        ):
+            raise ValueError("Expected namespace/project path")
+        if name.casefold() in seen:
+            raise ValueError(f"Duplicate project {name}")
+        seen.add(name.casefold())
+        if any(type(x) is not bool for x in (policy.listen, policy.auto_review)):
+            raise ValueError(f"{name}: switches must be booleans")
+        if policy.publish and (
+            not policy.auto_review
+            or (
+                policy.publish != "queue"
+                and policy.review_mrs != "all"
+                and (
+                    policy.publish == "all"
+                    or not set(policy.publish).issubset(policy.review_mrs)
+                )
+            )
+        ):
+            raise ValueError(f"{name}: publication must be within the review scope")
+        if policy.auto_review and not policy.review_mrs:
+            raise ValueError(f"{name}: specify review_mrs before enabling review")
+        if policy.listen:
+            enabled.append(policy)
+    if not enabled:
+        raise ValueError("Enable at least one project")
+    return enabled

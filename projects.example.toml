@@ -1,0 +1,8 @@
+# Copy to projects.toml. Start with event logging only.
+[[projects]]
+path = "example-group/example-project"
+listen = true
+auto_review = false
+publish = false
+# To review all MRs, enable auto_review and uncomment the next line.
+# review_mrs = "all"

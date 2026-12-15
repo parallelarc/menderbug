@@ -1,0 +1,166 @@
+"""Build read-only inputs from Git objects, never from the developer's checkout."""
+
+import os
+import posixpath
+import re
+import subprocess
+from pathlib import PurePosixPath
+
+from projects import DATA, HOST, Failure
+
+
+class Snapshot:
+    def __init__(self, project, *commits):
+        self.repo = DATA / "git" / f"{project.id}.git"
+        self.repo.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not (self.repo / "HEAD").exists():
+            self.git("init", "--bare", "-q")
+        missing = []
+        for sha in dict.fromkeys(commits):
+            if not re.fullmatch("[a-f0-9]{40}", sha):
+                raise Failure("invalid commit")
+            if not (self.repo / "refs/snapshots" / sha).exists():
+                missing.append(f"{sha}:refs/snapshots/{sha}")
+        if missing:
+            self.git(
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                "--no-recurse-submodules",
+                f"git@{HOST}:{project.policy.path}.git",
+                *missing,
+            )
+
+    def git(self, *args):
+        return subprocess.run(
+            [
+                "/usr/bin/git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.quotePath=false",
+                *args,
+            ],
+            cwd=self.repo,
+            env={
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12",
+            },
+            check=True,
+            timeout=180,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ).stdout.decode("utf-8", "replace")
+
+    def changes(self, start, head):
+        args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames")
+        paths = self.git(*args, "--name-only", "-z", start, head, "--").split("\0")[:-1]
+        patch = self.git(*args, "--unified=5", start, head, "--")
+        return paths, patch
+
+    def files(self, sha):
+        return set(self.git("ls-tree", "-rz", "--name-only", sha).split("\0")[:-1])
+
+    def read(self, sha, name):
+        mode = self.git("ls-tree", sha, "--", ":(literal)" + name)
+        if not mode.startswith(("100644 ", "100755 ", "120000 ")):
+            return ""
+        text = self.git("cat-file", "blob", f"{sha}:{name}")
+        if mode.startswith("120000 "):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(name), text))
+            if target.startswith(("/", "../")) or not self.git(
+                "ls-tree", sha, "--", ":(literal)" + target
+            ).startswith(("100644 ", "100755 ")):
+                return ""
+            text = self.git("cat-file", "blob", f"{sha}:{target}")
+        return "" if "\0" in text else text
+
+    def context(self, base, head, changed):
+        # Read applicable rules from the target-side base first, including AGENTS.md symlinks.
+        original = self.files(base)
+        tree = self.files(head)
+        docs = {}
+        omitted = []
+        budget = 105000
+
+        def add(sha, name, limit=20000):
+            nonlocal budget
+            key = ("base/" if sha == base else "head/") + name
+            if key in docs:
+                return
+            if budget <= 0:
+                if key not in omitted:
+                    omitted.append(key)
+                return
+            text = self.read(sha, name)
+            if not text:
+                return
+            room = min(limit, budget)
+            if len(text) > room:
+                omitted.append(key)
+                text = text[:room]
+            docs[key] = text
+            budget -= len(text)
+
+        rules = {
+            str(parent / "AGENTS.md")
+            for file in changed
+            for parent in PurePosixPath(file).parents
+        }
+        for name in sorted(rules, key=lambda n: (n.count("/"), n)):
+            if name in original:
+                add(base, name)
+            elif name in tree:
+                add(head, name)
+        links = []
+        for card in sorted(
+            n for n in tree if n.startswith("docs/cards/") and n.endswith(".md")
+        ):
+            body = self.read(head, card)
+            targets = [
+                posixpath.normpath(
+                    posixpath.join(posixpath.dirname(card), ref.split("#")[0])
+                )
+                for ref in re.findall(r"\]\(([^)]+)\)", body)
+                if "://" not in ref
+            ]
+            if (
+                card in changed
+                or set(targets).intersection(changed)
+                or any(
+                    PurePosixPath(file).stem == PurePosixPath(card).stem
+                    for file in changed
+                )
+            ):
+                add(head, card)
+                links.extend(targets)
+        for n in dict.fromkeys(links):
+            if (
+                n in tree
+                and n.endswith((".yaml", ".yml", ".toml"))
+                and n not in changed
+            ):
+                add(head, n, 5000)
+        sources = [
+            n
+            for n in changed
+            if n in tree
+            and n.endswith(
+                (".py", ".ts", ".js", ".go", ".rs", ".yaml", ".yml", ".toml", ".sh")
+            )
+        ]
+        for name in sorted(sources, key=lambda n: not n.endswith(".py")):
+            add(head, name)
+        # Supply configuration and imported modules even when the diff doesn't touch them.
+        for text in list(docs.values()):
+            links.extend(
+                mod.replace(".", "/") + ".py"
+                for mod in re.findall(r"^(?:from|import) ([\w.]+)", text, re.MULTILINE)
+            )
+        for n in dict.fromkeys(links):
+            if n in tree and n.endswith((".py", ".yaml", ".yml", ".md", ".toml")):
+                add(head, n, 10000)
+        return docs, omitted

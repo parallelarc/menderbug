@@ -1,0 +1,190 @@
+"""Run only fixed local checks in disposable containers. Nothing is mounted from the host."""
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import time
+import tomllib
+import uuid
+from pathlib import Path
+
+from projects import Failure
+
+DOCKER = "docker"
+CONFIG = Path(__file__).with_name("checks.toml")
+
+
+def local_checks(pid):
+    if not CONFIG.exists():
+        return None
+    with CONFIG.open("rb") as file:
+        config = tomllib.load(file)
+    item = config.get(str(pid))
+    if item is None:
+        return None
+    if (
+        not isinstance(item, dict)
+        or set(item) != {"use_uv_lock", "commands"}
+        or type(item["use_uv_lock"]) is not bool
+        or not isinstance(item["commands"], list)
+        or not item["commands"]
+        or not all(isinstance(c, str) and c.strip() for c in item["commands"])
+    ):
+        raise ValueError(f"Invalid checks for project {pid}")
+    return item
+
+
+def image_for(repo, pid, sha, use_uv_lock):
+    tag = "local/mr-test-base:1"
+    digest = None
+    if use_uv_lock:
+        digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
+        tag = f"local/mr-test-{pid}:{digest[:16]}"
+    result = subprocess.run(
+        [DOCKER, "image", "inspect", tag], check=False, capture_output=True, timeout=30
+    )
+    if result.returncode:
+        raise Failure(f"无法访问 Docker 或缺少本地镜像 {tag}")
+    info = json.loads(result.stdout)[0]
+    if digest and (info["Config"].get("Labels") or {}).get("lock.sha256") != digest:
+        raise Failure("镜像与依赖锁不匹配")
+    return info["Id"]
+
+
+def execute(image, archive, command, sha):
+    name = "review-" + uuid.uuid4().hex
+    archive.seek(0)
+    start = time.monotonic()
+    # The MR can affect test code, never the docker arguments or commands.
+    cmd = [
+        DOCKER,
+        "run",
+        "--pull=never",
+        "--rm",
+        "-i",
+        "--name",
+        name,
+        "--network=none",
+        "--read-only",
+        "--user=65534:65534",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--cpus=3",
+        "--memory=4g",
+        "--log-driver=none",
+        "--tmpfs=/work:rw,exec,nosuid,nodev,mode=1777,size=1g",
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=1g",
+        image,
+        "sh",
+        "-c",
+        """set -e
+        mkdir /work/repo
+        cd /work/repo
+        mkdir -p /tmp/home
+        git init -q
+        git unpack-objects -q
+        echo "$1" > .git/shallow
+        git reset -q --hard "$1"
+        echo REVIEW_READY
+        set +e
+        timeout -k 8s 600s sh -ec "$2" >/tmp/check.log 2>&1
+        code=$?
+        tail -c 6000 /tmp/check.log
+        exit "$code"
+        """,
+        "check",
+        sha,
+        command,
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            check=False,
+            stdin=archive,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=640,
+        )
+        if not res.stdout.startswith(b"REVIEW_READY\n"):
+            raise Failure(f"容器启动或 Git 检出失败，退出码 {res.returncode}")
+        code = res.returncode
+        tail = (
+            res.stdout.removeprefix(b"REVIEW_READY\n")[-6000:]
+            .decode("utf-8", "replace")
+            .strip()
+        )
+    except subprocess.TimeoutExpired:
+        subprocess.run(
+            [DOCKER, "rm", "-f", name], check=False, capture_output=True, timeout=20
+        )
+        code, tail = 124, "容器运行超时"
+    return {
+        "command": command,
+        "exit": code,
+        "seconds": round(time.monotonic() - start, 1),
+        "output": tail,
+    }
+
+
+def verify(repo, pid, sha):
+    profile = local_checks(pid)
+    if profile is None:
+        return {"status": "未配置测试", "sha": sha}
+    image = image_for(repo, pid, sha, profile["use_uv_lock"])
+    with tempfile.TemporaryFile() as archive:
+        # Include only this commit and its tree. Tests can inspect the actual Git HEAD.
+        objects = repo.git("ls-tree", "-r", "-t", "--format=%(objectname)", sha)
+        root = repo.git("rev-parse", sha + "^{tree}")
+        subprocess.run(
+            ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
+            input=(sha + "\n" + root + objects).encode(),
+            cwd=repo.repo,
+            stdout=archive,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=90,
+        )
+        runs = [execute(image, archive, cmd, sha) for cmd in profile["commands"]]
+    return {
+        "sha": sha,
+        "image": image,
+        "status": "失败" if any(r["exit"] for r in runs) else "通过",
+        "runs": runs,
+    }
+
+
+def evidence(repo, pid, sha, base):
+    head = verify(repo, pid, sha)
+    if head["status"] == "失败" and sha != base:
+        try:
+            head["comparison"] = verify(repo, pid, base)
+        except (Failure, subprocess.SubprocessError, OSError):
+            head["comparison"] = {"status": "基线验证不可用", "sha": base}
+    return head
+
+
+def section(result):
+    lines = ["## Docker 验证", ""]
+    for title, run in [("当前提交", result), ("比较基线", result.get("comparison"))]:
+        if not run:
+            continue
+        lines.append(f"**{title} {run['sha'][:12]} · {run['status']}**")
+        if run.get("image"):
+            lines.append(f"镜像 `{run['image']}`")
+        for step in run.get("runs", []):
+            lines.append(
+                f"- `{step['command']}` · 退出码 {step['exit']} · {step['seconds']} 秒"
+            )
+            if (
+                step["exit"]
+                or "pytest" in step["command"]
+                or "unittest" in step["command"]
+            ):
+                lines.extend(
+                    "    " + x
+                    for x in step["output"].splitlines()[-(8 if step["exit"] else 3) :]
+                )
+        lines.append("")
+    return "\n".join(lines)

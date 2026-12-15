@@ -1,0 +1,4 @@
+# Copy to checks.toml and replace 12345 with the GitLab project ID.
+[12345]
+use_uv_lock = false
+commands = ["python -m unittest discover -s tests"]
