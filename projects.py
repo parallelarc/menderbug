@@ -53,6 +53,7 @@ class Policy:
     auto_review: bool = False
     review_mrs: tuple[int, ...] | str = ()
     publish: bool | tuple[int, ...] | str = False
+    cards_dir: str = "docs/cards"
 
     def allows(self, iid):
         return (
@@ -142,6 +143,20 @@ def load(path=CONFIG):
         if name.casefold() in seen:
             raise ValueError(f"Duplicate project {name}")
         seen.add(name.casefold())
+        directory = policy.cards_dir
+        if (
+            not isinstance(directory, str)
+            or not directory.strip()
+            or "\\" in directory
+            or "\x00" in directory
+            or any(
+                part in ("", ".", "..")
+                for part in directory.removesuffix("/").split("/")
+            )
+        ):
+            raise ValueError(
+                f"{name}: cards_dir must be a repository-relative directory"
+            )
         if any(type(x) is not bool for x in (policy.listen, policy.auto_review)):
             raise ValueError(f"{name}: switches must be booleans")
         if policy.publish and (

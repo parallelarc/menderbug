@@ -11,6 +11,7 @@ from projects import DATA, HOST, Failure
 
 class Snapshot:
     def __init__(self, project, *commits):
+        self.cards_prefix = project.policy.cards_dir.removesuffix("/") + "/"
         self.repo = DATA / "git" / f"{project.id}.git"
         self.repo.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not (self.repo / "HEAD").exists():
@@ -117,7 +118,7 @@ class Snapshot:
                 add(head, name)
         links = []
         for card in sorted(
-            n for n in tree if n.startswith("docs/cards/") and n.endswith(".md")
+            n for n in tree if n.startswith(self.cards_prefix) and n.endswith(".md")
         ):
             body = self.read(head, card)
             targets = [

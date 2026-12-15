@@ -36,7 +36,7 @@ export GITLAB_HOST=gitlab.example.com
 glab auth login --hostname "$GITLAB_HOST"
 ```
 
-编辑 `projects.toml`，把 [示例配置](projects.example.toml) 中的 `path` 换成目标项目路径。每个仓库使用一个独立的 `[[projects]]` 表。保留 `auto_review = false` 和 `publish = false`，然后启动监听器。
+编辑 `projects.toml`，把 [示例配置](projects.example.toml) 中的 `path` 换成目标项目路径。每个仓库使用一个独立的 `[[projects]]` 表。可在表中用 `cards_dir = "docs/guides"` 指定项目说明卡目录，路径相对仓库根目录，默认为 `docs/cards`。保留 `auto_review = false` 和 `publish = false`，然后启动监听器。
 
 ```sh
 .venv/bin/python listener.py --check
@@ -127,7 +127,7 @@ python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
 | 环节 | 行为与排查入口 |
 | --- | --- |
 | [事件监听](listener.py) | 每个项目独立订阅流水线、差异和评论。全项目审查还会定期通过 API 补查版本。评论不会触发重复审查。 |
-| [上下文收集](context.py) | 从 Git 对象读取适用的 `AGENTS.md`、相关源码和 `docs/cards/` 中的关联文档。 |
+| [上下文收集](context.py) | 从 Git 对象读取适用的 `AGENTS.md`、相关源码和 `cards_dir` 中的关联文档。 |
 | [版本比较](review.py) | 首次比较合并基准与头提交，后续与上次审查版本比较。合并基准变化时重新全量审查。 |
 | [测试验证](checks.py) | 检查 Docker 镜像和锁摘要，再执行已配置的检查。完整报告保存在 `reports/`。 |
 | [汇总](notes.py) 与 [发布](publish.py) | 按问题编号和 Bot 身份识别讨论。旧问题未被提及、文件移动或测试通过都不足以证明修复。 |
@@ -135,5 +135,7 @@ python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
 运行状态和裸仓库保存在 `~/Library/Application Support/gitlab-review-bot/`。同一 macOS 用户下的多个工作目录共享此路径，请避免混用不同 GitLab 实例。新终端需重新设置 `GITLAB_HOST`。
 
 前台运行时可用 Ctrl+C 停止并重新启动。若自行安装了名为 `local.gitlab-review-bot` 的 LaunchAgent，需在其中设置 `PATH` 和 `GITLAB_HOST`，可用 `.venv/bin/python listener.py --reload` 重载。
+
+需要通过代理访问模型服务时，在启动环境或 LaunchAgent 中设置 `CODEX_HTTPS_PROXY`。审查器会将该值作为 `HTTPS_PROXY` 传给 Codex CLI。留空时审查器不传入代理设置。
 
 实际的 `projects.toml`、`checks.toml`、`.env`、日志、报告、缓存和本机服务配置均不应入库。分享前用 `git status` 和 `git diff --cached` 检查最终变更。

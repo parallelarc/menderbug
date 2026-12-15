@@ -135,6 +135,8 @@ def run_codex(data):
             for key in ("HOME", "USER", "PATH")
             if key in os.environ
         }
+        if proxy := os.environ.get("CODEX_HTTPS_PROXY"):
+            env["HTTPS_PROXY"] = proxy
         subprocess.run(
             cmd,
             cwd=tmp,
