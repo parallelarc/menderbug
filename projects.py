@@ -1,4 +1,4 @@
-"""Local project policy and read-only access to GitLab."""
+"""Project policy, credential files and GitLab access."""
 
 import http.client
 import json
@@ -27,10 +27,15 @@ ENV_FILE = Path(__file__).resolve().with_name(".env")
 
 
 def bot_token(project_id):
-    key = f"GITLAB_BOT_TOKEN_{project_id}"
+    return secret(f"GITLAB_BOT_TOKEN_{project_id}")
+
+
+def secret(key, *, optional=False):
     try:
         fd = os.open(ENV_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
+        if optional and isinstance(exc, FileNotFoundError):
+            return ""
         raise Failure("bot_env_unavailable") from exc
     with os.fdopen(fd, "r", encoding="utf-8") as source:
         info = os.fstat(fd)
@@ -45,6 +50,8 @@ def bot_token(project_id):
             for line in source
             if line.strip().startswith(key + "=")
         ]
+    if optional and not values:
+        return ""
     if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_.-]{16,512}", values[0]):
         raise Failure("bot_token_missing_or_invalid")
     return values[0]
@@ -109,6 +116,33 @@ class Policy:
     publish: bool | tuple[int, ...] | str = False
     cards_dir: str = "docs/cards"
     project_id: int | None = None
+    provider: str = "gitlab"
+    github_bot_login: str | None = None
+    webhook: bool = False
+
+    @property
+    def key(self):
+        return (
+            f"github-{self.project_id}"
+            if self.provider == "github"
+            else self.project_id
+        )
+
+    @property
+    def label(self):
+        return f"{self.provider}:{self.path}"
+
+    @property
+    def platform(self):
+        return "GitHub" if self.provider == "github" else "GitLab"
+
+    @property
+    def host(self):
+        return "github.com" if self.provider == "github" else HOST
+
+    def title(self, iid):
+        prefix = "#" if self.provider == "github" else "!"
+        return f"{self.path} {prefix}{iid}"
 
     def allows(self, iid):
         return (
@@ -126,6 +160,10 @@ class Policy:
         )
 
     def resolve(self):
+        if self.provider == "github":
+            from github_provider import GitHubProject
+
+            return GitHubProject(self).verify()
         info = api(quote(self.path, safe=""), self.project_id)
         if self.project_id is not None and info["id"] != self.project_id:
             raise Failure("configured project ID does not match path")
@@ -142,6 +180,19 @@ class Project:
     @property
     def state_file(self):
         return DATA / f"{self.id}.json"
+
+    def versions(self, iid, head=None):
+        return self.pages(f"/{iid}/versions")
+
+    def head(self, iid):
+        return self.get(f"/{iid}")["sha"]
+
+    def check(self):
+        self.get("?state=opened&per_page=1")
+        if self.policy.project_id is not None:
+            from publish import identity
+
+            identity(self)
 
     def get(self, endpoint):
         return api(f"{self.id}/merge_requests{endpoint}", self.policy.project_id)
@@ -160,13 +211,12 @@ class Project:
 
 
 def load(path=CONFIG):
-    if not HOST:
-        raise ValueError("Set GITLAB_HOST to your GitLab hostname")
     with path.open("rb") as f:
         data = tomllib.load(f)
     if set(data) != {"projects"} or not isinstance(data["projects"], list):
         raise ValueError("Expected [[projects]] entries")
     seen = set()
+    ids = set()
     enabled = []
     for row in data["projects"]:
         if not isinstance(row, dict):
@@ -197,13 +247,39 @@ def load(path=CONFIG):
             or name.endswith(".git")
         ):
             raise ValueError("Expected namespace/project path")
-        if name.casefold() in seen:
+        if (
+            policy.provider not in ("gitlab", "github")
+            or type(policy.webhook) is not bool
+        ):
+            raise ValueError("Expected provider gitlab or github and a boolean webhook")
+        if policy.label.casefold() in seen:
             raise ValueError(f"Duplicate project {name}")
-        seen.add(name.casefold())
+        seen.add(policy.label.casefold())
         if policy.project_id is not None and (
             type(policy.project_id) is not int or policy.project_id < 1
         ):
             raise ValueError(f"{name}: project_id must be a positive integer")
+        if policy.provider == "github":
+            if policy.project_id is None or name.count("/") != 1:
+                raise ValueError("GitHub needs owner/repository and numeric project_id")
+            login = policy.github_bot_login
+            if login is not None and (
+                not isinstance(login, str)
+                or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login)
+            ):
+                raise ValueError("invalid github_bot_login")
+            if policy.publish and policy.publish != "queue" and not login:
+                raise ValueError(
+                    "Set github_bot_login before enabling GitHub publishing"
+                )
+        elif policy.webhook or policy.github_bot_login is not None:
+            raise ValueError("webhook and github_bot_login are GitHub-only settings")
+        elif policy.listen and not HOST:
+            raise ValueError("Set GITLAB_HOST to your GitLab hostname")
+        if policy.project_id is not None:
+            if policy.key in ids:
+                raise ValueError(f"Duplicate project ID {policy.key}")
+            ids.add(policy.key)
         directory = policy.cards_dir
         if (
             not isinstance(directory, str)

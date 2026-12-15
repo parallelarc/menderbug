@@ -1,4 +1,4 @@
-"""Read-only GitLab Action Cable listener for configured projects."""
+"""GitLab and GitHub event listeners for configured projects."""
 
 import argparse
 import fcntl
@@ -17,7 +17,7 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 import checks
-import publish
+import github_hooks
 import review
 from projects import DATA, HOST, Failure, bot_token, glab, load
 
@@ -319,10 +319,10 @@ class Listener:
                 self.last_status = now
                 self.ready = True
             if self.ready and not self.pending:
-                READY[self.project.policy.path] = time.monotonic()
+                READY[self.project.policy.label] = time.monotonic()
 
 
-def listen(policy):
+def listen(policy, wake):
     delay = 3
     while True:
         start = time.monotonic()
@@ -330,10 +330,13 @@ def listen(policy):
             project = policy.resolve()
             log.info(
                 "CONNECT path=%s project=%s review=%s",
-                policy.path,
+                policy.label,
                 project.id,
                 policy.review_mrs if policy.auto_review else "off",
             )
+            if policy.provider == "github":
+                project.listen(review, READY, wake)
+                return
             token = (
                 bot_token(project.id)
                 if policy.project_id
@@ -361,17 +364,18 @@ def listen(policy):
             Failure,
             json.JSONDecodeError,
         ) as exc:
-            READY.pop(policy.path, None)
+            READY.pop(policy.label, None)
             if time.monotonic() - start > 120:
                 delay = 3
             reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+            wait = max(delay, getattr(exc, "retry_seconds", 0))
             log.warning(
                 "RECONNECT path=%s reason=%s retry_seconds=%d",
-                policy.path,
+                policy.label,
                 reason,
-                delay,
+                wait,
             )
-            time.sleep(delay)
+            time.sleep(wait)
             delay = min(120, delay * 2)
 
 
@@ -388,9 +392,7 @@ def main():
     if args.check or args.reload:
         for policy in policies:
             project = policy.resolve()
-            project.get("?state=opened&per_page=1")
-            if policy.project_id is not None:
-                publish.identity(project)
+            project.check()
             print(
                 f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} publish={policy.publish or 'off'}"
             )
@@ -433,9 +435,16 @@ def run(policies):
         sum(p.publish == "queue" for p in policies),
         sum(bool(p.publish) and p.publish != "queue" for p in policies),
     )
+    wakes = {p.label: threading.Event() for p in policies}
+    github_hooks.start(policies, wakes, container=checks.BROKER is not None)
     review.start()
     threads = [
-        threading.Thread(target=listen, args=(policy,), name=policy.path, daemon=True)
+        threading.Thread(
+            target=listen,
+            args=(policy, wakes[policy.label]),
+            name=policy.label,
+            daemon=True,
+        )
         for policy in policies
     ]
     for thread in threads:
@@ -443,7 +452,9 @@ def run(policies):
     # A crashed listener must not leave a silently half-running service.
     while all(t.is_alive() for t in threads):
         if checks.BROKER is not None and all(
-            time.monotonic() - READY.get(p.path, float("-inf")) < 75 for p in policies
+            time.monotonic() - READY.get(p.label, float("-inf"))
+            < (375 if p.provider == "github" else 75)
+            for p in policies
         ):
             Path("/tmp/subscriptions-ready").touch()
         time.sleep(5)

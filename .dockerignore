@@ -13,3 +13,7 @@
 docker/**
 !docker/Bot.Dockerfile
 !docker/install_codex.py
+!github_provider.py
+!github_hooks.py
+!github_publish.py
+!review_git.py

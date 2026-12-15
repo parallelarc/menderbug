@@ -1,4 +1,4 @@
-"""Manual route into the same locked review used by the review LaunchAgent."""
+"""Manual route into the same locked review used by the listener."""
 
 import argparse
 import logging
@@ -31,20 +31,22 @@ def main():
         help="Send the note for this exact SHA as the project bot",
     )
     args = parser.parse_args()
-    matches = [p for p in load() if args.project in (p.path, p.path.split("/")[-1])]
+    matches = [
+        p for p in load() if args.project in (p.label, p.path, p.path.split("/")[-1])
+    ]
     if len(matches) != 1 or args.iid <= 0:
         parser.error("Use a single configured project and a positive MR number")
     project = matches[0].resolve()
     iid = str(args.iid)
     if not project.policy.allows(iid):
         parser.error("Review is disabled for this MR")
-    sha = project.get(f"/{iid}")["sha"]
+    sha = project.head(iid)
     path = report_path(project, iid, sha)
     if args.publish and args.publish != sha:
         parser.error("Requested SHA differs from the current MR head")
     if args.replay:
         versions = sorted(
-            project.pages(f"/{iid}/versions"), key=lambda v: int(v["id"]), reverse=True
+            project.versions(iid), key=lambda v: int(v["id"]), reverse=True
         )
         if not versions or versions[0]["head_commit_sha"] != sha:
             parser.error("The latest MR version is not ready")
@@ -58,7 +60,7 @@ def main():
         if previous:
             review(project, iid, previous, path.with_name(previous + ".md"))
     review(project, iid, sha, path)
-    if project.get(f"/{iid}")["sha"] != sha:
+    if project.head(iid) != sha:
         raise SystemExit("MR changed while reviewing. Run again for the current head.")
     report = path.read_text()
     print(path)

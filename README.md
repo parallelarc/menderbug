@@ -1,8 +1,8 @@
-# GitLab Review Bot
+# Review Bot
 
-在 macOS 上运行的 GitLab 合并请求（MR）审查机器人。用本机 Codex CLI 审查多个仓库，首次全量审查，后续只看新增差异。可以只保存本地报告，也可以让项目 Bot 在 GitLab 上维护一条汇总评论和对应的行内讨论。
+用 Codex CLI 自动审查 GitLab MR 和 GitHub.com PR。首次全量审查，后续结合已审查版本和历史问题分析新增差异。可以只保存本地报告，也可以让 Bot 维护一条汇总评论和对应的行内讨论。其他 Git 仓库可手动比较两个已提交版本。
 
-[Docker Compose](#docker-compose) · [本机运行](#本机运行) · [预览审查](#预览审查) · [发布模式](#发布模式) · [Docker 检查](#docker-检查) · [运行与排查](#运行与排查)
+[Docker Compose](#docker-compose) · [GitHub](#github) · [普通 Git 仓库](#普通-git-仓库) · [本机运行](#本机运行) · [预览审查](#预览审查) · [发布模式](#发布模式) · [Docker 检查](#docker-检查) · [运行与排查](#运行与排查)
 
 ## 审查效果
 
@@ -38,9 +38,9 @@ touch checks.toml
 chmod 600 .env projects.toml checks.toml
 ```
 
-1. 在 `.env` 填写 GitLab 主机和每个项目的 Bot 令牌，权限要求见[发布模式](#发布模式)。在 `projects.toml` 为每个项目设置 `path` 和整数 `project_id`，两者必须对应。Compose 使用该项目的 Bot 订阅、调用 API 和通过 HTTPS 拉取提交，即使只监听也需要令牌。首次建议关闭自动审查和发布。
+1. 在 `projects.toml` 为每个项目设置 `path` 和整数 `project_id`，两者必须对应。默认平台是 GitLab，在 `.env` 填写 GitLab 主机和每个项目的 Bot 令牌，权限要求见[发布模式](#发布模式)。如仅使用 [GitHub](#github)，移除示例里的 GitLab 项目，无需设置 `GITLAB_HOST`。首次建议关闭自动发布。
 2. 准备 Codex 登录文件和[预览审查](#预览审查)中的官方技能。默认只读挂载 `~/.codex/auth.json` 和对应的 `SKILL.md`。可在 `.env` 用 `CODEX_AUTH_FILE`、`REVIEW_SKILL_FILE` 指向独立文件。登录失效时在宿主机重新登录并重建容器。若模型需要宿主机代理，在 `CODEX_HTTPS_PROXY` 中填写容器可访问的代理地址。启用测试前还要按[Docker 检查](#docker-检查)准备 `checks.toml` 和本机镜像。
-3. 构建、检查连接并启动。预检不会提交评论。三个项目就绪时，日志中应有三条分别对应项目编号的 `READY`。
+3. 构建、检查连接并启动。预检不会提交评论。每个项目就绪时，日志中应有对应编号的 `READY`。
 
 ```sh
 docker compose build
@@ -50,7 +50,7 @@ docker compose ps
 docker compose logs -f --tail 50 review-bot
 ```
 
-容器健康检查要求全部项目近期都已收到订阅消息或心跳。测试环境、模型连通性和写入权限需单独验证。按 Ctrl+C 可退出日志查看。开启 Docker 运行时的登录自启后，未手动停止的服务随运行时恢复。主进程异常退出时按 `unless-stopped` 策略重启。仅显示 `unhealthy` 时先查日志。
+容器健康检查要求 GitLab 项目持续收到订阅消息或心跳，GitHub 项目最近一次扫描成功。测试环境、模型连通性和写入权限需单独验证。按 Ctrl+C 可退出日志查看。开启 Docker 运行时的登录自启后，未手动停止的服务随运行时恢复。主进程异常退出时按 `unless-stopped` 策略重启。仅显示 `unhealthy` 时先查日志。
 
 ### 更新与迁移
 
@@ -60,9 +60,55 @@ docker compose logs -f --tail 50 review-bot
 - 常驻容器限制为 1 CPU 和 1 GiB 内存。每个临时测试容器独立限制为 3 CPU 和 4 GiB 内存。常驻容器挂载 Docker 套接字，启动后仅独立的测试进程保留套接字所属组权限。监听进程使用私有通道传入提交包、项目编号、SHA 和锁摘要。测试进程只接受本地预设的镜像和命令，测试容器无宿主挂载和网络。测试进程拥有 Docker 引擎权限，只使用可信代码、配置和镜像，禁止将该套接字开放给无关用户。
 - 代码更新前确认没有正在执行的审查。服务共享状态目录时会加排他锁，跨主机迁移仍需主动停止旧实例。
 
+## GitHub
+
+在 `projects.toml` 增加下表，可与原 GitLab 项目共用一个常驻服务。将项目路径和编号换成实际值。编号为 [GitHub 仓库 API](https://docs.github.com/en/rest/repos/repos#get-a-repository) 返回的数字 `id`。当前支持 GitHub.com。
+
+```toml
+[[projects]]
+provider = "github"
+path = "owner/repo"
+project_id = 67890
+listen = true
+auto_review = true
+review_mrs = "all"
+publish = false
+```
+
+- 公开仓库可以匿名只读运行，受共享 IP 的 API 限额影响。私有仓库或长期运行时，在权限为 600 的 `.env` 中为对应数字编号填写 `GITHUB_TOKEN_67890`。推荐使用限于指定仓库的独立机器账号和细粒度令牌。读取需要 Contents 和 Pull requests 读权限。发布需要 Pull requests 写权限和相应的讨论处理权限。
+- 开启自动发布时同时指定 `github_bot_login = "example-review-bot"` 和 `publish = "all"`。服务会检查令牌所属账号，写入前重新核对 PR 是否开放和头提交是否一致。只会编辑该账号带本服务标记的[汇总评论](https://docs.github.com/en/rest/issues/comments)和[行内评论](https://docs.github.com/en/rest/pulls/comments)。通过 [GitHub GraphQL](https://docs.github.com/en/graphql/reference/pulls) 解决或重开讨论。手动发布同样需要配置账号名。此方式使用用户令牌，不支持自动签发 GitHub App 安装令牌。
+- 首次扫描把已有开放 PR 作为基线。每五分钟用条件请求同步开放 PR，发现新 PR 或新的头提交就入队。密集推送可能合并为一次审查，扫描间已关闭的 PR 可能不会被发现。增量和重放基于本机实际记录的版本。要立即预览已有 PR，执行 `docker compose run --rm review-bot review github:owner/repo 42 --preview-note`。该 PR 必须在审查范围内。
+- 报告保存在 `reports/github-67890/mr-42/`。测试配置使用 `[github-67890]`，准备依赖镜像时也使用 `github-67890`。同编号的 GitLab 项目仍使用数字编号。更新配置后执行 `docker compose run --rm review-bot --check` 和 `docker compose up -d --force-recreate --wait`。
+
+### 可选的 GitHub Webhook
+
+需要即时触发时，在 GitHub 项目表设置 `webhook = true`，在 `.env` 中设置 `GITHUB_WEBHOOK_SECRET_67890`，可用 `openssl rand -hex 32` 生成。为每个仓库设置独立密钥。
+
+```sh
+docker compose -f compose.yaml -f compose.webhook.yaml up -d --force-recreate --wait
+```
+
+附加配置仅将接收端口映射到宿主机 `127.0.0.1:8765`。通过受信任的 HTTPS 反向代理把可从 GitHub 访问的地址转发至 `/github`，保留原始请求体和签名头。在仓库 Webhook 设置里选择 JSON、同一密钥以及 Pull requests 事件。可选订阅 Pull request reviews、Pull request review comments、Issue comments。服务[验证签名](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)和仓库身份后唤醒 API 同步。评论事件只写入元数据日志。五分钟同步继续运行。使用 Webhook 时更新容器也需带上两个 Compose 文件。
+
+## 普通 Git 仓库
+
+任意平台的仓库检出到本地后可用以下命令比较两个提交。目标路径应为受信任的 Git 仓库根目录。缺省头版本为 `HEAD`，比较范围为两个提交的直接差异，忽略未提交的改动。
+
+```sh
+.venv/bin/python review_git.py /path/to/repo HEAD~1 HEAD
+```
+
+已经配置好 Compose 时也可以只读挂载完整仓库进行审查。需要确保容器能访问对应的 Git 对象和引用。
+
+```sh
+docker compose run --rm -v "/path/to/repo:/input:ro" review-bot git /input HEAD~1 HEAD
+```
+
+该模式不需要远端 API，报告写入 `reports/git/`。不会启动仓库测试、监听后续提交或发布评论。选取的代码和上下文会交由 Codex 模型审查，使用前请确认仓库允许这样处理。
+
 ## 本机运行
 
-先用只监听模式验证连接。此时无需 Codex、Docker 或发布令牌。监听器通过出站 WebSocket 和 GitLab API 获取事件，无需给本机配置入站 Webhook。
+以下以 GitLab 为例。先用只监听模式验证连接。此时无需 Codex、Docker 或发布令牌。GitLab 监听通过出站 WebSocket 和 API 获取事件，无需给本机配置入站 Webhook。
 
 需要 macOS、Python 3.12、Git、uv 和 GitLab CLI（`glab`）。在项目根目录执行以下命令，将示例域名换成可信的 GitLab 主机名，不含协议、端口或路径。
 
@@ -131,13 +177,13 @@ chmod 600 .env
 
 参考 [.env.example](.env.example)，为每个项目填写一行 `GITLAB_BOT_TOKEN_<项目 ID>=<令牌>`，使用实际的数字 ID，不加引号。工作目录应只允许当前用户访问。不要用 shell 加载这个文件。
 
-原生模式省略 `project_id` 时使用 `glab` 和 SSH 读取项目。填写该字段后与 Compose 一样使用对应的项目令牌。
+GitLab 原生模式省略 `project_id` 时使用 `glab` 和 SSH 读取项目。填写该字段后与 Compose 一样使用对应的项目令牌。
 
 开启发布前检查 `reports/` 中的 `*.pending.md`。全项目监听会重试仍有效的待发任务。发布器核对项目、Bot 身份、MR 状态和头提交，跳过已关闭或过期的版本。多次写入与 Git 推送之间无法保证原子性。
 
 ## Docker 检查
 
-将 [checks.example.toml](checks.example.toml) 复制为 `checks.toml`，用项目 ID 作为表名。测试命令由本机操作者配置。未配置的项目会显示“未配置测试”。
+将 [checks.example.toml](checks.example.toml) 复制为 `checks.toml`，GitLab 使用数字项目 ID 作为表名，GitHub 使用带 `github-` 前缀的仓库 ID。测试命令由本机操作者配置。未配置的项目会显示“未配置测试”。
 
 测试会执行 MR 中的代码。容器禁用网络，使用非特权用户、只读根文件系统和临时工作区，不挂载宿主仓库或令牌。只从 `docker/` 子目录构建基础镜像。
 
@@ -167,7 +213,7 @@ python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
 
 | 环节 | 行为与排查入口 |
 | --- | --- |
-| [事件监听](listener.py) | 每个项目独立订阅流水线、差异和评论。全项目审查还会定期通过 API 补查版本。评论不会触发重复审查。 |
+| [事件监听](listener.py) | GitLab 独立订阅流水线、差异和评论。GitHub 使用[仓库扫描](github_provider.py)和可选的[签名通知](github_hooks.py)。全项目审查还会定期通过 API 补查版本。评论不会触发重复审查。 |
 | [上下文收集](context.py) | 从 Git 对象读取适用的 `AGENTS.md`、相关源码和 `cards_dir` 中的关联文档。 |
 | [版本比较](review.py) | 首次比较合并基准与头提交，后续与上次审查版本比较。合并基准变化时重新全量审查。 |
 | [测试验证](checks.py) | 检查 Docker 镜像和锁摘要，再执行已配置的检查。完整报告保存在 `reports/`。 |

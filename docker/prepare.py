@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -138,4 +139,6 @@ def build(pid, sha):
 
 
 if __name__ == "__main__":
-    build(int(sys.argv[1]), sys.argv[2])
+    if not re.fullmatch(r"(?:github-)?[1-9][0-9]*", sys.argv[1]):
+        raise ValueError("invalid project key")
+    build(sys.argv[1], sys.argv[2])

@@ -2,3 +2,8 @@
 [12345]
 use_uv_lock = false
 commands = ["python -m unittest discover -s tests"]
+
+# GitHub check profiles use a separate key.
+# [github-67890]
+# use_uv_lock = false
+# commands = ["python -m unittest discover -s tests"]

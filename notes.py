@@ -36,9 +36,9 @@ def prose(value):
     return text.replace("/", "／", 1) if text.startswith("/") else text
 
 
-def checked(body):
+def checked(body, host=HOST):
     if len(body) > 30000 or re.search(
-        rf"(?i)glpat-|-----BEGIN [A-Z ]*PRIVATE KEY|/(?:Users|home)/|https?://(?!{re.escape(HOST)}/)",
+        rf"(?i)glpat-|github_pat_|gh[pousr]_[A-Za-z0-9]{{12,}}|-----BEGIN [A-Z ]*PRIVATE KEY|/(?:Users|home)/|https?://(?!{re.escape(host)}/)",
         body,
     ):
         raise Failure("review_note_requires_manual_check")
@@ -91,19 +91,21 @@ def parse(project, iid, sha, body):
     prefix, sep, docker = body.partition("\n## Docker 验证\n")
     header, has, sections = prefix.partition("\n## 新增问题\n")
     empty = "\n- 审查方式 无净变化，未调用模型\n" in header
+    platform = project.policy.platform
+    kind = "PR" if platform == "GitHub" else "MR"
     version = re.search(
-        r"^- (首次全量|增量|合并基准变更，重新全量核对) · GitLab 版本 (\d+) · (\d+) 个文件$",
+        rf"^- (首次全量|增量|合并基准变更，重新全量核对) · {platform} 版本 (\d+) · (\d+) 个文件$",
         header,
         re.MULTILINE,
     )
     compare = re.search(
-        rf"^- 比较 `({SHA})` → `{sha}`，MR 基准 `{SHA}`$", header, re.MULTILINE
+        rf"^- 比较 `({SHA})` → `{sha}`，{kind} 基准 `{SHA}`$", header, re.MULTILINE
     )
     if not (
         sep
         and version
         and compare
-        and header.startswith(f"# {project.policy.path} !{iid} · {sha[:12]}\n")
+        and header.startswith(f"# {project.policy.title(iid)} · {sha[:12]}\n")
     ):
         raise Failure("wrong_or_legacy_report")
     findings, split, _ = sections.partition("\n## 总体评估与验证边界\n")
@@ -229,8 +231,12 @@ class Plan:
             raise Failure("wrong_report_path")
         self.series = reports(project, self.iid, sha, path)
         self.report = self.series[-1]
-        self.url = f"https://{HOST}/{project.policy.path}/-/merge_requests/{self.iid}"
-        self.root = f"https://{HOST}/{project.policy.path}/-"
+        self.github = project.policy.provider == "github"
+        self.root = f"https://{project.policy.host}/{project.policy.path}" + (
+            "" if self.github else "/-"
+        )
+        resource = "pull" if self.github else "merge_requests"
+        self.url = f"{self.root}/{resource}/{self.iid}"
         self.tag = f"codex-mr-review:{project.id}:{self.iid}"
         self.marker = f"<!-- {self.tag}:summary -->"
         latest = {f.key: f for r in self.series for f in r.changes}
@@ -284,10 +290,15 @@ class Plan:
             changes.append(f"沿用 {carried} 项")
         delta = "，".join(changes) or "无新增问题"
         mode = r.mode + "审查" if r.mode in ("首次全量", "增量") else r.mode
+        compare = (
+            f"{self.root}/compare/{r.start}..{self.sha}"
+            if self.github
+            else f"{self.root}/compare/{r.start}...{self.sha}?straight=true"
+        )
         lines = [
             f"### Codex 自动审查 · {headline}",
             "",
-            f"[{mode} · `{r.start[:8]} → {self.sha[:8]}`]({self.root}/compare/{r.start}...{self.sha}?straight=true) · {r.count} 个文件 · {delta}",
+            f"[{mode} · `{r.start[:8]} → {self.sha[:8]}`]({compare}) · {r.count} 个文件 · {delta}",
         ]
         if self.items:
             lines += [
@@ -301,7 +312,8 @@ class Plan:
             if f.fixed:
                 title = f"~~{title}~~"
             if f.key in threads:
-                title = f"[{title}]({self.url}#note_{threads[f.key]})"
+                anchor = "discussion_r" if self.github else "note_"
+                title = f"[{title}]({self.url}#{anchor}{threads[f.key]})"
             state = (
                 ("已修复，待关闭" if f.key in unresolved else "✓ 已修复")
                 if f.fixed
@@ -321,7 +333,7 @@ class Plan:
                 f.message(),
             ]
         lines += ["", r.tests, "", self.marker]
-        return checked("\n".join(lines))
+        return checked("\n".join(lines), self.project.policy.host)
 
     def preview(self):
         sections = [self.summary()]

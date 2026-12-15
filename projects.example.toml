@@ -8,3 +8,15 @@ auto_review = false
 publish = false
 # To review all MRs, enable auto_review and uncomment the next line.
 # review_mrs = "all"
+
+# Optional GitHub.com project. Use its repository ID, not the PR number.
+# [[projects]]
+# provider = "github"
+# path = "owner/repo"
+# project_id = 67890
+# listen = true
+# auto_review = true
+# review_mrs = "all"
+# publish = false
+# github_bot_login = "example-review-bot"
+# webhook = true

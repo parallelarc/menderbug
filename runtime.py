@@ -27,7 +27,7 @@ def serve(channel, profiles):
                 raise Failure("invalid test request")
             pid, sha, digest = json.loads(data)
             if (
-                type(pid) is not int
+                type(pid) not in (int, str)
                 or pid not in profiles
                 or not re.fullmatch("[0-9a-f]{40}", sha)
             ):
@@ -84,9 +84,9 @@ def start():
     if any(p.project_id is None for p in policies):
         raise Failure("set project_id for each Compose project")
     profiles = {
-        p.project_id: profile
+        p.key: profile
         for p in policies
-        if p.auto_review and (profile := checks.local_checks(p.project_id))
+        if p.auto_review and (profile := checks.local_checks(p.key))
     }
     os.seteuid(0)
     client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
@@ -109,7 +109,12 @@ def start():
     if sys.argv[1:] == ["--check"] and any(p.auto_review for p in policies):
         review.review_prompt({})
         subprocess.run(["codex", "login", "status"], check=True)
-    if sys.argv[1:2] == ["review"]:
+    if sys.argv[1:2] == ["git"]:
+        import review_git
+
+        del sys.argv[1]
+        review_git.main()
+    elif sys.argv[1:2] == ["review"]:
         import review_mr
 
         del sys.argv[1]

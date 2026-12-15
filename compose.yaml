@@ -14,7 +14,7 @@ services:
     mem_limit: 1g
     pids_limit: 160
     environment:
-      GITLAB_HOST: ${GITLAB_HOST:?Set GITLAB_HOST in .env}
+      GITLAB_HOST: ${GITLAB_HOST:-}
       CODEX_HTTPS_PROXY: ${CODEX_HTTPS_PROXY:-}
       TZ: ${BOT_TZ:-UTC}
     tmpfs:

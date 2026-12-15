@@ -1,4 +1,4 @@
-"""Separate GitLab note publisher. Never expose the write identity to a reviewer."""
+"""Provider-specific note publishers. Never expose the write identity to a reviewer."""
 
 import fcntl
 import logging
@@ -177,7 +177,8 @@ class Publisher:
         return checked(
             f"{original}\n\n{divider}\n\n---\n\n"
             f"**{label}** · 提交 {commit} · [查看代码]({self.plan.link(f)})\n\n"
-            f"**{reason}**　{prose(f.detail)}\n\n{self.change_marker(f)}\n{marker}"
+            f"**{reason}**　{prose(f.detail)}\n\n{self.change_marker(f)}\n{marker}",
+            self.plan.project.policy.host,
         )
 
     def update(self, f, d):
@@ -237,6 +238,9 @@ class Publisher:
                 unresolved.add(f.key)
             links[f.key] = int(d["notes"][0]["id"])
         body = self.plan.summary(links, fallback, unresolved)
+        return self.finish(body)
+
+    def finish(self, body):
         note = self.summary
         if not note:
             note = self.write("/notes", {"body": body})
@@ -255,7 +259,13 @@ def publish(project, iid, sha, path):
     with (folder / f"{project.id}-{iid}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         plan = Plan(project, iid, sha, path)
-        result = Publisher(plan).run()
+        if project.policy.provider == "github":
+            from github_publish import GitHubPublisher
+
+            publisher = GitHubPublisher(plan)
+        else:
+            publisher = Publisher(plan)
+        result = publisher.run()
         # Promoted replay versions take precedence over same-SHA legacy reports.
         home = REPORTS / str(project.id) / f"mr-{iid}"
         if path.parent != home:

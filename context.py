@@ -27,17 +27,24 @@ class Snapshot:
             remote = f"git@{HOST}:{project.policy.path}.git"
             extra = {}
             if project.policy.project_id is not None:
-                remote = f"https://{HOST}/{project.policy.path}.git"
-                auth = base64.b64encode(
-                    ("oauth2:" + bot_token(project.id)).encode()
-                ).decode()
+                host = project.policy.host
+                remote = f"https://{host}/{project.policy.path}.git"
+                if project.policy.provider == "github":
+                    username, token = "x-access-token", project.token
+                else:
+                    username, token = "oauth2", bot_token(project.id)
                 extra = {
-                    "GIT_CONFIG_COUNT": "2",
-                    "GIT_CONFIG_KEY_0": f"http.https://{HOST}/.extraHeader",
-                    "GIT_CONFIG_VALUE_0": "Authorization: Basic " + auth,
-                    "GIT_CONFIG_KEY_1": "http.followRedirects",
-                    "GIT_CONFIG_VALUE_1": "false",
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "http.followRedirects",
+                    "GIT_CONFIG_VALUE_0": "false",
                 }
+                if token:
+                    auth = base64.b64encode(f"{username}:{token}".encode()).decode()
+                    extra.update(
+                        GIT_CONFIG_COUNT="2",
+                        GIT_CONFIG_KEY_1=f"http.https://{host}/.extraHeader",
+                        GIT_CONFIG_VALUE_1="Authorization: Basic " + auth,
+                    )
             self.git(
                 "fetch",
                 "--quiet",
