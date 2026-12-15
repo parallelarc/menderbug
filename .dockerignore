@@ -1,0 +1,15 @@
+**
+!checks.py
+!context.py
+!listener.py
+!notes.py
+!projects.py
+!publish.py
+!review.py
+!review_mr.py
+!runtime.py
+!requirements.txt
+!docker/
+docker/**
+!docker/Bot.Dockerfile
+!docker/install_codex.py

@@ -1,85 +1,22 @@
 """Separate GitLab note publisher. Never expose the write identity to a reviewer."""
 
 import fcntl
-import json
 import logging
-import os
 import re
-import stat
-import subprocess
-from pathlib import Path
 
 from context import Snapshot
 from notes import REPORTS, Plan, checked, prose, translate
-from projects import DATA, HOST, Failure
-
-
-def gitlab(endpoint, env, payload=None, method=None):
-    args = [
-        "glab",
-        "api",
-        "--hostname",
-        HOST,
-        "--method",
-        method or ("GET" if payload is None else "POST"),
-        endpoint,
-    ]
-    if payload is not None:
-        args.extend(["--input", "-"])
-    result = subprocess.run(
-        args,
-        input="" if payload is None else json.dumps(payload),
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode:
-        status = re.search(r"HTTP (\d+)", result.stderr)
-        raise Failure(
-            "gitlab_note_http_" + status[1] if status else "gitlab_note_api_error"
-        )
-    return json.loads(result.stdout)
-
-
-ENV_FILE = Path(__file__).resolve().with_name(".env")
-
-
-def bot_token(project_id):
-    key = f"GITLAB_BOT_TOKEN_{project_id}"
-    try:
-        fd = os.open(ENV_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as exc:
-        raise Failure("bot_env_unavailable") from exc
-    with os.fdopen(fd, "r", encoding="utf-8") as source:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-        ):
-            raise Failure("bot_env_needs_private_permissions")
-        values = [
-            line.strip().partition("=")[2]
-            for line in source
-            if line.strip().startswith(key + "=")
-        ]
-    if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_.-]{16,512}", values[0]):
-        raise Failure("bot_token_missing_or_invalid")
-    return values[0]
+from projects import DATA, Failure, bot_token, gitlab
 
 
 def identity(project):
-    env = {k: os.environ[k] for k in ("HOME", "USER", "PATH") if k in os.environ}
-    env["GLAB_CHECK_UPDATE"] = "false"
-    env["GITLAB_TOKEN"] = bot_token(project.id)
-    account = gitlab("user", env)
+    token = bot_token(project.id)
+    account = gitlab("user", token)
     if account.get("bot") is not True or not account["username"].startswith(
         f"project_{project.id}_bot_"
     ):
         raise Failure("bot_identity_required")
-    return account, env
+    return account, token
 
 
 log = logging.getLogger("review")
@@ -120,7 +57,7 @@ def position(diff, refs, line, deleted):
 class Publisher:
     def __init__(self, plan):
         self.plan = plan
-        self.account, self.env = identity(plan.project)
+        self.account, self.token = identity(plan.project)
         self.base = f"projects/{plan.project.id}/merge_requests/{plan.iid}"
         self.refs = self.head()
         self.threads = {}
@@ -147,7 +84,9 @@ class Publisher:
     def pages(self, suffix):
         page = 1
         while True:
-            batch = gitlab(self.base + suffix + f"?per_page=100&page={page}", self.env)
+            batch = gitlab(
+                self.base + suffix + f"?per_page=100&page={page}", self.token
+            )
             if not isinstance(batch, list):
                 raise Failure("invalid_gitlab_page")
             yield from batch
@@ -156,7 +95,7 @@ class Publisher:
             page += 1
 
     def head(self):
-        mr = gitlab(self.base, self.env)
+        mr = gitlab(self.base, self.token)
         if mr["state"] != "opened" or mr["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
         refs = mr.get("diff_refs") or {}
@@ -173,7 +112,7 @@ class Publisher:
             checked(data["body"])
         if self.head() != self.refs:
             raise Failure("diff_refs_changed")
-        return gitlab(self.base + suffix, self.env, data, method)
+        return gitlab(self.base + suffix, self.token, data, method)
 
     def verify(self, note, body):
         if (
@@ -204,7 +143,7 @@ class Publisher:
     def create(self, f, pos):
         body = f.message() + "\n\n" + self.plan.thread_marker(f)
         d = self.write("/discussions", {"body": body, "position": pos})
-        actual = gitlab(self.base + "/discussions/" + d["id"], self.env)
+        actual = gitlab(self.base + "/discussions/" + d["id"], self.token)
         root = actual["notes"][0]
         self.verify(root, body)
         if not root.get("resolvable") or not all(
@@ -252,7 +191,7 @@ class Publisher:
             return root.get("resolved") == f.fixed
 
         def read_root():
-            current = gitlab(self.base + path, self.env)["notes"][0]
+            current = gitlab(self.base + path, self.token)["notes"][0]
             if current["id"] != root["id"]:
                 raise Failure("discussion_root_mismatch")
             self.verify(current, body)
@@ -267,7 +206,7 @@ class Publisher:
         try:
             self.write(path, {"resolved": f.fixed}, "PUT")
         except Failure as exc:
-            if str(exc) != "gitlab_note_http_403":
+            if str(exc) != "gitlab_http_403":
                 raise
             log.warning(
                 "NOTE_RESOLVE_FORBIDDEN project=%s mr=%s issue=%s",
@@ -303,7 +242,7 @@ class Publisher:
             note = self.write("/notes", {"body": body})
         elif note["body"].strip() != body.strip():
             self.write("/notes/" + str(note["id"]), {"body": body}, "PUT")
-        saved = gitlab(self.base + "/notes/" + str(note["id"]), self.env)
+        saved = gitlab(self.base + "/notes/" + str(note["id"]), self.token)
         self.verify(saved, body)
         self.head()
         return f"{self.plan.url}#note_{saved['id']}"

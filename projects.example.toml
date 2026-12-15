@@ -1,6 +1,8 @@
 # Copy to projects.toml. Start with event logging only.
 [[projects]]
 path = "example-group/example-project"
+# Compose requires the numeric GitLab project ID and its Bot token.
+# project_id = 12345
 listen = true
 auto_review = false
 publish = false

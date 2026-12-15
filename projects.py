@@ -1,9 +1,11 @@
 """Local project policy and read-only access to GitLab."""
 
+import http.client
 import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -21,6 +23,56 @@ class Failure(Exception):
     """Only non-sensitive messages may be logged."""
 
 
+ENV_FILE = Path(__file__).resolve().with_name(".env")
+
+
+def bot_token(project_id):
+    key = f"GITLAB_BOT_TOKEN_{project_id}"
+    try:
+        fd = os.open(ENV_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise Failure("bot_env_unavailable") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as source:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise Failure("bot_env_needs_private_permissions")
+        values = [
+            line.strip().partition("=")[2]
+            for line in source
+            if line.strip().startswith(key + "=")
+        ]
+    if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_.-]{16,512}", values[0]):
+        raise Failure("bot_token_missing_or_invalid")
+    return values[0]
+
+
+def gitlab(endpoint, token, payload=None, method=None):
+    # Never follow redirects with project credentials.
+    conn = http.client.HTTPSConnection(HOST, timeout=30)
+    try:
+        conn.request(
+            method or ("GET" if payload is None else "POST"),
+            "/api/v4/" + endpoint,
+            body=None if payload is None else json.dumps(payload).encode(),
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+            },
+        )
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise Failure(f"gitlab_http_{response.status}")
+        return json.load(response)
+    except http.client.HTTPException as exc:
+        raise Failure("gitlab_protocol_error") from exc
+    finally:
+        conn.close()
+
+
 def glab(*args):
     result = subprocess.run(
         ["glab", *args],
@@ -34,7 +86,9 @@ def glab(*args):
     return result.stdout.strip()
 
 
-def api(endpoint):
+def api(endpoint, project_id=None):
+    if project_id is not None:
+        return gitlab("projects/" + endpoint, bot_token(project_id))
     args = ("api", "--hostname", HOST, "--method", "GET", f"projects/{endpoint}")
     for retry in range(2):
         try:
@@ -54,6 +108,7 @@ class Policy:
     review_mrs: tuple[int, ...] | str = ()
     publish: bool | tuple[int, ...] | str = False
     cards_dir: str = "docs/cards"
+    project_id: int | None = None
 
     def allows(self, iid):
         return (
@@ -71,7 +126,9 @@ class Policy:
         )
 
     def resolve(self):
-        info = api(quote(self.path, safe=""))
+        info = api(quote(self.path, safe=""), self.project_id)
+        if self.project_id is not None and info["id"] != self.project_id:
+            raise Failure("configured project ID does not match path")
         if info["path_with_namespace"] != self.path or type(info["id"]) is not int:
             raise Failure("unexpected project identity")
         return Project(self, info["id"])
@@ -87,7 +144,7 @@ class Project:
         return DATA / f"{self.id}.json"
 
     def get(self, endpoint):
-        return api(f"{self.id}/merge_requests{endpoint}")
+        return api(f"{self.id}/merge_requests{endpoint}", self.policy.project_id)
 
     def pages(self, endpoint):
         sep = "&" if "?" in endpoint else "?"
@@ -143,6 +200,10 @@ def load(path=CONFIG):
         if name.casefold() in seen:
             raise ValueError(f"Duplicate project {name}")
         seen.add(name.casefold())
+        if policy.project_id is not None and (
+            type(policy.project_id) is not int or policy.project_id < 1
+        ):
+            raise ValueError(f"{name}: project_id must be a positive integer")
         directory = policy.cards_dir
         if (
             not isinstance(directory, str)

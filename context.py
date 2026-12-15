@@ -1,12 +1,13 @@
 """Build read-only inputs from Git objects, never from the developer's checkout."""
 
+import base64
 import os
 import posixpath
 import re
 import subprocess
 from pathlib import PurePosixPath
 
-from projects import DATA, HOST, Failure
+from projects import DATA, HOST, Failure, bot_token
 
 
 class Snapshot:
@@ -23,17 +24,32 @@ class Snapshot:
             if not (self.repo / "refs/snapshots" / sha).exists():
                 missing.append(f"{sha}:refs/snapshots/{sha}")
         if missing:
+            remote = f"git@{HOST}:{project.policy.path}.git"
+            extra = {}
+            if project.policy.project_id is not None:
+                remote = f"https://{HOST}/{project.policy.path}.git"
+                auth = base64.b64encode(
+                    ("oauth2:" + bot_token(project.id)).encode()
+                ).decode()
+                extra = {
+                    "GIT_CONFIG_COUNT": "2",
+                    "GIT_CONFIG_KEY_0": f"http.https://{HOST}/.extraHeader",
+                    "GIT_CONFIG_VALUE_0": "Authorization: Basic " + auth,
+                    "GIT_CONFIG_KEY_1": "http.followRedirects",
+                    "GIT_CONFIG_VALUE_1": "false",
+                }
             self.git(
                 "fetch",
                 "--quiet",
                 "--no-tags",
                 "--depth=1",
                 "--no-recurse-submodules",
-                f"git@{HOST}:{project.policy.path}.git",
+                remote,
                 *missing,
+                extra=extra,
             )
 
-    def git(self, *args):
+    def git(self, *args, extra=None):
         return subprocess.run(
             [
                 "/usr/bin/git",
@@ -46,6 +62,7 @@ class Snapshot:
             cwd=self.repo,
             env={
                 **os.environ,
+                **(extra or {}),
                 "GIT_TERMINAL_PROMPT": "0",
                 "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12",
             },

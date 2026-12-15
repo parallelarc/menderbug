@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import socket
 import subprocess
 import tempfile
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 from projects import Failure
 
 DOCKER = "docker"
+BROKER = None
 CONFIG = Path(__file__).with_name("checks.toml")
 
 
@@ -35,11 +37,9 @@ def local_checks(pid):
     return item
 
 
-def image_for(repo, pid, sha, use_uv_lock):
+def image_for(pid, digest):
     tag = "local/mr-test-base:1"
-    digest = None
-    if use_uv_lock:
-        digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
+    if digest:
         tag = f"local/mr-test-{pid}:{digest[:16]}"
     result = subprocess.run(
         [DOCKER, "image", "inspect", tag], check=False, capture_output=True, timeout=30
@@ -132,7 +132,9 @@ def verify(repo, pid, sha):
     profile = local_checks(pid)
     if profile is None:
         return {"status": "未配置测试", "sha": sha}
-    image = image_for(repo, pid, sha, profile["use_uv_lock"])
+    digest = None
+    if profile["use_uv_lock"]:
+        digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
     with tempfile.TemporaryFile() as archive:
         # Include only this commit and its tree. Tests can inspect the actual Git HEAD.
         objects = repo.git("ls-tree", "-r", "-t", "--format=%(objectname)", sha)
@@ -146,7 +148,19 @@ def verify(repo, pid, sha):
             check=True,
             timeout=90,
         )
-        runs = [execute(image, archive, cmd, sha) for cmd in profile["commands"]]
+        if BROKER is not None:
+            request = json.dumps([pid, sha, digest]).encode()
+            socket.send_fds(BROKER, [request], [archive.fileno()])
+            result = json.loads(BROKER.recv(256 * 1024))
+            if "failure" in result:
+                raise Failure(result["failure"])
+            return result
+        return run_checks(pid, sha, digest, profile, archive)
+
+
+def run_checks(pid, sha, digest, profile, archive):
+    image = image_for(pid, digest)
+    runs = [execute(image, archive, cmd, sha) for cmd in profile["commands"]]
     return {
         "sha": sha,
         "image": image,

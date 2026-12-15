@@ -1,0 +1,65 @@
+services:
+  review-bot:
+    image: local/review-bot:latest
+    build:
+      context: .
+      dockerfile: docker/Bot.Dockerfile
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 160
+    environment:
+      GITLAB_HOST: ${GITLAB_HOST:?Set GITLAB_HOST in .env}
+      CODEX_HTTPS_PROXY: ${CODEX_HTTPS_PROXY:-}
+      TZ: ${BOT_TZ:-UTC}
+    tmpfs:
+      - /tmp:size=384m,mode=1777,nosuid,nodev
+      - /home/review/.codex:size=96m,mode=1777,nosuid,nodev
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./projects.toml
+        target: /app/projects.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./checks.toml
+        target: /app/checks.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./.env
+        target: /app/.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${CODEX_AUTH_FILE:-${HOME}/.codex/auth.json}
+        target: /home/review/.codex/auth.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${REVIEW_SKILL_FILE:-${HOME}/.codex/skills/.system/review-agent/SKILL.md}
+        target: /home/review/.codex/skills/.system/review-agent/SKILL.md
+        read_only: true
+        bind: {create_host_path: false}
+      - ${BOT_DATA:-./state}:/home/review/Library/Application Support/gitlab-review-bot
+      - ${BOT_LOGS:-./logs}:/home/review/Library/Logs/gitlab-review-bot
+      - ./reports:/app/reports
+    logging:
+      driver: json-file
+      options: {max-size: "2m", max-file: "4"}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys;sys.exit(time.time()-os.stat('/tmp/subscriptions-ready').st_mtime > 30)"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 45s

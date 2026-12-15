@@ -2,7 +2,7 @@
 
 在 macOS 上运行的 GitLab 合并请求（MR）审查机器人。用本机 Codex CLI 审查多个仓库，首次全量审查，后续只看新增差异。可以只保存本地报告，也可以让项目 Bot 在 GitLab 上维护一条汇总评论和对应的行内讨论。
 
-[快速开始](#快速开始) · [预览审查](#预览审查) · [发布模式](#发布模式) · [Docker 检查](#docker-检查) · [运行与排查](#运行与排查)
+[Docker Compose](#docker-compose) · [本机运行](#本机运行) · [预览审查](#预览审查) · [发布模式](#发布模式) · [Docker 检查](#docker-检查) · [运行与排查](#运行与排查)
 
 ## 审查效果
 
@@ -21,7 +21,46 @@
 
 在实际 MR 中，问题标题链接到行内讨论，文件位置链接到对应版本的代码。确认修复后，Bot 在原评论中写明提交和修复依据，读回核对后解决讨论。问题复发时更新原评论并重新打开讨论。无法可靠定位代码行时，Bot 把说明留在汇总中。
 
-## 快速开始
+## Docker Compose
+
+一个常驻容器负责监听、审查和发布。每条配置的测试命令单独启动一个临时容器，结束后自动删除。使用 Docker Engine 或 macOS 上的 Linux 容器运行时和 Compose V2 或更高版本。镜像支持 Linux ARM64 和 AMD64，本文的离线测试依赖准备脚本面向 ARM64。
+
+### 首次启动
+
+在新机器上检出仓库后执行以下命令。请以普通用户运行，保持配置、数据和凭证文件归同一用户所有。
+
+```sh
+umask 077
+mkdir -p reports state logs
+cp -n .env.example .env
+cp -n projects.example.toml projects.toml
+touch checks.toml
+chmod 600 .env projects.toml checks.toml
+```
+
+1. 在 `.env` 填写 GitLab 主机和每个项目的 Bot 令牌，权限要求见[发布模式](#发布模式)。在 `projects.toml` 为每个项目设置 `path` 和整数 `project_id`，两者必须对应。Compose 使用该项目的 Bot 订阅、调用 API 和通过 HTTPS 拉取提交，即使只监听也需要令牌。首次建议关闭自动审查和发布。
+2. 准备 Codex 登录文件和[预览审查](#预览审查)中的官方技能。默认只读挂载 `~/.codex/auth.json` 和对应的 `SKILL.md`。可在 `.env` 用 `CODEX_AUTH_FILE`、`REVIEW_SKILL_FILE` 指向独立文件。登录失效时在宿主机重新登录并重建容器。若模型需要宿主机代理，在 `CODEX_HTTPS_PROXY` 中填写容器可访问的代理地址。启用测试前还要按[Docker 检查](#docker-检查)准备 `checks.toml` 和本机镜像。
+3. 构建、检查连接并启动。预检不会提交评论。三个项目就绪时，日志中应有三条分别对应项目编号的 `READY`。
+
+```sh
+docker compose build
+docker compose run --rm review-bot --check
+docker compose up -d --no-build --wait
+docker compose ps
+docker compose logs -f --tail 50 review-bot
+```
+
+容器健康检查要求全部项目近期都已收到订阅消息或心跳。测试环境、模型连通性和写入权限需单独验证。按 Ctrl+C 可退出日志查看。开启 Docker 运行时的登录自启后，未手动停止的服务随运行时恢复。主进程异常退出时按 `unless-stopped` 策略重启。仅显示 `unhealthy` 时先查日志。
+
+### 更新与迁移
+
+- 修改配置后执行 `docker compose up -d --force-recreate --wait`。更新代码使用 `git pull --ff-only` 和 `docker compose up -d --build --wait`。停止使用 `docker compose down`。
+- 保留 `reports/`、`state/`、`logs/`、`.env`、`projects.toml` 和 `checks.toml`。状态和日志目录的实际路径由 `BOT_DATA` 和 `BOT_LOGS` 指定，默认分别为 `./state` 和 `./logs`。换机时先停旧服务再复制数据和切换发布，避免不同机器同时发布。迁移原生版本时可将 `BOT_DATA` 指向原有 `~/Library/Application Support/gitlab-review-bot` 的绝对路径，将 `BOT_LOGS` 指向原日志目录。
+- 用 `docker compose run --rm review-bot review example-group/example-project 42 --preview-note` 手动预览。宿主测试镜像、构建缓存和历史快照会占用磁盘。用 `docker system df -v` 核对共享层。容器输出和事件日志均轮转，审查记录持久保留。
+- 常驻容器限制为 1 CPU 和 1 GiB 内存。每个临时测试容器独立限制为 3 CPU 和 4 GiB 内存。常驻容器挂载 Docker 套接字，启动后仅独立的测试进程保留套接字所属组权限。监听进程使用私有通道传入提交包、项目编号、SHA 和锁摘要。测试进程只接受本地预设的镜像和命令，测试容器无宿主挂载和网络。测试进程拥有 Docker 引擎权限，只使用可信代码、配置和镜像，禁止将该套接字开放给无关用户。
+- 代码更新前确认没有正在执行的审查。服务共享状态目录时会加排他锁，跨主机迁移仍需主动停止旧实例。
+
+## 本机运行
 
 先用只监听模式验证连接。此时无需 Codex、Docker 或发布令牌。监听器通过出站 WebSocket 和 GitLab API 获取事件，无需给本机配置入站 Webhook。
 
@@ -55,7 +94,7 @@ tail -f "$HOME/Library/Logs/gitlab-review-bot/events.log"
 2. 将 [OpenAI review-agent 示例技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md) 保存到 `~/.codex/skills/.system/review-agent/SKILL.md`。[review.py](review.py) 会校验文件的 SHA-256，并以 `high` 推理档位运行审查。
 3. 在 `projects.toml` 中修改对应项目，先限定一个 MR。将下方示例中的路径和编号换成实际值。
 
-> **数据边界**　Codex CLI 在本机运行，差异、选中的源码和文档、历史问题摘要及检查结果会发送到模型服务。请先确认仓库允许这样处理。审查进程禁用 shell，GitLab 发布令牌由独立的发布器读取。
+> **数据边界**　Codex CLI 在本机运行，差异、选中的源码和文档、历史问题摘要及检查结果会发送到模型服务。请先确认仓库允许这样处理。审查进程禁用 shell，不会把项目令牌加入模型输入或 Codex 子进程环境。
 
 ```toml
 [[projects]]
@@ -91,6 +130,8 @@ chmod 600 .env
 ```
 
 参考 [.env.example](.env.example)，为每个项目填写一行 `GITLAB_BOT_TOKEN_<项目 ID>=<令牌>`，使用实际的数字 ID，不加引号。工作目录应只允许当前用户访问。不要用 shell 加载这个文件。
+
+原生模式省略 `project_id` 时使用 `glab` 和 SSH 读取项目。填写该字段后与 Compose 一样使用对应的项目令牌。
 
 开启发布前检查 `reports/` 中的 `*.pending.md`。全项目监听会重试仍有效的待发任务。发布器核对项目、Bot 身份、MR 状态和头提交，跳过已关闭或过期的版本。多次写入与 Git 推送之间无法保证原子性。
 

@@ -1,6 +1,7 @@
 """Read-only GitLab Action Cable listener for configured projects."""
 
 import argparse
+import fcntl
 import json
 import logging
 import os
@@ -15,8 +16,10 @@ from urllib.parse import quote
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
+import checks
+import publish
 import review
-from projects import DATA, HOST, Failure, glab, load
+from projects import DATA, HOST, Failure, bot_token, glab, load
 
 LOG = Path.home() / "Library/Logs/gitlab-review-bot/events.log"
 PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/Project/%d")
@@ -24,6 +27,7 @@ PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/P
 DIFF = """subscription {mergeRequestDiffGenerated(issuableId:"gid://gitlab/MergeRequest/%d")
     {... on MergeRequest {iid diffHeadSha}}}"""
 log = logging.getLogger("review")
+READY = {}
 
 
 def save(path, state):
@@ -314,6 +318,8 @@ class Listener:
                 )
                 self.last_status = now
                 self.ready = True
+            if self.ready and not self.pending:
+                READY[self.project.policy.path] = time.monotonic()
 
 
 def listen(policy):
@@ -328,7 +334,11 @@ def listen(policy):
                 project.id,
                 policy.review_mrs if policy.auto_review else "off",
             )
-            token = glab("config", "get", "token", "--host", HOST)
+            token = (
+                bot_token(project.id)
+                if policy.project_id
+                else glab("config", "get", "token", "--host", HOST)
+            )
             if not token:
                 raise Failure("missing glab token")
             with (
@@ -351,6 +361,7 @@ def listen(policy):
             Failure,
             json.JSONDecodeError,
         ) as exc:
+            READY.pop(policy.path, None)
             if time.monotonic() - start > 120:
                 delay = 3
             reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
@@ -372,10 +383,14 @@ def main():
     actions.add_argument("--reload", action="store_true")
     args = parser.parse_args()
     policies = load()
+    if args.reload and checks.BROKER is not None:
+        parser.error("use docker compose up -d --force-recreate")
     if args.check or args.reload:
         for policy in policies:
             project = policy.resolve()
             project.get("?state=opened&per_page=1")
+            if policy.project_id is not None:
+                publish.identity(project)
             print(
                 f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} publish={policy.publish or 'off'}"
             )
@@ -391,12 +406,26 @@ def main():
             )
         return
     DATA.mkdir(parents=True, exist_ok=True)
+    # Both native and Compose deployments share this state and publication queue.
+    with (DATA / "listener.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("another listener owns the state directory") from None
+        run(policies)
+
+
+def run(policies):
     LOG.parent.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(LOG, maxBytes=2_000_000, backupCount=4)
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
     log.addHandler(handler)
+    if checks.BROKER is not None:
+        console = logging.StreamHandler()
+        console.setFormatter(handler.formatter)
+        log.addHandler(console)
     log.setLevel(logging.INFO)
     log.info(
         "START projects=%d queue_only=%d publishing_projects=%d",
@@ -413,6 +442,10 @@ def main():
         thread.start()
     # A crashed listener must not leave a silently half-running service.
     while all(t.is_alive() for t in threads):
+        if checks.BROKER is not None and all(
+            time.monotonic() - READY.get(p.path, float("-inf")) < 75 for p in policies
+        ):
+            Path("/tmp/subscriptions-ready").touch()
         time.sleep(5)
     raise SystemExit("listener thread stopped")
 
