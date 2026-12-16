@@ -84,6 +84,8 @@ publish = false
 - 首次扫描把已有开放 PR 作为基线。每五分钟用条件请求同步开放 PR，发现新的非草稿 PR、草稿转为就绪或非草稿追加提交时入队。密集推送可能合并为一次审查，扫描间已关闭的 PR 可能不会被发现。增量和重放基于本机实际记录的版本。要立即预览已有 PR，执行 `docker compose run --rm review-bot review github:owner/repo 42 --preview-note`。该 PR 必须在审查范围内。
 - 报告保存在 `reports/github-67890/mr-42/`。测试配置使用 `[github-67890]`，准备依赖镜像时也使用 `github-67890`。同编号的 GitLab 项目仍使用数字编号。更新配置后执行 `docker compose run --rm review-bot --check` 和 `docker compose up -d --force-recreate --wait`。
 
+如果令牌能编辑评论，但 GitHub 拒绝解决或重新打开讨论，请核对仓库范围和权限。[GitHub 社区的复现](https://github.com/orgs/community/discussions/204269)显示，细粒度令牌可能还需要 Contents 读写权限。该权限也允许写入仓库内容，仅在接受此范围时启用，并将令牌限定到目标仓库。
+
 ### 可选的 GitHub Webhook
 
 需要即时触发时，在 GitHub 项目表设置 `webhook = true`，在 `.env` 中设置 `GITHUB_WEBHOOK_SECRET_67890`，可用 `openssl rand -hex 32` 生成。为每个仓库设置独立密钥。
@@ -188,6 +190,8 @@ GitLab 原生模式省略 `project_id` 时使用 `glab` 和 SSH 读取项目。�
 开启发布前检查 `reports/` 中的 `*.pending.md`。全项目监听会重试仍有效的待发任务。发布器核对项目、Bot 身份、MR 状态和头提交，跳过已关闭或过期的版本。多次写入与 Git 推送之间无法保证原子性。
 
 GitHub 扫描会保留未完成的任务，直到按配置生成正式报告、写入待发文件或确认发布结果。升级时，只有与旧版预览完全匹配的待发意见会自动转换格式。手动或自动发布成功并读回后，服务在正式报告目录写入 `<SHA>.sent.md`。同一提交再次转为就绪时，自动任务会跳过已发送的意见。
+
+同一 MR 或 PR 的手动和自动发布共用正式报告目录中的 `.publishing` 空目录锁。宿主机与容器必须共享同一个 `reports/` 目录。等待 180 秒仍被占用会报 `publication_busy`，不会抢占正在进行的发布。异常退出可能留下锁。确认宿主机及容器均无该请求的发布任务后，用 `rmdir` 移除对应的空锁目录，再核对当前提交和待发意见并重试。
 
 ## Docker 检查
 

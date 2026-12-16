@@ -1,12 +1,13 @@
 """Provider-specific note publishers. Never expose the write identity to a reviewer."""
 
-import fcntl
 import logging
 import re
+import time
+from contextlib import contextmanager
 
 from context import Snapshot
 from notes import REPORTS, Plan, checked, prose, translate
-from projects import DATA, Failure, bot_token, gitlab, is_draft
+from projects import Failure, bot_token, gitlab, is_draft
 
 
 def identity(project):
@@ -268,15 +269,33 @@ def stage_note(plan, pending):
     tmp.replace(pending)
 
 
+@contextmanager
+def publication_lock(home):
+    # Docker Desktop and macOS may both acquire flock on the same bind mount.
+    # mkdir is atomic across the two kernels. Never evict a slow publisher.
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = home / ".publishing"
+    deadline = time.monotonic() + 180
+    while True:
+        try:
+            lock.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise Failure("publication_busy") from None
+            time.sleep(0.25)
+    try:
+        yield
+    finally:
+        lock.rmdir()
+
+
 def publish(project, iid, sha, path, *, automatic=False):
     iid = str(int(iid))
-    folder = DATA / "publication"
-    folder.mkdir(mode=0o700, exist_ok=True)
     home = REPORTS / str(project.id) / f"mr-{iid}"
     pending = home / f"{sha}.pending.md"
     sent = home / f"{sha}.sent.md"
-    with (folder / f"{project.id}-{iid}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with publication_lock(home):
         # A manual publication may have completed while the worker was waiting.
         if automatic and sent.is_file():
             return
@@ -320,7 +339,6 @@ def publish(project, iid, sha, path, *, automatic=False):
 
         # Promoted replay versions take precedence over same-SHA legacy reports.
         if path.parent != home:
-            home.mkdir(mode=0o700, parents=True, exist_ok=True)
             for r in plan.series:
                 src = path.with_name(r.sha + ".md")
                 dest = (home / src.name).with_suffix(".published.md")
