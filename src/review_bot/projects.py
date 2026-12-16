@@ -11,8 +11,6 @@ from pathlib import Path
 from review_bot.paths import APP
 
 HOST = os.environ.get("GITLAB_HOST", "").lower()
-if HOST and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", HOST):
-    raise ValueError("GITLAB_HOST must be a hostname without a scheme, port or path")
 
 CONFIG = APP / "projects.toml"
 
@@ -165,6 +163,10 @@ class Policy:
 
 
 def load(path=CONFIG):
+    if HOST and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", HOST):
+        raise ValueError(
+            "GITLAB_HOST must be a hostname without a scheme, port or path"
+        )
     with path.open("rb") as f:
         data = tomllib.load(f)
     if set(data) != {"projects"} or not isinstance(data["projects"], list):

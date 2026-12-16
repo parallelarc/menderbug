@@ -5,7 +5,8 @@
 在仓库根目录编辑 `.env` 和 `projects.toml`。凭证写入 `.env`，每个仓库在 `projects.toml` 中使用一个独立的 `[[projects]]` 表。只保留需要的项目。下文的命令均在仓库根目录执行。
 
 - [环境变量示例](../examples/env.example) 展示令牌名称和可选的挂载路径。
-- [项目示例](../examples/projects.toml) 默认将报告保存在本机。仅接入 GitHub 时，删除 GitLab 示例并启用 GitHub 配置。
+- 运行 `./bot init gitlab` 或 `./bot init github` 生成初始配置。追加项目时，将[GitLab 模板](../examples/projects.toml)或 [GitHub 模板](../examples/github.toml)中的项目表复制到已有的 `projects.toml` 末尾，修改路径与编号。两者可同时使用。
+- 使用普通用户管理配置，执行 `chmod 600 .env projects.toml` 限制读取权限。不要在 Shell 中加载 `.env`。
 - 已运行的服务需要在当前任务完成后[重建容器](operations.md#更新服务)才能加载新配置。
 
 ## GitLab
@@ -49,10 +50,10 @@ GitHub 在 TLS 握手期间提前断开时，服务会在发送 HTTP 请求前�
 
 ### 可选的 GitHub Webhook
 
-需要即时触发时，在项目表设置 `webhook = true`，在 `.env` 设置 `GITHUB_WEBHOOK_SECRET_67890`，每个仓库使用不同的随机密钥。叠加 [compose.webhook.yaml](../compose.webhook.yaml) 并重建容器。
+需要即时触发时，在项目表设置 `webhook = true`，在 `.env` 设置 `GITHUB_WEBHOOK_SECRET_67890`，每个仓库使用不同的随机密钥。在 macOS 的 `.env` 中设置 `COMPOSE_FILE=compose.yaml:compose.webhook.yaml` 以启用 [Webhook 配置](../compose.webhook.yaml)。已开启增强模式时，在现有值末尾追加 `:compose.webhook.yaml`。
 
 ```sh
-docker compose -f compose.yaml -f compose.webhook.yaml up -d --force-recreate --wait
+./bot up
 ```
 
 端口只映射到宿主机 `127.0.0.1:8765`。让受信任的 HTTPS 反向代理把请求转发到 `/github`，保留原始请求体和签名。Webhook 使用 JSON、相同密钥和 Pull requests 事件。服务[验证签名](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)和仓库身份后唤醒 API 同步。可选的 Pull request reviews、Pull request review comments、Issue comments 只记录相关事件元数据。
@@ -67,13 +68,13 @@ GitLab 和 GitHub 默认只审查同仓库分支。服务用平台返回的来�
 fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 ```
 
-等当前任务结束后执行 `docker compose up -d --force-recreate --wait`。已开放且符合审查范围的请求会在同步时被检查，无需再次推送。追加提交后须重新核准新 SHA。删除授权并重建容器即可撤回。草稿规则、测试和发布设置同样适用。开启[增强模式](checks.md)的项目**可能执行获准提交的代码**。Fork 测试失败时使用目标分支的合并基准做对照，避免运行其他 Fork 提交。
+等当前任务结束后执行 `./bot up`。已开放且符合审查范围的请求会在同步时被检查，无需再次推送。追加提交后须重新核准新 SHA。删除授权并重建容器即可撤回。草稿规则、测试和发布设置同样适用。开启[增强模式](checks.md)的项目**可能执行获准提交的代码**。Fork 测试失败时使用目标分支的合并基准做对照，避免运行其他 Fork 提交。
 
 每个仓库默认最多有 10 个请求等待审查。可在对应的项目表中将 `queue_limit` 设为正整数。全服务同时只执行一个任务，执行中的任务不占等待名额。服务不限制每天的审查次数。
 
 同一请求只保留最新的待审提交。队满时，服务会在后续同步中继续处理仍符合条件的请求，通常每五分钟同步一次。多个请求同时等待时，已开始处理的请求移到轮转末尾，新请求排在已有请求之后。同步进度和轮转顺序保存在 `BOT_DATA`，重启后接续。
 
-`docker compose run --rm review-bot --check` 显示各仓库的排队上限和授权条数。`REVIEW_DEFERRED` 或同步日志中的 `deferred` 表示任务延后。
+`./bot check` 显示各仓库的排队上限和授权条数。`REVIEW_DEFERRED` 或同步日志中的 `deferred` 表示任务延后。
 
 待审请求离开开放列表时，服务每轮最多核对 `queue_limit` 个此类请求。`RECHECK_DEFERRED` 表示本次未核实某个请求，后续同步会接续核对。平台返回 404、请求转为草稿或来源不再受信任时，移除对应的待审记录。
 

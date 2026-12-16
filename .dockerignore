@@ -4,6 +4,7 @@
 !docker/Bot.Dockerfile
 !docker/Deps.Dockerfile
 !docker/install_codex.py
+!docker/install_skill.py
 !docker/prepare.py
 **/*.local.*
 **/__pycache__/**

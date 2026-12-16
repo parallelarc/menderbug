@@ -22,33 +22,30 @@
 
 ## 快速开始
 
-在仓库根目录执行以下命令。使用 Docker Engine 和 Compose V2 或更高版本，运行 Linux 容器。支持 ARM64 和 AMD64，宿主机无需安装 Python。建议使用仅当前用户可访问的工作目录。
+准备好能运行 Linux 容器的 Docker 和支持 `--wait` 的 Compose V2 或更高版本，以及已登录的 Codex 文件 `~/.codex/auth.json`。支持 ARM64 和 AMD64，宿主机无需安装 Python。以下命令在仓库根目录执行。
 
-### 1. 准备 Codex
-
-准备已登录的 Codex 账号文件 `~/.codex/auth.json` 和 [OpenAI review-agent 官方示例技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)。将该版本的原始文件保存到 `~/.codex/skills/.system/review-agent/SKILL.md`。两者由 Compose 只读挂载。也可以在 `.env` 中用 `CODEX_AUTH_FILE`、`REVIEW_SKILL_FILE` 指定绝对路径。启用审查时会校验技能摘要和登录状态，推理档位为 `high`。
-
-### 2. 配置仓库
+### 1. 选择平台
 
 ```sh
-umask 077
-test -e .env || cp -n examples/env.example .env
-test -e projects.toml || cp -n examples/projects.toml projects.toml
-chmod 600 .env projects.toml
+./bot init github
 ```
 
-按 [GitHub](docs/configuration.md#github) 或 [GitLab](docs/configuration.md#gitlab) 的说明编辑根目录的两个文件，替换示例仓库和数字编号。令牌只写入 `.env`，不要把它当作 Shell 脚本加载。首次试用建议保留 `publish = false`。
+接入 GitLab 时改用 `./bot init gitlab`。`init` 只创建缺少的文件，权限为 `600`。重复执行会保留现有内容。接入多个平台时，在同一份配置中[追加仓库](docs/configuration.md)。
 
-### 3. 检查并启动
+### 2. 填写仓库信息
+
+- 在 `projects.toml` 替换仓库路径和数字 `project_id`。首次使用保留 `publish = false`，只生成本地报告。
+- 在 `.env` 按需填写[GitHub 令牌](docs/configuration.md#github)或 [GitLab 主机和项目令牌](docs/configuration.md#gitlab)，令牌变量名末尾的编号须与仓库一致。公开 GitHub 仓库可匿名读取。登录文件在其他位置时设置 `CODEX_AUTH_FILE` 为绝对路径。
+
+### 3. 启动
 
 ```sh
-docker compose run --rm review-bot --check
-docker compose up -d --wait
-docker compose ps
-docker compose logs -f --tail 50 review-bot
+./bot up
 ```
 
-首次启动会构建镜像。`--check` 只检查配置、身份和连接。每个仓库应出现一条 `READY`。首次连接默认把已有请求作为基线。此后创建非草稿请求、将草稿转为就绪或推送新提交，查看 `REVIEW_START`、`REVIEW_DONE` 和 `reports/` 下的报告。
+首次构建会下载并校验固定版本的 [OpenAI review-agent 官方技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)。容器只读挂载登录文件，审查使用 `high` 推理档位。启动前自动检查配置、登录和各仓库连接，随后等待容器健康。只做检查可用 `./bot check`。
+
+用 `./bot status` 查看健康状态。运行 `docker compose logs -f --tail 50 review-bot`，每个仓库应出现一条 `READY`。首次连接默认把已有请求作为基线。此后创建非草稿请求、将草稿转为就绪或推送新提交，查看 `REVIEW_START`、`REVIEW_DONE` 和 `reports/` 下的报告。
 
 退出日志查看不会停止服务。停止服务使用 `docker compose down`。
 

@@ -9,9 +9,10 @@ import stat
 import subprocess
 import sys
 import threading
+import tomllib
 from pathlib import Path
 
-from review_bot import projects, service
+from review_bot import paths, projects, service
 from review_bot.projects import Failure
 from review_bot.review import checks, codex
 
@@ -84,6 +85,64 @@ def start_broker(group, profiles):
     return pid
 
 
+def check_codex():
+    try:
+        codex.review_prompt({})
+    except codex.ReviewError as exc:
+        raise SystemExit(
+            f"内置 review-agent 校验失败 ({exc})，请重新构建镜像。"
+        ) from None
+    try:
+        # The CLI can report a successful login even for an empty JSON object.
+        with (Path.home() / ".codex/auth.json").open("rb") as file:
+            auth = json.load(file)
+        if not isinstance(auth, dict) or not auth:
+            raise ValueError
+        subprocess.run(
+            ["codex", "login", "status"],
+            check=True,
+            timeout=30,
+            capture_output=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit(
+            "Codex 登录检查失败，请重新登录并核对 CODEX_AUTH_FILE。"
+        ) from None
+
+
+def check_projects(policies, profiles):
+    for path in (paths.DATA, paths.LOG.parent, paths.REPORTS):
+        if not path.is_dir() or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+            raise SystemExit(f"目录不可读写，请核对挂载目录的属主和权限 {path}")
+
+    failed = False
+    for policy in policies:
+        try:
+            project = policy.resolve()
+            project.check()
+        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+            # Provider responses and transport errors can contain sensitive data.
+            reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+            if reason == "bot_env_needs_private_permissions":
+                hint = "确认 .env 与 projects.toml 属主一致，执行 chmod 600 .env"
+            elif policy.provider == "github":
+                hint = f"核对项目路径、编号、GITHUB_TOKEN_{policy.project_id} 和 github_bot_login"
+                if policy.webhook:
+                    hint += f"，以及 GITHUB_WEBHOOK_SECRET_{policy.project_id}"
+            else:
+                hint = f"核对 GITLAB_HOST、项目路径、编号和项目令牌 GITLAB_BOT_TOKEN_{policy.project_id}"
+            print(f"{policy.label} 检查失败 ({reason})，请{hint}。", file=sys.stderr)
+            failed = True
+            continue
+        print(
+            f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} "
+            f"publish={policy.publish or 'off'} checks={policy.key in profiles} "
+            f"queue_limit={policy.queue_limit} fork_approvals={len(policy.fork_approvals)}"
+        )
+    if failed:
+        raise SystemExit(1)
+
+
 def start():
     parser = argparse.ArgumentParser(prog="review-bot", allow_abbrev=False)
     parser.add_argument(
@@ -102,7 +161,14 @@ def start():
     os.setgroups([])
     os.setegid(gid)
     os.seteuid(uid)
-    policies = projects.load()
+    try:
+        policies = projects.load()
+    except (tomllib.TOMLDecodeError, UnicodeError):
+        raise SystemExit("请检查 projects.toml 的 TOML 语法和 UTF-8 编码。") from None
+    except OSError:
+        raise SystemExit("无法读取 projects.toml，请检查文件类型和权限。") from None
+    except (ValueError, TypeError) as exc:
+        raise SystemExit(f"请检查 projects.toml 和 .env 中的配置 ({exc})") from None
     engine_path = Path("/var/run/docker.sock")
     enhanced = os.environ.get("REVIEW_BOT_CHECKS") == "1"
     profiles = {}
@@ -119,11 +185,16 @@ def start():
             )
         if not checks.CONFIG.is_file():
             raise Failure("checks.toml required in checks mode")
-        profiles = {
-            p.key: profile
-            for p in policies
-            if p.auto_review and (profile := checks.local_checks(p.key))
-        }
+        try:
+            profiles = {
+                p.key: profile
+                for p in policies
+                if p.auto_review and (profile := checks.local_checks(p.key))
+            }
+        except (OSError, ValueError):
+            raise SystemExit(
+                "请检查 checks.toml 的权限、TOML 语法和测试配置。"
+            ) from None
     elif engine_path.exists():
         raise Failure("unexpected Docker socket in static mode")
 
@@ -142,21 +213,17 @@ def start():
         threading.Thread(target=monitor, args=(broker,), daemon=True).start()
 
     if any(p.auto_review for p in policies):
-        codex.review_prompt({})
-        subprocess.run(["codex", "login", "status"], check=True, timeout=30)
+        check_codex()
+        if args.check:
+            print("Codex 登录状态检查通过")
     if args.check:
-        for policy in policies:
-            project = policy.resolve()
-            project.check()
-            print(
-                f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} "
-                f"publish={policy.publish or 'off'} checks={policy.key in profiles} "
-                f"queue_limit={policy.queue_limit} "
-                f"fork_approvals={len(policy.fork_approvals)}"
-            )
+        check_projects(policies, profiles)
         return
     service.main(policies)
 
 
 if __name__ == "__main__":
-    start()
+    try:
+        start()
+    except Failure as exc:
+        raise SystemExit(str(exc)) from None

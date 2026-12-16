@@ -1,0 +1,69 @@
+#!/bin/sh
+# Only bootstrap local files and drive Docker Compose. Never source .env.
+set -eu
+CDPATH='' cd -P "$(dirname "$0")"
+umask 077
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'HELP'
+./bot init [gitlab|github]   创建缺少的本机配置，默认 GitLab
+./bot check                  构建镜像并检查登录、配置和仓库连接
+./bot up                     通过检查后启动或更新服务
+./bot status                 查看容器运行和健康状态
+HELP
+}
+
+initialize_file() {
+    if [ -L "$2" ]; then
+        fail "$2 是符号链接，请先确认文件位置。"
+    elif [ -f "$2" ]; then
+        printf '保留 %s\n' "$2"
+    elif [ -e "$2" ]; then
+        fail "$2 应为普通文件。"
+    else
+        cp -n "$1" "$2"
+        printf '已创建 %s\n' "$2"
+    fi
+}
+
+case "${1:-help}" in
+    init)
+        [ "$#" -le 2 ] || fail "用法为 ./bot init [gitlab|github]"
+        case "${2:-gitlab}" in
+            gitlab) template=examples/projects.toml ;;
+            github) template=examples/github.toml ;;
+            *) fail "请选择 gitlab 或 github。" ;;
+        esac
+        initialize_file examples/env.example .env
+        initialize_file "$template" projects.toml
+        echo '按 docs/configuration.md 填写仓库路径、数字编号和所需凭证，然后运行 ./bot up。'
+        exit 0 ;;
+    help|-h|--help) usage; exit 0 ;;
+    check|up|status) [ "$#" -eq 1 ] || fail "请运行 ./bot help 查看用法。" ;;
+    *) usage >&2; exit 1 ;;
+esac
+
+command -v docker >/dev/null || fail "请安装支持 Docker Compose 的容器运行环境。"
+docker compose version >/dev/null 2>&1 || fail "请安装 Docker Compose V2 或更高版本。"
+docker info >/dev/null 2>&1 || fail "无法连接 Docker，请启动容器运行环境并检查当前 Docker 上下文。"
+docker compose config -q >/dev/null 2>&1 || fail "无法解析 Compose 配置，请核对 .env 和 COMPOSE_FILE。"
+if [ "$1" = status ]; then
+    exec docker compose ps --all review-bot
+fi
+for file in .env projects.toml; do
+    [ -f "$file" ] && [ -r "$file" ] || fail "找不到可读的 ${file}，请先运行 ./bot init 或 ./bot init github。"
+done
+
+docker compose build review-bot
+docker compose run --rm --no-deps -T --pull never review-bot --check ||
+    fail "检查未通过。请核对上方提示、CODEX_AUTH_FILE 和挂载文件，详见 docs/operations.md。"
+if [ "$1" = up ]; then
+    docker compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 150 review-bot ||
+        fail "服务未就绪，请查看 docker compose logs --tail 50 review-bot。"
+    docker compose ps review-bot
+fi

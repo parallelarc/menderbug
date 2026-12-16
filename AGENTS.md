@@ -6,7 +6,7 @@
 
 ## 目录约定
 
-[源码导览](docs/architecture.md) 标明各模块的职责。Python 源码放在 `src/review_bot/`，平台专属逻辑归入 `github/` 或 `gitlab/`，共用审查和发布逻辑分别归入 `review/` 和 `publication/`。容器构建文件放在 `docker/`，部署示例放在 `examples/`。保持根目录的 Compose 命令、配置和数据路径稳定。
+[源码导览](docs/architecture.md) 标明各模块的职责。Python 源码放在 `src/review_bot/`，平台专属逻辑归入 `github/` 或 `gitlab/`，共用审查和发布逻辑分别归入 `review/` 和 `publication/`。容器构建文件放在 `docker/`，部署示例放在 `examples/`。根目录的 [bot](bot) 只初始化配置并调用 Compose，不加载凭证、不在宿主机运行审查。保持 Compose 命令、配置和数据路径稳定。
 
 ## 权限与数据
 
