@@ -287,8 +287,9 @@ def publish(project, iid, sha, path, *, automatic=False):
                 log.info("NOTE_QUEUED project=%s mr=%s sha=%s", project.id, iid, sha)
                 return
         elif plan.github:
+            # An explicit replay can differ from the queued report for this SHA.
             preview = plan.preview()
-            if pending.is_file():
+            if path.parent == home and pending.is_file():
                 stage_note(plan, pending)
         try:
             if plan.github:
