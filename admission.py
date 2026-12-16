@@ -60,10 +60,12 @@ class ReviewQueue:
 
     def batch(self, project, candidates, unchecked, previous):
         limit = project.policy.queue_limit
-        outstanding = [iid for iid, _ in candidates] + list(unchecked)
+        # For a temporarily unavailable request, keep its last observed SHA
+        # for rotation only. It is not eligible for this batch.
+        heads = dict(candidates) | unchecked
+        outstanding = list(heads)
         if len(outstanding) > limit:
             outstanding.sort(key=int)
-        eligible = set(outstanding)
         # Keep the running head recoverable on disk, behind every actual
         # waiter. A newer head of that same request still needs a queue slot.
         with self.changed:
@@ -73,16 +75,17 @@ class ReviewQueue:
             # arrival must not jump ahead of an older request waiting to retry.
             prior = self.rotation[project.id] + [iid for iid, _ in previous]
             order = OrderedDict.fromkeys(
-                iid for iid in prior + outstanding if iid in eligible
+                iid for iid in prior + outstanding if iid in heads
             )
             active = (
                 self.running[1:3]
                 if self.running and self.running[0].id == project.id
                 else None
             )
-            if active and any(tuple(pair) == active for pair in candidates):
+            if active and heads.get(active[0]) == active[1]:
                 # The branch may have moved back to the running commit.
-                self.waiting.pop((project.id, active[0]), None)
+                if active[0] not in unchecked:
+                    self.waiting.pop((project.id, active[0]), None)
                 order.move_to_end(active[0])
             queued = {iid for pid, iid in self.waiting if pid == project.id}
             self._remember(project, list(order))
