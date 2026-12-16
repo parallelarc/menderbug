@@ -1,23 +1,26 @@
-"""Build offline dependency images from operator-approved snapshots only. Run in a trusted CPython 3.12 venv."""
+"""Stage approved lock files and dependencies in the one-shot preparation container."""
 
 import argparse
 import hashlib
+import http.client
 import json
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
-from importlib.metadata import distribution
+from importlib.metadata import distributions
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import parse_wheel_filename
 
-root = Path(__file__).resolve().parent
-data = Path.home() / "Library/Application Support/gitlab-review-bot"
+git_cache = Path("/git")
+output = Path("/trusted-deps")
+private_site = Path("/private")
 platforms = [f"manylinux_2_{v}_aarch64" for v in range(36, 16, -1)] + [
     "manylinux2014_aarch64"
 ]
@@ -46,31 +49,32 @@ def wheel(pkg, cache):
         return target
     for host in ("pypi.tuna.tsinghua.edu.cn", "files.pythonhosted.org"):
         with tempfile.NamedTemporaryFile(dir=cache) as f:
-            res = subprocess.run(
-                check=False,
-                args=[
-                    "curl",
-                    "-fsS",
-                    "--max-time",
-                    "140",
-                    "--retry",
-                    "1",
-                    "-o",
-                    f.name,
-                    "https://" + host + url.path,
-                ],
-            )
-            if (
-                not res.returncode
-                and hashlib.sha256(Path(f.name).read_bytes()).hexdigest() == expected
-            ):
+            conn = http.client.HTTPSConnection(host, timeout=140)
+            try:
+                conn.request("GET", url.path)
+                response = conn.getresponse()
+                if response.status != 200:
+                    continue
+                shutil.copyfileobj(response, f)
+            except (OSError, http.client.HTTPException):
+                continue
+            finally:
+                conn.close()
+            f.seek(0)
+            if hashlib.file_digest(f, "sha256").hexdigest() == expected:
                 shutil.copyfile(f.name, target)
                 return target
     raise RuntimeError(name)
 
 
 def private(pkg, dest):
-    dist = distribution(pkg["name"])
+    # Inspect metadata without importing private code or processing .pth files.
+    matches = list(distributions(name=pkg["name"], path=[str(private_site)]))
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected one trusted distribution for {pkg['name']} in /private"
+        )
+    dist = matches[0]
     if dist.version != pkg["version"] or "Tag: py3-none-any" not in dist.read_text(
         "WHEEL"
     ):
@@ -91,22 +95,35 @@ def private(pkg, dest):
             raise ValueError("unexpected native dependency")
         path = dest / str(item)
         path.parent.mkdir(exist_ok=True, parents=True)
-        shutil.copyfile(dist.locate_file(item), path)
+        source = Path(dist.locate_file(item)).resolve(strict=True)
+        if not source.is_relative_to(private_site):
+            raise ValueError("private dependency outside /private")
+        shutil.copyfile(source, path)
 
 
-def build(pid, sha, stage=False, data_dir=data):
-    repo = data_dir / "git" / f"{pid}.git"
+def stage(pid, sha):
+    # The listener creates its Git cache with mode 0700. Drop privileges before
+    # opening the repository, reading private packages or making network calls.
+    if os.getuid() == 0:
+        owner = git_cache.stat()
+        os.setgroups([])
+        os.setgid(owner.st_gid or 10001)
+        os.setuid(owner.st_uid or 10001)
+    repo = git_cache / f"{pid}.git"
+    if not os.access(repo, os.R_OK | os.X_OK):
+        raise PermissionError("Expected a readable cached repository in /git")
+    if not os.access(output, os.W_OK | os.X_OK):
+        raise PermissionError("Git cache owner needs write access to /trusted-deps")
     lock = subprocess.check_output(["git", "-C", repo, "show", f"{sha}:uv.lock"])
-    cache = data_dir / "wheels"
+    cache = output / ".wheels"
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     digest = hashlib.sha256(lock).hexdigest()
-    if stage:
-        parent = root.parent / "trusted-deps" / pid
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target = parent / digest
-        if target.exists():
-            raise FileExistsError(target)
-    with tempfile.TemporaryDirectory(dir=parent if stage else None) as tmp:
+    parent = output / pid
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = parent / digest
+    if target.exists():
+        raise FileExistsError(target)
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
         dest = Path(tmp)
         deps = dest / "wheels"
         deps.mkdir()
@@ -125,56 +142,29 @@ def build(pid, sha, stage=False, data_dir=data):
         with ThreadPoolExecutor(8) as pool:
             for path in pool.map(lambda pkg: wheel(pkg, cache), packages):
                 shutil.copyfile(path, deps / path.name)
-        if stage:
-            (dest / "uv.lock").write_bytes(lock)
-            files = {}
-            for path in dest.rglob("*"):
-                if path.is_file():
-                    with path.open("rb") as stream:
-                        files[str(path.relative_to(dest))] = hashlib.file_digest(
-                            stream, "sha256"
-                        ).hexdigest()
-            (dest / "manifest.json").write_text(json.dumps(files, sort_keys=True))
-            dest.rename(target)
-            print(target, flush=True)
-            return
-        tag = f"local/mr-test-{pid}:{digest[:16]}"
-        subprocess.run(
-            [
-                "docker",
-                "build",
-                "--network=none",
-                "-t",
-                tag,
-                "--label",
-                f"lock.sha256={digest}",
-                "-f",
-                root / "Deps.Dockerfile",
-                dest,
-            ],
-            check=True,
-        )
-        print(tag, flush=True)
+        (dest / "uv.lock").write_bytes(lock)
+        files = {}
+        for path in dest.rglob("*"):
+            if path.is_file():
+                with path.open("rb") as stream:
+                    files[str(path.relative_to(dest))] = hashlib.file_digest(
+                        stream, "sha256"
+                    ).hexdigest()
+        (dest / "manifest.json").write_text(json.dumps(files, sort_keys=True))
+        dest.rename(target)
+        print(target, flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project")
     parser.add_argument("commit")
-    parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=data,
-        help="Git and wheel cache root (Compose default: ./state)",
-    )
-    parser.add_argument(
-        "--stage",
-        action="store_true",
-        help="Stage trusted inputs for offline builds on demand",
-    )
     args = parser.parse_args()
     if not re.fullmatch(r"(?:github-)?[1-9][0-9]*", args.project):
         raise ValueError("invalid project key")
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise ValueError("expected full commit SHA")
-    build(args.project, args.commit, args.stage, args.data_dir)
+    if not Path("/.dockerenv").exists():
+        parser.error("Use the Compose prepare service")
+    os.umask(0o077)
+    stage(args.project, args.commit)

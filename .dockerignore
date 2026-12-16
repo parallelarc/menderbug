@@ -6,7 +6,6 @@
 !projects.py
 !publish.py
 !review.py
-!review_mr.py
 !runtime.py
 !requirements.txt
 !docker/
@@ -17,4 +16,4 @@ docker/**
 !github_provider.py
 !github_hooks.py
 !github_publish.py
-!review_git.py
+!docker/prepare.py

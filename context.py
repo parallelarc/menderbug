@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import PurePosixPath
 
-from projects import DATA, HOST, Failure, bot_token
+from projects import DATA, Failure, bot_token
 
 
 class Snapshot:
@@ -24,27 +24,24 @@ class Snapshot:
             if not (self.repo / "refs/snapshots" / sha).exists():
                 missing.append(f"{sha}:refs/snapshots/{sha}")
         if missing:
-            remote = f"git@{HOST}:{project.policy.path}.git"
-            extra = {}
-            if project.policy.project_id is not None:
-                host = project.policy.host
-                remote = f"https://{host}/{project.policy.path}.git"
-                if project.policy.provider == "github":
-                    username, token = "x-access-token", project.token
-                else:
-                    username, token = "oauth2", bot_token(project.id)
-                extra = {
-                    "GIT_CONFIG_COUNT": "1",
-                    "GIT_CONFIG_KEY_0": "http.followRedirects",
-                    "GIT_CONFIG_VALUE_0": "false",
-                }
-                if token:
-                    auth = base64.b64encode(f"{username}:{token}".encode()).decode()
-                    extra.update(
-                        GIT_CONFIG_COUNT="2",
-                        GIT_CONFIG_KEY_1=f"http.https://{host}/.extraHeader",
-                        GIT_CONFIG_VALUE_1="Authorization: Basic " + auth,
-                    )
+            host = project.policy.host
+            remote = f"https://{host}/{project.policy.path}.git"
+            if project.policy.provider == "github":
+                username, token = "x-access-token", project.token
+            else:
+                username, token = "oauth2", bot_token(project.id)
+            extra = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.followRedirects",
+                "GIT_CONFIG_VALUE_0": "false",
+            }
+            if token:
+                auth = base64.b64encode(f"{username}:{token}".encode()).decode()
+                extra.update(
+                    GIT_CONFIG_COUNT="2",
+                    GIT_CONFIG_KEY_1=f"http.https://{host}/.extraHeader",
+                    GIT_CONFIG_VALUE_1="Authorization: Basic " + auth,
+                )
             self.git(
                 "fetch",
                 "--quiet",
@@ -71,7 +68,7 @@ class Snapshot:
                 **os.environ,
                 **(extra or {}),
                 "GIT_TERMINAL_PROMPT": "0",
-                "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12",
+                "GIT_ALLOW_PROTOCOL": "https",
             },
             check=True,
             timeout=180,

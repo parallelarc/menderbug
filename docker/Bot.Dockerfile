@@ -3,9 +3,16 @@ FROM base AS cli
 COPY docker/install_codex.py /tmp/
 RUN --mount=type=cache,id=review-bot-cli,target=/var/cache/review-cli python /tmp/install_codex.py && codex --version
 
-FROM base AS runtime
+FROM base AS git
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git && rm -r /var/lib/apt/lists/*
 WORKDIR /app
+
+FROM git AS prepare
+RUN pip install --disable-pip-version-check --no-cache-dir 'packaging>=24'
+COPY --chmod=0444 docker/prepare.py ./
+ENTRYPOINT ["python", "-B", "/app/prepare.py"]
+
+FROM git AS runtime
 COPY requirements.txt .
 RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
 COPY --from=cli /usr/local/bin/codex /usr/local/bin/
@@ -19,9 +26,16 @@ RUN case "$TARGETARCH" in \
     python -c "import urllib.request; urllib.request.urlretrieve('https://download.docker.com/linux/debian/dists/bookworm/pool/stable/${TARGETARCH}/docker-ce-cli_29.9.3-1~debian.12~bookworm_${TARGETARCH}.deb','/tmp/cli.deb')" && \
     echo "$sum  /tmp/cli.deb" | sha256sum -c - && dpkg-deb -x /tmp/cli.deb /out
 
-FROM runtime AS bot
-COPY --from=engine /out/usr/bin/docker /usr/local/bin/
+FROM runtime AS app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/review USER=review
+# Enforce traversal permissions on the image, independent of host UID mapping.
+RUN install -d -m 0710 -g 65531 "$HOME"
 COPY --chmod=0444 *.py ./
-COPY --chmod=0555 docker/Deps.Dockerfile ./docker/
 ENTRYPOINT ["python","/app/runtime.py"]
+
+FROM app AS checks
+COPY --from=engine /out/usr/bin/docker /usr/local/bin/
+COPY --chmod=0555 docker/Deps.Dockerfile ./docker/
+ENV REVIEW_BOT_CHECKS=1
+
+FROM app AS bot

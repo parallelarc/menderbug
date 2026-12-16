@@ -1,5 +1,6 @@
 """Linux container entry point. Only a dedicated test broker has the Docker group."""
 
+import argparse
 import json
 import os
 import re
@@ -64,63 +65,97 @@ def monitor(pid):
     os._exit(1)
 
 
-def start():
-    os.umask(0o077)
-    config = projects.CONFIG.stat()
-    engine = Path("/var/run/docker.sock").stat()
-    # OrbStack reports host-owned bind mounts as the current effective user.
-    uid, gid = config.st_uid or 10001, config.st_gid or 10001
-    if (
-        not stat.S_ISSOCK(engine.st_mode)
-        or uid == engine.st_uid
-        or gid == engine.st_gid
-        or engine.st_mode & 0o002
-    ):
-        raise Failure("require a non-root config owner without Docker socket access")
-    os.setgroups([])
-    os.setegid(gid)
-    os.seteuid(uid)
-    policies = projects.load()
-    if any(p.project_id is None for p in policies):
-        raise Failure("set project_id for each Compose project")
-    profiles = {
-        p.key: profile
-        for p in policies
-        if p.auto_review and (profile := checks.local_checks(p.key))
-    }
-    os.seteuid(0)
+def start_broker(group, profiles):
     client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
     pid = os.fork()
     if not pid:
         client.close()
-        os.setgid(engine.st_gid)
-        os.setuid(65532 if uid != 65532 else 65533)
+        # Native volumes retain the staging UID. On UID-mapping mounts use a
+        # dedicated non-root user. Neither case gets the listener's home group.
+        owner = (checks.CONFIG.parent / "trusted-deps").stat().st_uid
+        os.setgid(group)
+        os.setuid(owner or 65532)
+        if os.access(projects.ENV_FILE.parent, os.X_OK):
+            raise Failure("test broker must not have access to listener credentials")
         os.environ.clear()
         os.environ.update(HOME="/nonexistent", PATH="/usr/local/bin:/usr/bin:/bin")
         serve(server, profiles)
-        return
+        raise SystemExit(0)
     server.close()
+    checks.BROKER = client
+    return pid
+
+
+def start():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument(
+        "--check", action="store_true", help="check connections and exit"
+    )
+    args = parser.parse_args()
+    if not Path("/.dockerenv").exists():
+        parser.error("Run Review Bot with Docker Compose")
+    os.umask(0o077)
+    home = projects.ENV_FILE.parent.stat()
+    if home.st_uid or not home.st_gid or stat.S_IMODE(home.st_mode) != 0o710:
+        raise Failure("require a private listener home in the image")
+    config = projects.CONFIG.stat()
+    # OrbStack reports host-owned bind mounts as the current effective user.
+    uid, gid = config.st_uid or 10001, config.st_gid or 10001
+    os.setgroups([])
+    os.setegid(gid)
+    os.seteuid(uid)
+    policies = projects.load()
+    engine_path = Path("/var/run/docker.sock")
+    enhanced = os.environ.get("REVIEW_BOT_CHECKS") == "1"
+    profiles = {}
+    if enhanced:
+        engine = engine_path.stat()
+        if (
+            not stat.S_ISSOCK(engine.st_mode)
+            or uid == engine.st_uid
+            or engine.st_gid in (gid, home.st_gid)
+            or engine.st_mode & 0o002
+        ):
+            raise Failure(
+                "require a non-root config owner without Docker socket access"
+            )
+        if not checks.CONFIG.is_file():
+            raise Failure("checks.toml required in checks mode")
+        profiles = {
+            p.key: profile
+            for p in policies
+            if p.auto_review and (profile := checks.local_checks(p.key))
+        }
+    elif engine_path.exists():
+        raise Failure("unexpected Docker socket in static mode")
+
+    os.seteuid(0)
+    broker = (
+        start_broker(engine.st_gid, profiles) if profiles and not args.check else None
+    )
+    # Grant traversal only after the broker has forked, even if the broker
+    # shares the host UID needed to read private dependencies.
+    os.setgroups([home.st_gid])
     os.setgid(gid)
     os.setuid(uid)
-    if os.access("/var/run/docker.sock", os.W_OK):
+    if os.access(engine_path, os.W_OK):
         raise Failure("listener must not have Docker socket access")
-    threading.Thread(target=monitor, args=(pid,), daemon=True).start()
-    checks.BROKER = client
-    if sys.argv[1:] == ["--check"] and any(p.auto_review for p in policies):
+    if broker is not None:
+        threading.Thread(target=monitor, args=(broker,), daemon=True).start()
+
+    if any(p.auto_review for p in policies):
         review.review_prompt({})
-        subprocess.run(["codex", "login", "status"], check=True)
-    if sys.argv[1:2] == ["git"]:
-        import review_git
-
-        del sys.argv[1]
-        review_git.main()
-    elif sys.argv[1:2] == ["review"]:
-        import review_mr
-
-        del sys.argv[1]
-        review_mr.main()
-    else:
-        listener.main()
+        subprocess.run(["codex", "login", "status"], check=True, timeout=30)
+    if args.check:
+        for policy in policies:
+            project = policy.resolve()
+            project.check()
+            print(
+                f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} "
+                f"publish={policy.publish or 'off'} checks={policy.key in profiles}"
+            )
+        return
+    listener.main(policies)
 
 
 if __name__ == "__main__":

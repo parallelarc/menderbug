@@ -43,7 +43,7 @@ def dispatch(routes, body, signature, event):
     return True
 
 
-def start(policies, wakes, *, container):
+def start(policies, wakes):
     routes = {
         p.project_id: (
             p,
@@ -86,5 +86,5 @@ def start(policies, wakes, *, container):
             self.send_response(202 if ok else 403)
             self.end_headers()
 
-    server = HTTPServer(("0.0.0.0" if container else "127.0.0.1", 8765), Handler)
+    server = HTTPServer(("0.0.0.0", 8765), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

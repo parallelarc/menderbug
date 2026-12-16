@@ -176,6 +176,7 @@ def parse(project, iid, sha, body):
 
 
 def preferred(path):
+    # Older versions could pin an explicitly published report for this SHA.
     pinned = path.with_suffix(".published.md")
     return pinned if pinned.is_file() else path
 
