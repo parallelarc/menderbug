@@ -76,6 +76,8 @@ publish = false
 
 默认每五分钟通过条件请求同步开放的 PR。密集推送可能只审查最后一次，两轮扫描之间关闭的 PR 可能不会被发现。历史版本以本机实际记录为准。
 
+GitHub 在 TLS 握手期间提前断开时，服务会在发送 HTTP 请求前最多再尝试两次，日志记录 `GITHUB_TLS_RETRY`。证书验证失败时直接报错。写入开始后如连接中断，待发任务会在后续同步时重新核对远端评论和提交状态。
+
 ### 可选的 GitHub Webhook
 
 需要即时触发时，在项目表设置 `webhook = true`，在 `.env` 设置 `GITHUB_WEBHOOK_SECRET_67890`，每个仓库使用不同的随机密钥。叠加 [compose.webhook.yaml](compose.webhook.yaml) 并重建容器。

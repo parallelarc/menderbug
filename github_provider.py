@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import ssl
 import time
 
 import projects
@@ -42,7 +43,19 @@ def request(token, path, payload=None, method=None, cache=None):
         headers["Authorization"] = "Bearer " + token
     if cache is not None and path in cache:
         headers["If-None-Match"] = cache[path][0]
-    conn = http.client.HTTPSConnection("api.github.com", timeout=30)
+    # A TLS EOF during setup cannot have submitted a comment. After request()
+    # starts, leave ambiguous writes to the existing read-back and queue logic.
+    for attempt in range(1, 4):
+        conn = http.client.HTTPSConnection("api.github.com", timeout=30)
+        try:
+            conn.connect()
+            break
+        except OSError as exc:
+            conn.close()
+            if not isinstance(exc, ssl.SSLEOFError) or attempt == 3:
+                raise
+            log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
+            time.sleep(attempt)
     try:
         conn.request(
             method or ("GET" if payload is None else "POST"),
