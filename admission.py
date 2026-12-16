@@ -3,6 +3,7 @@
 import json
 import logging
 import threading
+import time
 from collections import OrderedDict
 from datetime import date
 
@@ -75,20 +76,22 @@ class ReviewQueue:
         # waiter. A newer head of that same request still needs a queue slot.
         with self.changed:
             queued = {iid for pid, iid in self.waiting if pid == project.id}
-            # Rotate cached retries too, without moving tomorrow's quota cursor.
-            day, recent = self.last_attempt.get(project.id, (None, None))
-            cursor = recent if day == today else last
+            # Each scan sees a different subset of closed requests. Prefer
+            # the least recently attempted one even if it missed a scan.
+            day, recent = self.last_attempt.get(project.id, (None, {}))
+            attempts = recent.copy() if day == today else {}
             active = (
                 self.running[1:3]
                 if self.running and self.running[0].id == project.id
                 else None
             )
-        if active or cursor or len(candidates) > policy.queue_limit:
+        if active or attempts or last or len(candidates) > policy.queue_limit:
             candidates.sort(
                 key=lambda pair: (
                     tuple(pair) == active,
                     pair[0] not in queued,
-                    int(pair[0]) <= cursor,
+                    attempts.get(pair[0], 0),
+                    int(pair[0]) <= last,
                     int(pair[0]),
                 )
             )
@@ -148,5 +151,10 @@ class ReviewQueue:
         with self.changed:
             if advance:
                 project, iid, _, _ = self.running
-                self.last_attempt[project.id] = (date.today(), int(iid))
+                today = date.today()
+                day, recent = self.last_attempt.get(project.id, (today, {}))
+                if day != today:
+                    recent = {}
+                recent[iid] = time.monotonic_ns()
+                self.last_attempt[project.id] = today, recent
             self.running = None

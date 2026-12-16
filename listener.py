@@ -90,14 +90,10 @@ class Listener:
         # There is no project-wide MR-created subscription. Include the latest
         # revision even for MRs that merged or closed between two scans.
         path = DATA / f"{self.project.id}-sync.json"
-        snapshot = (
-            json.loads(path.read_text())
-            if path.exists()
-            else {"since": self.started.isoformat(), "pending": []}
-        )
-        since = datetime.fromisoformat(snapshot["since"])
+        snapshot = json.loads(path.read_text()) if path.exists() else {}
+        since = datetime.fromisoformat(snapshot.get("since", self.started.isoformat()))
         cutoff = datetime.now(UTC) - timedelta(seconds=30)
-        pending = dict(snapshot["pending"])
+        pending = dict(snapshot.get("pending", []))
         pending.update(snapshot.get("deferred", {}))
         pending.update(departed or {})
         updated = []
@@ -162,8 +158,11 @@ class Listener:
             skipped,
             after=snapshot.get("recheck_after", 0),
         )
-        state["since"] = max(cutoff, since).isoformat()
-        state["drafts"] = sorted(drafts | closed_after_draft)
+        # A numbered scope shares outstanding work, never the project-wide
+        # scan window. Expanding it later starts at the new listener baseline.
+        if self.full_review:
+            state["since"] = max(cutoff, since).isoformat()
+            state["drafts"] = sorted(drafts | closed_after_draft)
         save(path, state)
         for iid, sha in state["pending"]:
             review.enqueue(self.project, iid, sha)

@@ -244,6 +244,31 @@ def reusable(path):
     return cached.is_file() and "## Docker 验证" in cached.read_text()
 
 
+def inspect_report(project, iid, sha, *, current=True, recovery=False):
+    """Keep an unreadable report intact for retry without stopping a scan."""
+    path = report_path(project, iid, sha)
+    try:
+        if recovery:
+            if (
+                not project.policy.publishes(iid)
+                or not path.with_suffix(".pending.md").is_file()
+                or path.with_suffix(".sent.md").is_file()
+            ):
+                return "skip"
+        elif not needs_work(project, iid, sha, current=current):
+            return "skip"
+        return "cached" if reusable(path) else "fresh"
+    except (OSError, UnicodeError) as exc:
+        log.error(
+            "REPORT_UNREADABLE project=%s mr=%s sha=%s reason=%s",
+            project.id,
+            iid,
+            sha,
+            type(exc).__name__,
+        )
+        return "unreadable"
+
+
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     if reusable(path):
@@ -401,15 +426,18 @@ def plan(project, pending, observed, skipped, *, after=0):
     unchecked, after = recheck_missing(project, pending, observed, skipped, after)
     for iid in skipped:
         jobs.discard(project, iid)
-    candidates, cached = [], set()
+    candidates, cached, unreadable = [], set(), {}
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
-        if not needs_work(project, iid, sha, current=iid in observed):
+        status = inspect_report(project, iid, sha, current=iid in observed)
+        if status in ("skip", "unreadable"):
             jobs.discard(project, iid)
+            if status == "unreadable":
+                unreadable[iid] = sha
             continue
         candidates.append([iid, sha])
-        if reusable(report_path(project, iid, sha)):
+        if status == "cached":
             cached.add(iid)
     waiting, deferred = jobs.batch(project, candidates, cached)
     state = {"pending": waiting}
@@ -417,6 +445,7 @@ def plan(project, pending, observed, skipped, *, after=0):
         skipped.update(unchecked)
         state["recheck_after"] = after
         deferred.update(unchecked)
+    deferred.update(unreadable)
     if deferred:
         state["deferred"] = deferred
     return state
@@ -432,16 +461,12 @@ def enqueue(project, iid, sha, *, recovery=False):
     ):
         return
     path = report_path(project, iid, sha)
-    retry_note = (
-        project.policy.publishes(iid)
-        and path.with_suffix(".pending.md").is_file()
-        and not path.with_suffix(".sent.md").is_file()
-    )
-    if not retry_note and (recovery or not needs_work(project, iid, sha)):
+    status = inspect_report(project, iid, sha, recovery=recovery)
+    if status in ("unreadable", "skip"):
         if not recovery:
             jobs.discard(project, iid)
         return
-    if not reusable(path):
+    if status == "fresh":
         try:
             full = admission.usage(project.policy) >= project.policy.daily_limit
         except (OSError, Failure):
