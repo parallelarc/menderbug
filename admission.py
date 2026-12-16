@@ -54,7 +54,7 @@ class ReviewQueue:
         self.changed = threading.Condition()
         self.waiting = OrderedDict()
         self.running = None
-        self.last_started = {}
+        self.last_attempt = {}
 
     def discard(self, project, iid):
         with self.changed:
@@ -65,16 +65,19 @@ class ReviewQueue:
             return [], {}
         policy = project.policy
         try:
-            _, _, used, last = _budget(policy)
+            _, today, used, last = _budget(policy)
             remaining = max(0, policy.daily_limit - used)
         except (OSError, Failure):
             log.error("REVIEW_DEFERRED project=%s reason=usage_unavailable", project.id)
+            today = date.today()
             remaining = last = 0
         # Keep the running head recoverable on disk, behind every actual
         # waiter. A newer head of that same request still needs a queue slot.
         with self.changed:
             queued = {iid for pid, iid in self.waiting if pid == project.id}
-            cursor = self.last_started.get(project.id, last)
+            # Rotate cached retries too, without moving tomorrow's quota cursor.
+            day, recent = self.last_attempt.get(project.id, (None, None))
+            cursor = recent if day == today else last
             active = (
                 self.running[1:3]
                 if self.running and self.running[0].id == project.id
@@ -145,5 +148,5 @@ class ReviewQueue:
         with self.changed:
             if advance:
                 project, iid, _, _ = self.running
-                self.last_started[project.id] = int(iid)
+                self.last_attempt[project.id] = (date.today(), int(iid))
             self.running = None

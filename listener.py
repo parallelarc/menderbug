@@ -86,7 +86,7 @@ class Listener:
         self.started = datetime.now(UTC)
         self.last_push = None
 
-    def reconcile(self):
+    def reconcile(self, departed=None):
         # There is no project-wide MR-created subscription. Include the latest
         # revision even for MRs that merged or closed between two scans.
         path = DATA / f"{self.project.id}-sync.json"
@@ -99,12 +99,15 @@ class Listener:
         cutoff = datetime.now(UTC) - timedelta(seconds=30)
         pending = dict(snapshot["pending"])
         pending.update(snapshot.get("deferred", {}))
-        updated = list(
-            self.project.pages(
-                "?scope=all&state=all&order_by=updated_at&sort=asc&updated_after="
-                + quote(since.isoformat())
+        pending.update(departed or {})
+        updated = []
+        if self.full_review:
+            updated = list(
+                self.project.pages(
+                    "?scope=all&state=all&order_by=updated_at&sort=asc&updated_after="
+                    + quote(since.isoformat())
+                )
             )
-        )
         drafts = {iid for iid, mr in self.state.items() if mr.get("draft")}
         # A reconnect can remove a closed draft from the open-MR cache first.
         previous_drafts = set(snapshot.get("drafts", [])) - self.state.keys()
@@ -138,7 +141,7 @@ class Listener:
                 for version in self.project.pages(f"/{iid}/versions")
             ):
                 pending[iid] = row["sha"]
-        if updated or drafts:
+        if self.full_review and (updated or drafts):
             self.refresh("reconcile")
         # The open-MR refresh may be newer than the updated-since response.
         for iid, mr in self.state.items():
@@ -152,24 +155,24 @@ class Listener:
                 pending[iid] = mr["sha"]
         skipped = drafts | blocked
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
-        waiting, deferred = review.plan(self.project, pending, observed, skipped)
-        save(
-            path,
-            {
-                "since": max(cutoff, since).isoformat(),
-                "pending": waiting,
-                "deferred": deferred,
-                "drafts": sorted(drafts | closed_after_draft),
-            },
+        state = review.plan(
+            self.project,
+            pending,
+            observed,
+            skipped,
+            after=snapshot.get("recheck_after", 0),
         )
-        for iid, sha in waiting:
+        state["since"] = max(cutoff, since).isoformat()
+        state["drafts"] = sorted(drafts | closed_after_draft)
+        save(path, state)
+        for iid, sha in state["pending"]:
             review.enqueue(self.project, iid, sha)
         review.resume_notes(self.project, skipped)
         self.log.info(
             "RECONCILED updated=%d pending=%d deferred=%d",
             len(updated),
-            len(waiting),
-            len(deferred),
+            len(state["pending"]),
+            len(state.get("deferred", {})),
         )
         self.next_sync = time.monotonic() + 300
 
@@ -190,7 +193,15 @@ class Listener:
         opened = {
             str(x["iid"]): x for x in self.project.pages("?state=opened&scope=all")
         }
+        departed = {}
         for iid in self.state.keys() - opened.keys():
+            mr = self.state[iid]
+            if (
+                mr["sha"] != mr["baseline"]
+                and not mr.get("draft")
+                and not mr.get("blocked")
+            ):
+                departed[iid] = mr["sha"]
             self.log.info("MR_NO_LONGER_OPEN !%s", iid)
             for ident, (_, target) in list(self.channels.items()):
                 if target == iid:
@@ -228,22 +239,10 @@ class Listener:
                 iid,
             )
         self.initial = False
-        save(self.project.state_file, self.state)
         if self.project.policy.auto_review and not self.full_review:
-            skipped = {
-                iid
-                for iid, mr in self.state.items()
-                if mr.get("draft") or mr.get("blocked")
-            }
-            changed = {
-                iid: mr["sha"]
-                for iid, mr in self.state.items()
-                if mr["sha"] != mr["baseline"]
-            }
-            waiting, _ = review.plan(self.project, changed, self.state.keys(), skipped)
-            for iid, sha in waiting:
-                review.enqueue(self.project, iid, sha)
-            review.resume_notes(self.project, skipped)
+            # A diff may have arrived just before this MR left the open list.
+            self.reconcile(departed)
+        save(self.project.state_file, self.state)
 
     def head(self, iid, row, source):
         mr = self.state[iid]

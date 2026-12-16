@@ -239,11 +239,17 @@ def render(result, known, changed, version_id):
     return f"## 新增问题\n\n{new}\n\n## 历史问题变化\n\n{updates}\n\n## 总体评估与验证边界\n\n{result['limits']}"
 
 
+def reusable(path):
+    cached = preferred(path)
+    return cached.is_file() and "## Docker 验证" in cached.read_text()
+
+
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    cached = preferred(path)
-    if cached.is_file() and "## Docker 验证" in cached.read_text():
+    if reusable(path):
         return
+    if admission.usage(project.policy) >= project.policy.daily_limit:
+        raise Failure("daily_limit")
     if path.is_file():
         backup = path.with_suffix(".static.md")
         if not backup.exists():
@@ -349,12 +355,13 @@ def needs_work(project, iid, sha, *, current=True):
     ) and not path.with_suffix(".pending.md").is_file()
 
 
-def plan(project, pending, observed, skipped):
-    """Reconcile saved heads missing from the latest scan before applying limits."""
-    for iid in pending.keys() - observed:
-        if not project.policy.allows(iid):
-            skipped.add(iid)
-            continue
+def recheck_missing(project, pending, observed, skipped, after):
+    # Most of these requests have already closed. Limit detail requests per
+    # scan and remember progress even if the provider asks us to back off.
+    missing = sorted(pending.keys() - observed, key=lambda i: (int(i) <= after, int(i)))
+    unchecked = {iid: pending[iid] for iid in missing}
+    for iid in missing[: project.policy.queue_limit]:
+        after = int(iid)
         try:
             if project.policy.provider == "github":
                 row = project.pull(iid)
@@ -362,28 +369,57 @@ def plan(project, pending, observed, skipped):
             else:
                 row = project.get(f"/{int(iid)}")
                 head = row["sha"]
-        except Failure as exc:
-            if str(exc) not in ("github_http_404", "gitlab_http_404"):
-                raise
-            skipped.add(iid)
+            allowed = not is_draft(row) and project.policy.trusted(iid, head, row)
+        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+            if isinstance(exc, Failure) and str(exc) in (
+                "github_http_404",
+                "gitlab_http_404",
+            ):
+                unchecked.pop(iid)
+                skipped.add(iid)
+                continue
+            log.warning(
+                "RECHECK_DEFERRED project=%s mr=%s reason=%s",
+                project.id,
+                iid,
+                str(exc) if isinstance(exc, Failure) else type(exc).__name__,
+            )
+            if getattr(exc, "retry_seconds", 0) or str(exc) == "gitlab_http_429":
+                break
             continue
-        if is_draft(row) or not project.policy.trusted(iid, head, row):
+        unchecked.pop(iid)
+        if allowed:
+            pending[iid] = head
+        else:
             skipped.add(iid)
-            continue
-        pending[iid] = head
+    return unchecked, after
+
+
+def plan(project, pending, observed, skipped, *, after=0):
+    """Build the next checkpoint, including a bounded batch for the worker."""
+    pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
+    unchecked, after = recheck_missing(project, pending, observed, skipped, after)
     for iid in skipped:
         jobs.discard(project, iid)
     candidates, cached = [], set()
     for iid, sha in pending.items():
-        if iid in skipped or not sha or not project.policy.allows(iid):
+        if iid in skipped or iid in unchecked or not sha:
             continue
         if not needs_work(project, iid, sha, current=iid in observed):
             jobs.discard(project, iid)
             continue
         candidates.append([iid, sha])
-        if preferred(report_path(project, iid, sha)).is_file():
+        if reusable(report_path(project, iid, sha)):
             cached.add(iid)
-    return jobs.batch(project, candidates, cached)
+    waiting, deferred = jobs.batch(project, candidates, cached)
+    state = {"pending": waiting}
+    if unchecked:
+        skipped.update(unchecked)
+        state["recheck_after"] = after
+        deferred.update(unchecked)
+    if deferred:
+        state["deferred"] = deferred
+    return state
 
 
 def enqueue(project, iid, sha, *, recovery=False):
@@ -405,7 +441,7 @@ def enqueue(project, iid, sha, *, recovery=False):
         if not recovery:
             jobs.discard(project, iid)
         return
-    if not preferred(path).is_file():
+    if not reusable(path):
         try:
             full = admission.usage(project.policy) >= project.policy.daily_limit
         except (OSError, Failure):
@@ -439,10 +475,12 @@ def worker():
         for attempt in range(1, 4):
             step = "REVIEW"
             try:
-                if not preferred(path).is_file():
-                    if admission.usage(project.policy) >= project.policy.daily_limit:
-                        raise Failure("daily_limit")
-                    advance = True
+                if (
+                    not reusable(path)
+                    and admission.usage(project.policy) >= project.policy.daily_limit
+                ):
+                    raise Failure("daily_limit")
+                advance = True
                 # The author can switch back to draft while a job is waiting or retrying.
                 project.require_head(iid, sha)
                 review(project, iid, sha, path)

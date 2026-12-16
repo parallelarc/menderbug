@@ -215,7 +215,8 @@ class GitHubProject:
         )
         last = snapshot["open"] if snapshot else {}
         # Older snapshots may have several revisions of the same PR.
-        pending = dict((snapshot or {}).get("pending", []))
+        pending = {iid: row["head"] for iid, row in last.items() if row.get("deferred")}
+        pending.update((snapshot or {}).get("pending", []))
         pending.update((snapshot or {}).get("deferred", {}))
         opened = {}
         skipped = set()
@@ -257,13 +258,17 @@ class GitHubProject:
                 pending[iid] = head
         for iid in last.keys() - opened.keys():
             log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
-        waiting, deferred = review.plan(self, pending, opened.keys(), skipped)
-        state = {"open": opened, "pending": waiting}
-        if deferred:
-            state["deferred"] = deferred
+        state = review.plan(
+            self,
+            pending,
+            opened.keys(),
+            skipped,
+            after=(snapshot or {}).get("recheck_after", 0),
+        )
+        state["open"] = opened
         if state != snapshot:
             save(self.state_file, state)
-        for iid, head in waiting:
+        for iid, head in state["pending"]:
             review.enqueue(self, iid, head)
         review.resume_notes(self, skipped)
         return len(opened)

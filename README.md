@@ -111,6 +111,8 @@ fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
 `docker compose run --rm review-bot --check` 显示各仓库的当日用量、排队上限和授权条数。`REVIEW_DEFERRED` 或同步日志中的 `deferred` 表示任务延后。若出现 `usage_unavailable`，检查数据目录的权限及 `*-usage.json` 的日期和内容。计数不可用时暂停该仓库的新审查。
 
+待审请求离开开放列表时，服务每轮最多核对 `queue_limit` 个此类请求。`RECHECK_DEFERRED` 表示本次未核实某个请求，后续同步会接续核对。平台返回 404、请求转为草稿或来源不再受信任时，移除对应的待审记录。
+
 ## 自动审查与发布
 
 - `listen = false` 禁用该仓库。若只收集事件，将 `auto_review` 和 `publish` 都设为 `false`。
