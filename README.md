@@ -202,10 +202,10 @@ docker build --target base -t local/mr-test-base:1 docker
 tools="$(mktemp -d)"
 uvx --from pip pip download --only-binary :all: --no-deps --dest "$tools" setuptools==80.9.0 wheel==0.45.1
 docker build --network none -f docker/BuildTools.Dockerfile -t local/mr-test-build:1 "$tools"
-python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
+python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA" --data-dir ./state
 ```
 
-运行最后一条命令前，在安装了 `packaging` 和对应私有依赖的可信环境中，将 `PROJECT_ID` 设为项目编号，将 `COMMIT_SHA` 设为完整提交哈希。
+运行最后一条命令前，在安装了 `packaging` 和对应私有依赖的可信环境中，将 `PROJECT_ID` 设为项目编号，将 `COMMIT_SHA` 设为完整提交哈希。准备工具的 `--data-dir` 指向 Git 和 wheel 缓存根目录。下面的预备命令也遵循相同规则。Compose 默认使用 `./state`，自定义了 `BOT_DATA` 时替换为实际宿主机路径。原生模式省略该选项。
 
 </details>
 
@@ -215,12 +215,12 @@ python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
 
 ```sh
 umask 077
-python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA" --stage
+python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA" --data-dir ./state --stage
 ```
 
 工具将锁文件、校验过的 wheel 和本机私有依赖保存到 `trusted-deps/<项目编号>/<完整锁摘要>/`，拒绝覆盖现有目录。该目录含私有代码，只允许可信操作者写入，禁止上传或从 MR 复制。迁移时可在新机器重新准备。Compose 将其只读挂载给常驻服务，临时测试容器没有该挂载。
 
-启用 `use_uv_lock` 后，服务优先检查本地镜像。镜像缺失时，测试进程核对预备目录的锁文件摘要，使用本地 `local/mr-test-build:1` 和服务自带的 [Deps.Dockerfile](docker/Deps.Dockerfile) 离线构建，再核对镜像标签中的完整摘要。服务不会根据 MR 下载依赖或运行 MR 提供的构建指令来制作镜像。
+启用 `use_uv_lock` 后，服务优先检查本地镜像。镜像缺失时，测试进程核对锁文件摘要，并按预备时生成的 `manifest.json` 逐一校验文件名和 SHA-256。核对通过后使用本地 `local/mr-test-build:1` 和服务自带的 [Deps.Dockerfile](docker/Deps.Dockerfile) 离线构建，再核对镜像标签中的完整摘要。服务不会根据 MR 下载依赖或运行 MR 提供的构建指令来制作镜像。
 
 缺少有效锁文件、预备材料不足、镜像摘要不匹配或离线构建失败时，服务保留静态审查，在汇总中标记“未执行测试”，具体原因只写到本地报告和日志。已执行的测试失败仍会触发基线对照。报告按提交缓存，补齐环境不会自动覆盖旧报告。需要单独复查时，可用 `docker compose run --rm review-bot review example-group/example-project 42 --replay --preview-note` 在独立目录重放最近版本，不发布评论。
 

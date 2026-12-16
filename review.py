@@ -301,13 +301,19 @@ def write_report(repo, path, label, version, start, mode, known, project_id, pla
         if project_id is not None
         else {"status": "未配置测试", "sha": sha}
     )
-    if proof["status"] == "环境不可用":
-        log.error("CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, sha, proof["reason"])
-    else:
-        log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
+    log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
+    verification = proof.copy()
+    if "comparison" in proof:
+        verification["comparison"] = proof["comparison"].copy()
+    for run in (verification, verification.get("comparison")):
+        if run and run["status"] in ("环境不可用", "基线验证不可用"):
+            reason = run.pop("reason", run["status"])
+            log.error(
+                "CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, run["sha"], reason
+            )
     if changed:
         data = {
-            "verification": proof,
+            "verification": verification,
             "mr": label,
             "mode": mode,
             "changed": changed,

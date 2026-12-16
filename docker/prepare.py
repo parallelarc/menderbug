@@ -24,11 +24,9 @@ platforms = [f"manylinux_2_{v}_aarch64" for v in range(36, 16, -1)] + [
 tags = set(cpython_tags(abis=["cp312"], platforms=platforms)) | set(
     compatible_tags(platforms=platforms)
 )
-cache = data / "wheels"
-cache.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
-def wheel(pkg):
+def wheel(pkg, cache):
     item = next(
         w
         for w in pkg["wheels"]
@@ -96,9 +94,11 @@ def private(pkg, dest):
         shutil.copyfile(dist.locate_file(item), path)
 
 
-def build(pid, sha, stage=False):
-    repo = data / "git" / f"{pid}.git"
+def build(pid, sha, stage=False, data_dir=data):
+    repo = data_dir / "git" / f"{pid}.git"
     lock = subprocess.check_output(["git", "-C", repo, "show", f"{sha}:uv.lock"])
+    cache = data_dir / "wheels"
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     digest = hashlib.sha256(lock).hexdigest()
     if stage:
         parent = root.parent / "trusted-deps" / pid
@@ -123,10 +123,18 @@ def build(pid, sha, stage=False):
             elif "registry" in source and pkg["name"] != "colorama":
                 packages.append(pkg)
         with ThreadPoolExecutor(8) as pool:
-            for path in pool.map(wheel, packages):
+            for path in pool.map(lambda pkg: wheel(pkg, cache), packages):
                 shutil.copyfile(path, deps / path.name)
         if stage:
             (dest / "uv.lock").write_bytes(lock)
+            files = {}
+            for path in dest.rglob("*"):
+                if path.is_file():
+                    with path.open("rb") as stream:
+                        files[str(path.relative_to(dest))] = hashlib.file_digest(
+                            stream, "sha256"
+                        ).hexdigest()
+            (dest / "manifest.json").write_text(json.dumps(files, sort_keys=True))
             dest.rename(target)
             print(target, flush=True)
             return
@@ -154,6 +162,12 @@ if __name__ == "__main__":
     parser.add_argument("project")
     parser.add_argument("commit")
     parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=data,
+        help="Git and wheel cache root (Compose default: ./state)",
+    )
+    parser.add_argument(
         "--stage",
         action="store_true",
         help="Stage trusted inputs for offline builds on demand",
@@ -163,4 +177,4 @@ if __name__ == "__main__":
         raise ValueError("invalid project key")
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise ValueError("expected full commit SHA")
-    build(args.project, args.commit, args.stage)
+    build(args.project, args.commit, args.stage, args.data_dir)
