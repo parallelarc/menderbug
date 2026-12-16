@@ -67,7 +67,6 @@ class ReviewQueue:
         # Keep the running head recoverable on disk, behind every actual
         # waiter. A newer head of that same request still needs a queue slot.
         with self.changed:
-            queued = {iid for pid, iid in self.waiting if pid == project.id}
             if project.id not in self.rotation:
                 self.rotation[project.id] = load_rotation(project)
             # Preserve the position of temporarily unchecked requests. A new
@@ -81,17 +80,14 @@ class ReviewQueue:
                 if self.running and self.running[0].id == project.id
                 else None
             )
-            if active and active[0] in order:
+            if active and any(tuple(pair) == active for pair in candidates):
+                # The branch may have moved back to the running commit.
+                self.waiting.pop((project.id, active[0]), None)
                 order.move_to_end(active[0])
+            queued = {iid for pid, iid in self.waiting if pid == project.id}
             self._remember(project, list(order))
         ranks = {iid: rank for rank, iid in enumerate(order)}
-        candidates.sort(
-            key=lambda pair: (
-                tuple(pair) == active,
-                pair[0] not in queued,
-                ranks[pair[0]],
-            )
-        )
+        candidates.sort(key=lambda pair: (pair[0] not in queued, ranks[pair[0]]))
         waiting, deferred = candidates[:limit], dict(candidates[limit:])
         if deferred:
             log.info(
