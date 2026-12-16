@@ -220,6 +220,8 @@ python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA" --data-dir ./state --st
 
 工具将锁文件、校验过的 wheel 和本机私有依赖保存到 `trusted-deps/<项目编号>/<完整锁摘要>/`，拒绝覆盖现有目录。该目录含私有代码，只允许可信操作者写入，禁止上传或从 MR 复制。迁移时可在新机器重新准备。Compose 将其只读挂载给常驻服务，临时测试容器没有该挂载。
 
+升级时，若已有的预备目录缺少 `manifest.json` 或校验失败，请等当前检查结束，由可信操作者将该摘要目录移到挂载范围外的私有备份位置。核对提交和依赖后，从可信环境重新执行上面的 `--stage` 命令。不要直接给旧文件补写清单。已缓存且锁摘要匹配的测试镜像仍可使用。
+
 启用 `use_uv_lock` 后，服务优先检查本地镜像。镜像缺失时，测试进程核对锁文件摘要，并按预备时生成的 `manifest.json` 逐一校验文件名和 SHA-256。核对通过后使用本地 `local/mr-test-build:1` 和服务自带的 [Deps.Dockerfile](docker/Deps.Dockerfile) 离线构建，再核对镜像标签中的完整摘要。服务不会根据 MR 下载依赖或运行 MR 提供的构建指令来制作镜像。
 
 缺少有效锁文件、预备材料不足、镜像摘要不匹配或离线构建失败时，服务保留静态审查，在汇总中标记“未执行测试”，具体原因只写到本地报告和日志。已执行的测试失败仍会触发基线对照。报告按提交缓存，补齐环境不会自动覆盖旧报告。需要单独复查时，可用 `docker compose run --rm review-bot review example-group/example-project 42 --replay --preview-note` 在独立目录重放最近版本，不发布评论。
