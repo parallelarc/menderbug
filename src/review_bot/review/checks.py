@@ -9,13 +9,13 @@ import tempfile
 import time
 import tomllib
 import uuid
-from pathlib import Path
 
-from projects import Failure
+from review_bot.paths import APP
+from review_bot.projects import Failure
 
 DOCKER = "docker"
 BROKER = None
-CONFIG = Path(__file__).with_name("checks.toml")
+CONFIG = APP / "checks.toml"
 
 
 def local_checks(pid):
@@ -75,7 +75,7 @@ def prepare_image(pid, digest, tag):
     if base.returncode:
         raise Failure("缺少离线构建镜像 local/mr-test-build:1")
     # Use Docker's local builder and the checked tag. BuildKit treats a raw ID as a registry reference.
-    recipe = Path(__file__).parent / "docker" / "Deps.Dockerfile"
+    recipe = APP / "docker" / "Deps.Dockerfile"
     built = subprocess.run(
         [
             DOCKER,

@@ -1,12 +1,15 @@
 """Publish one GitHub PR summary and keep review threads tied to finding IDs."""
 
+import logging
 import re
 
-from context import Snapshot
-from github_provider import sha
-from notes import checked, translate
-from projects import Failure
-from publish import Publisher, log, position
+from review_bot.github.client import sha
+from review_bot.projects import Failure
+from review_bot.publication.notes import checked, translate
+from review_bot.publication.threads import Publisher, position
+from review_bot.review.context import Snapshot
+
+log = logging.getLogger("review")
 
 THREADS = """
 query Threads($owner:String!, $name:String!, $number:Int!, $after:String) {

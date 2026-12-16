@@ -7,7 +7,7 @@ import logging
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from projects import secret
+from review_bot.projects import secret
 
 log = logging.getLogger("review.github")
 

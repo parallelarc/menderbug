@@ -5,13 +5,13 @@ import logging
 import threading
 from collections import OrderedDict
 
-import projects
+from review_bot import paths
 
 log = logging.getLogger("review")
 
 
 def rotation_path(project):
-    return projects.DATA / f"{project.id}-rotation.json"
+    return paths.DATA / f"{project.id}-rotation.json"
 
 
 def load_rotation(project):

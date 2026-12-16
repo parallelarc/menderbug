@@ -7,7 +7,8 @@ import re
 import subprocess
 from pathlib import PurePosixPath
 
-from projects import DATA, Failure, bot_token
+from review_bot.paths import DATA
+from review_bot.projects import Failure, bot_token
 
 
 class Snapshot:

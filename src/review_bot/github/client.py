@@ -10,8 +10,8 @@ import re
 import ssl
 import time
 
-import projects
-from projects import Failure, secret
+from review_bot import paths
+from review_bot.projects import Failure, is_draft, secret
 
 log = logging.getLogger("review.github")
 INTERVAL = 300
@@ -108,7 +108,7 @@ class GitHubProject:
         )
         self.root = "/repos/" + policy.path
         self.cache = {}
-        self.state_file = projects.DATA / f"{self.id}.json"
+        self.state_file = paths.DATA / f"{self.id}.json"
 
     def api(self, endpoint, payload=None, method=None, cache=None):
         return request(self.token, self.root + endpoint, payload, method, cache)
@@ -178,7 +178,7 @@ class GitHubProject:
         number = int(pr["number"])
         head = sha(pr["head"]["sha"])
         base = sha(pr["base"]["sha"])
-        path = projects.DATA / f"{self.id}-pr-{number}-versions.json"
+        path = paths.DATA / f"{self.id}-pr-{number}-versions.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -224,7 +224,7 @@ class GitHubProject:
             iid = str(int(row["number"]))
             head = sha(row["head"]["sha"])
             prior = last.get(iid)
-            draft = projects.is_draft(row)
+            draft = is_draft(row)
             opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
             if draft:
                 skipped.add(iid)

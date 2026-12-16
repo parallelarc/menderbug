@@ -1,7 +1,5 @@
-"""Project policy, credential files and GitLab access."""
+"""Project configuration, credentials and review policy."""
 
-import http.client
-import json
 import logging
 import os
 import re
@@ -9,13 +7,14 @@ import stat
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote
+
+from review_bot.paths import APP
 
 HOST = os.environ.get("GITLAB_HOST", "").lower()
 if HOST and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", HOST):
     raise ValueError("GITLAB_HOST must be a hostname without a scheme, port or path")
-CONFIG = Path(__file__).with_name("projects.toml")
-DATA = Path.home() / "Library/Application Support/gitlab-review-bot"
+
+CONFIG = APP / "projects.toml"
 
 
 class Failure(Exception):
@@ -61,29 +60,6 @@ def secret(key, *, optional=False):
     if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_.-]{16,512}", values[0]):
         raise Failure("bot_token_missing_or_invalid")
     return values[0]
-
-
-def gitlab(endpoint, token, payload=None, method=None):
-    # Never follow redirects with project credentials.
-    conn = http.client.HTTPSConnection(HOST, timeout=30)
-    try:
-        conn.request(
-            method or ("GET" if payload is None else "POST"),
-            "/api/v4/" + endpoint,
-            body=None if payload is None else json.dumps(payload).encode(),
-            headers={
-                "Authorization": "Bearer " + token,
-                "Content-Type": "application/json",
-            },
-        )
-        response = conn.getresponse()
-        if not 200 <= response.status < 300:
-            raise Failure(f"gitlab_http_{response.status}")
-        return json.load(response)
-    except http.client.HTTPException as exc:
-        raise Failure("gitlab_protocol_error") from exc
-    finally:
-        conn.close()
 
 
 @dataclass(frozen=True)
@@ -179,56 +155,13 @@ class Policy:
 
     def resolve(self):
         if self.provider == "github":
-            from github_provider import GitHubProject
+            from review_bot.github.client import GitHubProject
 
             return GitHubProject(self).verify()
-        info = gitlab(
-            "projects/" + quote(self.path, safe=""), bot_token(self.project_id)
-        )
-        if info["id"] != self.project_id:
-            raise Failure("configured project ID does not match path")
-        if info["path_with_namespace"] != self.path or type(info["id"]) is not int:
-            raise Failure("unexpected project identity")
-        return Project(self, info["id"])
 
+        from review_bot.gitlab.client import GitLabProject
 
-@dataclass(frozen=True)
-class Project:
-    policy: Policy
-    id: int
-
-    @property
-    def state_file(self):
-        return DATA / f"{self.id}.json"
-
-    def versions(self, iid, head=None):
-        return self.pages(f"/{iid}/versions")
-
-    def require_head(self, iid, head):
-        self.policy.require_head(iid, head, self.get(f"/{iid}"))
-
-    def check(self):
-        from publish import identity
-
-        self.get("?state=opened&per_page=1")
-        identity(self)
-
-    def get(self, endpoint):
-        return gitlab(
-            f"projects/{self.id}/merge_requests{endpoint}", bot_token(self.id)
-        )
-
-    def pages(self, endpoint):
-        sep = "&" if "?" in endpoint else "?"
-        page = 1
-        while True:
-            rows = self.get(f"{endpoint}{sep}per_page=100&page={page}")
-            if not isinstance(rows, list):
-                raise Failure("unexpected GitLab response")
-            yield from rows
-            if len(rows) < 100:
-                return
-            page += 1
+        return GitLabProject(self, self.project_id).verify()
 
 
 def load(path=CONFIG):
