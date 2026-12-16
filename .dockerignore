@@ -6,4 +6,6 @@
 !docker/install_codex.py
 !docker/prepare.py
 **/*.local.*
-**/__pycache__/
+**/__pycache__/**
+**/.*
+**/.*/**
