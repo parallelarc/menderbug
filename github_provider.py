@@ -263,7 +263,7 @@ class GitHubProject:
             pending,
             opened.keys(),
             skipped,
-            after=(snapshot or {}).get("recheck_after", 0),
+            checkpoint=snapshot or {},
         )
         state["open"] = opened
         if state != snapshot:

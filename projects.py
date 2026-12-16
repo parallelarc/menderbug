@@ -98,7 +98,6 @@ class Policy:
     github_bot_login: str | None = None
     webhook: bool = False
     fork_approvals: dict[str, str] = field(default_factory=dict)
-    daily_limit: int = 30
     queue_limit: int = 10
 
     @property
@@ -280,10 +279,8 @@ def load(path=CONFIG):
         seen.add(policy.label.casefold())
         if type(policy.project_id) is not int or policy.project_id < 1:
             raise ValueError(f"{name}: project_id must be a positive integer")
-        for key in ("daily_limit", "queue_limit"):
-            limit = getattr(policy, key)
-            if type(limit) is not int or limit <= 0:
-                raise ValueError(f"{name}: {key} must be a positive integer")
+        if type(policy.queue_limit) is not int or policy.queue_limit <= 0:
+            raise ValueError(f"{name}: queue_limit must be a positive integer")
         if not isinstance(policy.fork_approvals, dict) or not all(
             re.fullmatch("[1-9][0-9]*", iid)
             and isinstance(head, str)

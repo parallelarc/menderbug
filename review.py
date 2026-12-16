@@ -239,9 +239,9 @@ def render(result, known, changed, version_id):
     return f"## 新增问题\n\n{new}\n\n## 历史问题变化\n\n{updates}\n\n## 总体评估与验证边界\n\n{result['limits']}"
 
 
-def reusable(path):
+def read_report(path):
     cached = preferred(path)
-    return cached.is_file() and "## Docker 验证" in cached.read_text()
+    return cached.read_text() if cached.is_file() else ""
 
 
 def inspect_report(project, iid, sha, *, current=True, recovery=False):
@@ -257,7 +257,8 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False):
                 return "skip"
         elif not needs_work(project, iid, sha, current=current):
             return "skip"
-        return "cached" if reusable(path) else "fresh"
+        read_report(path)
+        return "ready"
     except (OSError, UnicodeError) as exc:
         log.error(
             "REPORT_UNREADABLE project=%s mr=%s sha=%s reason=%s",
@@ -271,10 +272,8 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False):
 
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    if reusable(path):
+    if "## Docker 验证" in read_report(path):
         return
-    if admission.usage(project.policy) >= project.policy.daily_limit:
-        raise Failure("daily_limit")
     if path.is_file():
         backup = path.with_suffix(".static.md")
         if not backup.exists():
@@ -295,9 +294,8 @@ def review(project, iid, sha, path):
     changed, patch = repo.changes(start, sha)
     docs, omitted = repo.context(base, sha, changed)
     project.require_head(iid, sha)
-    used = admission.usage(project.policy, reserve_for=iid)
     log.info(
-        "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d daily=%d/%d",
+        "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d",
         label,
         sha,
         mode,
@@ -305,8 +303,6 @@ def review(project, iid, sha, path):
         len(changed),
         len(docs),
         len(known),
-        used,
-        project.policy.daily_limit,
     )
     # A fork grant covers one head. Never execute an earlier fork revision
     # when a failed check needs a comparison against a known baseline.
@@ -420,13 +416,15 @@ def recheck_missing(project, pending, observed, skipped, after):
     return unchecked, after
 
 
-def plan(project, pending, observed, skipped, *, after=0):
+def plan(project, pending, observed, skipped, *, checkpoint):
     """Build the next checkpoint, including a bounded batch for the worker."""
     pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
-    unchecked, after = recheck_missing(project, pending, observed, skipped, after)
+    unchecked, after = recheck_missing(
+        project, pending, observed, skipped, checkpoint.get("recheck_after", 0)
+    )
     for iid in skipped:
         jobs.discard(project, iid)
-    candidates, cached, unreadable = [], set(), {}
+    candidates, unreadable = [], {}
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
@@ -437,9 +435,9 @@ def plan(project, pending, observed, skipped, *, after=0):
                 unreadable[iid] = sha
             continue
         candidates.append([iid, sha])
-        if status == "cached":
-            cached.add(iid)
-    waiting, deferred = jobs.batch(project, candidates, cached)
+    waiting, deferred = jobs.batch(
+        project, candidates, unchecked, checkpoint.get("pending", ())
+    )
     state = {"pending": waiting}
     if unchecked:
         skipped.update(unchecked)
@@ -466,21 +464,6 @@ def enqueue(project, iid, sha, *, recovery=False):
         if not recovery:
             jobs.discard(project, iid)
         return
-    if status == "fresh":
-        try:
-            full = admission.usage(project.policy) >= project.policy.daily_limit
-        except (OSError, Failure):
-            log.error(
-                "REVIEW_DEFERRED project=%s mr=%s reason=usage_unavailable",
-                project.id,
-                iid,
-            )
-            return
-        if full:
-            log.info(
-                "REVIEW_DEFERRED project=%s mr=%s reason=daily_limit", project.id, iid
-            )
-            return
     jobs.submit(project, iid, sha, path, recovery=recovery)
 
 
@@ -496,16 +479,9 @@ def resume_notes(project, skipped):
 def worker():
     while True:
         project, iid, sha, path = jobs.get()
-        advance = False
         for attempt in range(1, 4):
             step = "REVIEW"
             try:
-                if (
-                    not reusable(path)
-                    and admission.usage(project.policy) >= project.policy.daily_limit
-                ):
-                    raise Failure("daily_limit")
-                advance = True
                 # The author can switch back to draft while a job is waiting or retrying.
                 project.require_head(iid, sha)
                 review(project, iid, sha, path)
@@ -530,7 +506,7 @@ def worker():
                 if reason == "draft_mr":
                     log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
                     break
-                if reason in ("untrusted_source", "superseded_head", "daily_limit"):
+                if reason in ("untrusted_source", "superseded_head"):
                     if reason == "superseded_head":
                         pending = path.with_suffix(".pending.md")
                         try:
@@ -580,7 +556,7 @@ def worker():
                 )
                 if attempt < 3:
                     time.sleep(10 * attempt)
-        jobs.task_done(advance=advance)
+        jobs.task_done()
 
 
 def start():

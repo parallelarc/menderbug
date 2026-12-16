@@ -156,7 +156,7 @@ class Listener:
             pending,
             observed,
             skipped,
-            after=snapshot.get("recheck_after", 0),
+            checkpoint=snapshot,
         )
         # Keep in-scope draft transitions even if the MR leaves the open list
         # before the first project-wide scan. Only that scan advances "since".

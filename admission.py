@@ -1,53 +1,11 @@
-"""Per-project review budgets and bounded waiting work for the single worker."""
+"""Bounded per-project queues for the single review worker."""
 
-import json
 import logging
 import threading
 import time
 from collections import OrderedDict
-from datetime import date
-
-import projects
-from projects import Failure
 
 log = logging.getLogger("review")
-
-
-def _budget(policy):
-    path = projects.DATA / f"{policy.key}-usage.json"
-    today = date.today()
-    try:
-        entry = json.loads(path.read_text())
-    except FileNotFoundError:
-        return path, today, 0, 0
-    except ValueError as exc:
-        raise Failure("invalid_review_usage") from exc
-    try:
-        previous = date.fromisoformat(entry["day"])
-        used = entry["used"]
-        last = entry.get("last", 0)
-        if previous > today or any(type(n) is not int or n < 0 for n in (used, last)):
-            raise ValueError
-    except (ValueError, TypeError, KeyError) as exc:
-        raise Failure("invalid_review_usage") from exc
-    # Reset only the count at midnight. A failing first request must not
-    # repeatedly spend the last slot before the next request gets a turn.
-    return path, today, used if previous == today else 0, last
-
-
-def usage(policy, *, reserve_for=None):
-    path, today, count, _ = _budget(policy)
-    if reserve_for is None:
-        return count
-    if count >= policy.daily_limit:
-        raise Failure("daily_limit")
-    # Only the worker under the listener lock writes. Persist the count and
-    # rotation point together before starting tests or calling the model.
-    entry = {"day": today.isoformat(), "used": count + 1, "last": int(reserve_for)}
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(entry))
-    tmp.replace(path)
-    return count + 1
 
 
 class ReviewQueue:
@@ -61,55 +19,42 @@ class ReviewQueue:
         with self.changed:
             self.waiting.pop((project.id, iid), None)
 
-    def batch(self, project, candidates, cached):
-        if not candidates:
-            return [], {}
-        policy = project.policy
-        try:
-            _, today, used, last = _budget(policy)
-            remaining = max(0, policy.daily_limit - used)
-        except (OSError, Failure):
-            log.error("REVIEW_DEFERRED project=%s reason=usage_unavailable", project.id)
-            today = date.today()
-            remaining = last = 0
+    def batch(self, project, candidates, unchecked, previous):
+        limit = project.policy.queue_limit
+        outstanding = {iid for iid, _ in candidates} | unchecked.keys()
         # Keep the running head recoverable on disk, behind every actual
         # waiter. A newer head of that same request still needs a queue slot.
         with self.changed:
             queued = {iid for pid, iid in self.waiting if pid == project.id}
-            # Each scan sees a different subset of closed requests. Prefer
-            # the least recently attempted one even if it missed a scan.
-            day, recent = self.last_attempt.get(project.id, (None, {}))
-            attempts = recent.copy() if day == today else {}
+            # Partial scans must retain retry order for unchecked requests.
+            # Forget completed requests so a long-lived listener stays bounded.
+            attempts = self.last_attempt.get(project.id, {})
+            self.last_attempt[project.id] = {
+                iid: stamp for iid, stamp in attempts.items() if iid in outstanding
+            }
             active = (
                 self.running[1:3]
                 if self.running and self.running[0].id == project.id
                 else None
             )
-        if active or attempts or last or len(candidates) > policy.queue_limit:
+        if active or queued or attempts or len(candidates) > limit:
+            # Restore waiting requests before breaking ties by request number.
+            saved = {iid for iid, _ in previous}
             candidates.sort(
                 key=lambda pair: (
                     tuple(pair) == active,
                     pair[0] not in queued,
                     attempts.get(pair[0], 0),
-                    int(pair[0]) <= last,
+                    pair[0] not in saved,
                     int(pair[0]),
                 )
             )
-        waiting, deferred = [], {}
-        for iid, sha in candidates:
-            fresh = iid not in cached
-            if len(waiting) == policy.queue_limit or (fresh and not remaining):
-                deferred[iid] = sha
-                continue
-            waiting.append([iid, sha])
-            if fresh:
-                remaining -= 1
+        waiting, deferred = candidates[:limit], dict(candidates[limit:])
         if deferred:
             log.info(
-                "REVIEW_DEFERRED project=%s count=%d reason=%s",
+                "REVIEW_DEFERRED project=%s count=%d reason=queue_limit",
                 project.id,
                 len(deferred),
-                "queue_limit" if len(waiting) == policy.queue_limit else "daily_limit",
             )
         return waiting, deferred
 
@@ -147,14 +92,8 @@ class ReviewQueue:
             self.running = job
             return job
 
-    def task_done(self, *, advance=True):
+    def task_done(self):
         with self.changed:
-            if advance:
-                project, iid, _, _ = self.running
-                today = date.today()
-                day, recent = self.last_attempt.get(project.id, (today, {}))
-                if day != today:
-                    recent = {}
-                recent[iid] = time.monotonic_ns()
-                self.last_attempt[project.id] = today, recent
+            project, iid, _, _ = self.running
+            self.last_attempt.setdefault(project.id, {})[iid] = time.monotonic_ns()
             self.running = None
