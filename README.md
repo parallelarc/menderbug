@@ -62,6 +62,10 @@ docker compose logs -f --tail 50 review-bot
 
 ## GitHub
 
+GitHub 评论以令牌所属账号发布。汇总直接显示审查结论，汇总和行内评论都不附加工具署名。隐藏标记用于定位和更新同一账号的审查评论，不影响该账号的普通留言。草稿转为就绪时，若当前提交已有未发布的正式报告，服务会复用报告并按发布设置处理。
+
+如果 GitHub 允许写入评论，但拒绝令牌关闭或重新打开讨论，服务会保留已核验的行内修改，继续发布其余意见，在汇总标明“待关闭”或“待重新打开”，并记录 `NOTE_RESOLVE_FORBIDDEN`。此时需要在 GitHub 上手动调整对应讨论的状态。
+
 在 `projects.toml` 增加下表，可与原 GitLab 项目共用一个常驻服务。将项目路径和编号换成实际值。编号为 [GitHub 仓库 API](https://docs.github.com/en/rest/repos/repos#get-a-repository) 返回的数字 `id`。当前支持 GitHub.com。
 
 ```toml
@@ -77,7 +81,7 @@ publish = false
 
 - 公开仓库可以匿名只读运行，受共享 IP 的 API 限额影响。私有仓库或长期运行时，在权限为 600 的 `.env` 中为对应数字编号填写 `GITHUB_TOKEN_67890`。推荐使用限于指定仓库的独立机器账号和细粒度令牌。读取需要 Contents 和 Pull requests 读权限。发布需要 Pull requests 写权限和相应的讨论处理权限。
 - 开启自动发布时同时指定 `github_bot_login = "example-review-bot"` 和 `publish = "all"`。服务会检查令牌所属账号，写入前重新核对 PR 是否开放和头提交是否一致。只会编辑该账号带本服务标记的[汇总评论](https://docs.github.com/en/rest/issues/comments)和[行内评论](https://docs.github.com/en/rest/pulls/comments)。通过 [GitHub GraphQL](https://docs.github.com/en/graphql/reference/pulls) 解决或重开讨论。手动发布同样需要配置账号名。此方式使用用户令牌，不支持自动签发 GitHub App 安装令牌。
-- 首次扫描把已有开放 PR 作为基线。每五分钟用条件请求同步开放 PR，发现新 PR 或新的头提交就入队。密集推送可能合并为一次审查，扫描间已关闭的 PR 可能不会被发现。增量和重放基于本机实际记录的版本。要立即预览已有 PR，执行 `docker compose run --rm review-bot review github:owner/repo 42 --preview-note`。该 PR 必须在审查范围内。
+- 首次扫描把已有开放 PR 作为基线。每五分钟用条件请求同步开放 PR，发现新的非草稿 PR、草稿转为就绪或非草稿追加提交时入队。密集推送可能合并为一次审查，扫描间已关闭的 PR 可能不会被发现。增量和重放基于本机实际记录的版本。要立即预览已有 PR，执行 `docker compose run --rm review-bot review github:owner/repo 42 --preview-note`。该 PR 必须在审查范围内。
 - 报告保存在 `reports/github-67890/mr-42/`。测试配置使用 `[github-67890]`，准备依赖镜像时也使用 `github-67890`。同编号的 GitLab 项目仍使用数字编号。更新配置后执行 `docker compose run --rm review-bot --check` 和 `docker compose up -d --force-recreate --wait`。
 
 ### 可选的 GitHub Webhook
@@ -155,18 +159,20 @@ publish = false
 .venv/bin/python review_mr.py example-group/example-project 42 --preview-note
 ```
 
-该命令生成或复用本地报告，预览汇总和行内评论，不写入 GitLab。加上 `--replay` 可在独立目录重放最近两版。手动发布需要显式指定 `--publish` 和已核对的完整头提交 SHA，即使关闭自动发布也能单独执行。
+该命令生成或复用本地报告，预览汇总和行内评论，不写入 GitLab。加上 `--replay` 可在独立目录重放最近两版。草稿可手动预览，报告单独保存在 `reports/drafts/`，不作为正式审查的基线。草稿禁止发布评论。非草稿手动发布需要显式指定 `--publish` 和已核对的完整头提交 SHA，即使关闭自动发布也能单独执行。
 
 ## 发布模式
 
-`review_mrs` 控制审查范围，`publish` 控制自动发布范围。将 `review_mrs` 改为 `"all"` 可覆盖该项目所有 MR，包括草稿。修改配置后需要重启监听器。
+`review_mrs` 控制审查范围，`publish` 控制自动发布范围。将 `review_mrs` 改为 `"all"` 可覆盖该项目全部非草稿 MR 或 PR。修改配置后需要重启监听器。
+
+GitLab 和 GitHub 都继续跟踪草稿状态，但草稿期间不自动审查或发布，包括指定编号的项目。发现草稿转为正式时，即使没有新提交也会检查最新版本，不逐条补审已观察到的草稿提交。已有的正式报告按提交去重。仅状态变更可能等到下一轮同步才被发现。任务出队、调用 Codex 和发布前都会重新核对状态。转回草稿时保留已有报告和评论，已启动的检查或模型调用可能在本地完成。
 
 | `publish` | 自动审查完成后的行为 | 需要 Bot 令牌 |
 | --- | --- | --- |
 | `false` | 仅保存本地报告 | 否 |
 | `"queue"` | 另存待发意见，暂不上传 | 否 |
 | `[42]` | 仅向指定的 MR 发布，编号须在审查范围内 | 是 |
-| `"all"` | 向全部 MR 发布，要求 `review_mrs = "all"` | 是 |
+| `"all"` | 向全部非草稿 MR 或 PR 发布，要求 `review_mrs = "all"` | 是 |
 
 在每个目标项目创建独立的项目访问令牌，使用 Reporter 角色和 `api` 范围，确认该实例允许 Bot 发布、编辑和解决自己的讨论。`api` 还允许角色范围内的其他读写操作。
 
@@ -180,6 +186,8 @@ chmod 600 .env
 GitLab 原生模式省略 `project_id` 时使用 `glab` 和 SSH 读取项目。填写该字段后与 Compose 一样使用对应的项目令牌。
 
 开启发布前检查 `reports/` 中的 `*.pending.md`。全项目监听会重试仍有效的待发任务。发布器核对项目、Bot 身份、MR 状态和头提交，跳过已关闭或过期的版本。多次写入与 Git 推送之间无法保证原子性。
+
+GitHub 扫描会保留未完成的任务，直到按配置生成正式报告、写入待发文件或确认发布结果。升级时，只有与旧版预览完全匹配的待发意见会自动转换格式。手动或自动发布成功并读回后，服务在正式报告目录写入 `<SHA>.sent.md`。同一提交再次转为就绪时，自动任务会跳过已发送的意见。
 
 ## Docker 检查
 

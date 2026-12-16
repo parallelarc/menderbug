@@ -239,7 +239,8 @@ class Plan:
         )
         resource = "pull" if self.github else "merge_requests"
         self.url = f"{self.root}/{resource}/{self.iid}"
-        self.tag = f"codex-mr-review:{project.id}:{self.iid}"
+        prefix = "pr-review" if self.github else "codex-mr-review"
+        self.tag = f"{prefix}:{project.id}:{self.iid}"
         self.marker = f"<!-- {self.tag}:summary -->"
         latest = {f.key: f for r in self.series for f in r.changes}
         self.items = sorted(latest.values(), key=lambda f: (f.fixed, f.priority, f.key))
@@ -264,7 +265,7 @@ class Plan:
         ref, line = self.locations[f.key]
         return f"{self.root}/blob/{ref}/{quote(f.file)}#L{line}"
 
-    def summary(self, threads=None, fallback=(), unresolved=()):
+    def summary(self, threads=None, fallback=(), unresolved=(), *, legacy=False):
         threads = threads or {}
         active = [f for f in self.items if not f.fixed]
         high = [f for f in active if f.priority in ("P0", "P1")]
@@ -304,7 +305,9 @@ class Plan:
             else f"{self.root}/compare/{r.start}...{self.sha}?straight=true"
         )
         lines = [
-            f"### Codex 自动审查 · {headline}",
+            f"### {headline}"
+            if self.github and not legacy
+            else f"### Codex 自动审查 · {headline}",
             "",
             f"[{mode} · `{r.start[:8]} → {self.sha[:8]}`]({compare}) · {r.count} 个文件 · {delta}",
         ]
@@ -327,6 +330,8 @@ class Plan:
                 if f.fixed
                 else (f.kind if f.sha == self.sha else "待处理")
             )
+            if not f.fixed and f.key in unresolved:
+                state += "，待重新打开"
             loc = Path(f.file).name + ":" + str(n)
             if ref != self.sha:
                 loc += f" · {ref[:8]}"
@@ -340,11 +345,16 @@ class Plan:
                 "",
                 f.message(),
             ]
-        lines += ["", r.tests, "", self.marker]
+        marker = (
+            self.marker.replace("<!-- pr-review:", "<!-- codex-mr-review:")
+            if legacy
+            else self.marker
+        )
+        lines += ["", r.tests, "", marker]
         return checked("\n".join(lines), self.project.policy.host)
 
-    def preview(self):
-        sections = [self.summary()]
+    def preview(self, *, legacy=False):
+        sections = [self.summary(legacy=legacy)]
         for f in self.items:
             if not f.fixed:
                 sections.append(f"[行内讨论]({self.link(f)})\n\n" + f.message())

@@ -60,6 +60,8 @@ def request(token, path, payload=None, method=None, cache=None):
                 res.status == 429
                 or retry.isdecimal()
                 or res.getheader("X-RateLimit-Remaining") == "0"
+                # Secondary limits can return 403 without a Retry-After header.
+                or b"rate limit" in res.read(8192).lower()
             ):
                 until = time.time() + (int(retry) if retry.isdecimal() else 60)
                 if reset.isdecimal() and res.getheader("X-RateLimit-Remaining") == "0":
@@ -114,7 +116,10 @@ class GitHubProject:
         result = request(
             self.token, "/graphql", {"query": query, "variables": variables}
         )
-        if result.get("errors") or not result.get("data"):
+        errors = result.get("errors")
+        if errors and all(e.get("type") == "FORBIDDEN" for e in errors):
+            raise Failure("github_graphql_forbidden")
+        if errors or not result.get("data"):
             raise Failure("github_graphql_error")
         return result["data"]
 
@@ -152,8 +157,9 @@ class GitHubProject:
             raise Failure("github_pull_mismatch")
         return pr
 
-    def head(self, iid):
-        return sha(self.pull(iid)["head"]["sha"])
+    def target(self, iid):
+        pr = self.pull(iid)
+        return sha(pr["head"]["sha"]), projects.is_draft(pr)
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.
@@ -196,25 +202,29 @@ class GitHubProject:
         last = snapshot["open"] if snapshot else {}
         # Keep retry order while deduplicating by PR and head across scans.
         pending = dict.fromkeys(
-            (i, s)
-            for i, s in (snapshot or {}).get("pending", [])
-            if not review.report_path(self, i, s).is_file()
+            tuple(pair) for pair in (snapshot or {}).get("pending", [])
         )
         opened = {}
         for row in self.pages("/pulls?state=open", self.cache):
             iid = str(int(row["number"]))
             head = sha(row["head"]["sha"])
             prior = last.get(iid)
-            opened[iid] = {"head": head, "updated": row["updated_at"]}
+            draft = projects.is_draft(row)
+            opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
+            if draft:
+                if not prior or not prior.get("draft") or prior["head"] != head:
+                    log.info("DRAFT_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
+                continue
             if snapshot is None:
                 continue
-            if prior and head == prior["head"]:
+            ready = prior and prior.get("draft")
+            if prior and not ready and head == prior["head"]:
                 if row["updated_at"] != prior["updated"]:
                     log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
                 continue
             log.info(
                 "%s project=%s #%s sha=%s",
-                "PR_NEW" if not prior else "HEAD_CHANGED",
+                "PR_NEW" if not prior else "PR_READY" if ready else "HEAD_CHANGED",
                 self.id,
                 iid,
                 head,
@@ -224,13 +234,23 @@ class GitHubProject:
                 pending[iid, head] = None
         for iid in last.keys() - opened.keys():
             log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
+        drafts = {iid for iid, row in opened.items() if row["draft"]}
+        pending = [
+            (iid, head)
+            for iid, head in pending
+            if iid not in drafts
+            and self.policy.allows(iid)
+            and review.needs_work(
+                self, iid, head, current=opened.get(iid, {}).get("head") == head
+            )
+        ]
         # Match the JSON representation, including pending pairs read as lists.
         state = {"open": opened, "pending": [list(pair) for pair in pending]}
         if state != snapshot:
             save(self.state_file, state)
         for iid, head in pending:
             review.enqueue(self, iid, head)
-        review.resume_notes(self)
+        review.resume_notes(self, drafts)
         return len(opened)
 
     def listen(self, review, ready, wake):

@@ -17,7 +17,7 @@ from queue import Queue
 import checks
 import publish
 from context import Snapshot
-from notes import REPORTS, Plan, preferred
+from notes import REPORTS, preferred
 from projects import Failure
 
 log = logging.getLogger("review")
@@ -241,7 +241,7 @@ def render(result, known, changed, version_id):
     return f"## 新增问题\n\n{new}\n\n## 历史问题变化\n\n{updates}\n\n## 总体评估与验证边界\n\n{result['limits']}"
 
 
-def review(project, iid, sha, path):
+def review(project, iid, sha, path, *, automatic=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Manual and background requests for the same MR share a report and baseline.
     with (path.parent / ".review.lock").open("a") as lock:
@@ -252,10 +252,10 @@ def review(project, iid, sha, path):
             backup = path.with_suffix(".static.md")
             if not backup.exists():
                 backup.write_bytes(path.read_bytes())
-        generate(project, iid, sha, path)
+        generate(project, iid, sha, path, automatic=automatic)
 
 
-def generate(project, iid, sha, path):
+def generate(project, iid, sha, path, *, automatic):
     label = project.policy.title(iid)
     version, previous, known = history(project, iid, sha, path)
     base = version["base_commit_sha"]
@@ -278,10 +278,23 @@ def generate(project, iid, sha, path):
         known,
         project.id,
         project.policy.platform,
+        draft_check=(lambda: project.target(iid)[1]) if automatic else None,
     )
 
 
-def write_report(repo, path, label, version, start, mode, known, project_id, platform):
+def write_report(
+    repo,
+    path,
+    label,
+    version,
+    start,
+    mode,
+    known,
+    project_id,
+    platform,
+    *,
+    draft_check=None,
+):
     sha = version["head_commit_sha"]
     base = version["base_commit_sha"]
     changed, patch = repo.changes(start, sha)
@@ -312,6 +325,9 @@ def write_report(repo, path, label, version, start, mode, known, project_id, pla
                 "CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, run["sha"], reason
             )
     if changed:
+        # Docker checks may finish long after the job was dequeued.
+        if draft_check and draft_check():
+            raise Failure("draft_mr")
         data = {
             "verification": verification,
             "mr": label,
@@ -352,6 +368,24 @@ def report_path(project, iid, sha):
     return REPORTS / str(project.id) / f"mr-{int(iid)}" / f"{sha}.md"
 
 
+def needs_work(project, iid, sha, *, current=True):
+    """Retain scan retries until the report and any note are durable."""
+    path = report_path(project, iid, sha)
+    policy = project.policy
+    if policy.provider != "github":
+        return not path.is_file()
+    if path.with_suffix(".sent.md").is_file():
+        return False
+    if not preferred(path).is_file():
+        return True
+    return (
+        (policy.publish == "queue" or policy.publishes(iid))
+        and not path.with_suffix(".pending.md").is_file()
+        # Reopening a PR can make a previously stale head current again.
+        and (current or not path.with_suffix(".stale.md").is_file())
+    )
+
+
 def enqueue(project, iid, sha):
     if (
         not project.policy.allows(iid)
@@ -360,48 +394,26 @@ def enqueue(project, iid, sha):
     ):
         return
     path = report_path(project, iid, sha)
-    retry_note = (
-        project.policy.publishes(iid) and path.with_suffix(".pending.md").is_file()
-    )
     with queue_lock:
-        if (not path.exists() or retry_note) and path not in in_flight:
+        if path in in_flight:
+            return
+        retry_note = (
+            project.policy.publishes(iid)
+            and path.with_suffix(".pending.md").is_file()
+            and not path.with_suffix(".sent.md").is_file()
+        )
+        if retry_note or needs_work(project, iid, sha):
             in_flight.add(path)
             jobs.put((project, iid, sha, path))
 
 
-def resume_notes(project):
+def resume_notes(project, drafts):
     if not project.policy.publish or project.policy.publish == "queue":
         return
     for path in (REPORTS / str(project.id)).glob("mr-*/*.pending.md"):
         iid = path.parent.name.removeprefix("mr-")
-        if iid.isdecimal() and project.policy.publishes(iid):
+        if iid.isdecimal() and iid not in drafts and project.policy.publishes(iid):
             enqueue(project, iid, path.name.removesuffix(".pending.md"))
-
-
-def handle_note(project, iid, sha, path):
-    pending = path.with_suffix(".pending.md")
-    body = Plan(project, iid, sha, path).preview()
-    if not pending.exists():
-        temp = pending.with_suffix(".tmp")
-        temp.write_text(body + "\n")
-        temp.replace(pending)
-    elif pending.read_text().strip() != body:
-        raise Failure("pending_note_changed")
-    if not project.policy.publishes(iid):
-        log.info("NOTE_QUEUED project=%s mr=%s sha=%s", project.id, iid, sha)
-        return
-    try:
-        url = publish.publish(project, iid, sha, path)
-    except Failure as exc:
-        if str(exc) != "stale_or_closed_mr":
-            raise
-        pending.replace(path.with_suffix(".stale.md"))
-        log.info(
-            "NOTE_SKIPPED project=%s mr=%s sha=%s stale_or_closed", project.id, iid, sha
-        )
-        return
-    pending.replace(path.with_suffix(".sent.md"))
-    log.info("NOTE_VERIFIED project=%s mr=%s sha=%s url=%s", project.id, iid, sha, url)
 
 
 def worker():
@@ -410,10 +422,13 @@ def worker():
         for attempt in range(1, 4):
             step = "REVIEW"
             try:
-                review(project, iid, sha, path)
+                # The author can switch back to draft while a job is waiting or retrying.
+                if project.target(iid)[1]:
+                    raise Failure("draft_mr")
+                review(project, iid, sha, path, automatic=True)
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
-                    handle_note(project, iid, sha, path)
+                    publish.publish(project, iid, sha, path, automatic=True)
                 break
             except (
                 Failure,
@@ -429,6 +444,9 @@ def worker():
                     if isinstance(exc, (ReviewError, Failure))
                     else type(exc).__name__
                 )
+                if reason == "draft_mr":
+                    log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
+                    break
                 if step == "NOTE":
                     log.error(
                         "NOTE_%s project=%s mr=%s sha=%s reason=%s",

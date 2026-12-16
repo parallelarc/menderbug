@@ -5,8 +5,8 @@ import re
 from context import Snapshot
 from github_provider import sha
 from notes import checked, translate
-from projects import Failure
-from publish import Publisher, position
+from projects import Failure, is_draft
+from publish import Publisher, log, position
 
 THREADS = """
 query Threads($owner:String!, $name:String!, $number:Int!, $after:String) {
@@ -31,7 +31,9 @@ class GitHubPublisher(Publisher):
         self.summary = None
         self.diffs = None
         for note in self.project.pages(f"/issues/{plan.iid}/comments"):
-            if self.owned(note) and note["body"].rstrip().endswith(plan.marker):
+            if self.owned(note) and self.marked_body(note).rstrip().endswith(
+                plan.marker
+            ):
                 if self.summary:
                     raise Failure("multiple_bot_summaries")
                 self.summary = note
@@ -39,7 +41,8 @@ class GitHubPublisher(Publisher):
             if not self.owned(note) or note.get("in_reply_to_id"):
                 continue
             match = re.search(
-                rf"<!-- {re.escape(plan.tag)}:issue:([VS]\d+-\d+) -->\s*$", note["body"]
+                rf"<!-- {re.escape(plan.tag)}:issue:([VS]\d+-\d+) -->\s*$",
+                self.marked_body(note),
             )
             if match:
                 if match[1] in self.threads:
@@ -49,10 +52,17 @@ class GitHubPublisher(Publisher):
     def owned(self, note):
         return (note.get("user") or {}).get("id") == self.account["id"]
 
+    def marked_body(self, note):
+        # Recognize earlier markers without taking ownership of unrelated personal comments.
+        old = f"<!-- codex-mr-review:{self.project.id}:{self.plan.iid}:"
+        return note["body"].replace(old, f"<!-- {self.plan.tag}:")
+
     def head(self):
         pr = self.project.pull(self.plan.iid)
         if pr["state"] != "open" or pr["head"]["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
+        if is_draft(pr):
+            raise Failure("draft_mr")
         return {"head_sha": self.plan.sha, "start_sha": pr["base"]["sha"]}
 
     def guard(self):
@@ -145,9 +155,14 @@ class GitHubPublisher(Publisher):
             return True
         note = d["notes"][0]
         # Preserve the same ownership and status-marker checks as GitLab.
-        root = {**note, "type": "DiffNote", "author": note["user"]}
+        root = {
+            **note,
+            "type": "DiffNote",
+            "author": note["user"],
+            "body": self.marked_body(note),
+        }
         body = self.updated_body(f, root)
-        if f.sha != self.plan.sha and self.change_marker(f) in note["body"]:
+        if f.sha != self.plan.sha and self.change_marker(f) in root["body"]:
             return self.thread(note["node_id"])["isResolved"] == f.fixed
         path = f"/pulls/comments/{note['id']}"
         if note["body"].strip() != body:
@@ -158,9 +173,21 @@ class GitHubPublisher(Publisher):
             action = "resolveReviewThread" if f.fixed else "unresolveReviewThread"
             query = f"mutation Update($id:ID!) {{ {action}(input:{{threadId:$id}}) {{ thread {{ id isResolved }} }} }}"
             self.guard()
-            updated = self.project.graphql(query, {"id": thread["id"]})[action][
-                "thread"
-            ]
+            try:
+                updated = self.project.graphql(query, {"id": thread["id"]})[action][
+                    "thread"
+                ]
+            except Failure as exc:
+                if str(exc) not in ("github_graphql_forbidden", "github_http_403"):
+                    raise
+                log.warning(
+                    "NOTE_RESOLVE_FORBIDDEN project=%s mr=%s issue=%s action=%s",
+                    self.project.id,
+                    self.plan.iid,
+                    f.key,
+                    action,
+                )
+                return False
             if updated["id"] != thread["id"] or updated["isResolved"] != f.fixed:
                 raise Failure("discussion_state_mismatch")
         return True

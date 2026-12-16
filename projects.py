@@ -23,6 +23,13 @@ class Failure(Exception):
     """Only non-sensitive messages may be logged."""
 
 
+def is_draft(row):
+    value = row.get("draft", row.get("work_in_progress"))
+    if type(value) is not bool:
+        raise Failure("missing_draft_status")
+    return value
+
+
 ENV_FILE = Path(__file__).resolve().with_name(".env")
 
 
@@ -184,8 +191,9 @@ class Project:
     def versions(self, iid, head=None):
         return self.pages(f"/{iid}/versions")
 
-    def head(self, iid):
-        return self.get(f"/{iid}")["sha"]
+    def target(self, iid):
+        mr = self.get(f"/{iid}")
+        return mr["sha"], is_draft(mr)
 
     def check(self):
         self.get("?state=opened&per_page=1")

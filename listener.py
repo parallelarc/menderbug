@@ -19,7 +19,7 @@ from websockets.sync.client import connect
 import checks
 import github_hooks
 import review
-from projects import DATA, HOST, Failure, bot_token, glab, load
+from projects import DATA, HOST, Failure, bot_token, glab, is_draft, load
 
 LOG = Path.home() / "Library/Logs/gitlab-review-bot/events.log"
 PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/Project/%d")
@@ -109,31 +109,60 @@ class Listener:
                 + quote(since.isoformat())
             )
         )
+        drafts = {iid for iid, mr in self.state.items() if mr.get("draft")}
+        # A reconnect can remove a closed draft from the open-MR cache first.
+        previous_drafts = set(snapshot.get("drafts", [])) - self.state.keys()
+        closed_after_draft = set()
         # Version order determines the review base. Preserve it across restarts.
         for row in updated:
             iid = str(row["iid"])
+            if is_draft(row):
+                drafts.add(iid)
+                continue
+            if iid in drafts or iid in previous_drafts:
+                # The MR may already be closed and absent from refresh().
+                drafts.discard(iid)
+                if row.get("state") in ("closed", "merged"):
+                    closed_after_draft.add(iid)
+                if row["sha"]:
+                    pending[iid, row["sha"]] = None
+                continue
+            earliest = since
+            if ready_at := self.state.get(iid, {}).get("ready_at"):
+                earliest = max(since, datetime.fromisoformat(ready_at))
             versions = sorted(
                 self.project.pages(f"/{iid}/versions"), key=lambda v: int(v["id"])
             )
             for version in versions:
-                if datetime.fromisoformat(version["created_at"]) >= since:
+                if datetime.fromisoformat(version["created_at"]) >= earliest:
                     pending[iid, version["head_commit_sha"]] = None
         pending = [
             (iid, sha)
             for iid, sha in pending
-            if sha and not review.report_path(self.project, iid, sha).exists()
+            if iid not in drafts
+            and sha
+            and not review.report_path(self.project, iid, sha).exists()
         ]
-        save(path, {"since": max(cutoff, since).isoformat(), "pending": pending})
+        save(
+            path,
+            {
+                "since": max(cutoff, since).isoformat(),
+                "pending": pending,
+                "drafts": sorted(drafts | closed_after_draft),
+            },
+        )
         for iid, sha in pending:
             if not self.next_sync or (iid, sha) not in previous:
                 review.enqueue(self.project, iid, sha)
-        if updated:
+        if updated or drafts:
             self.refresh("reconcile")
         if not self.next_sync:
             for iid, mr in self.state.items():
-                if mr["sha"] != mr["baseline"]:
+                if not mr.get("draft") and mr["sha"] != mr["baseline"]:
                     review.enqueue(self.project, iid, mr["sha"])
-        review.resume_notes(self.project)
+        review.resume_notes(
+            self.project, {iid for iid, mr in self.state.items() if mr.get("draft")}
+        )
         self.log.info("RECONCILED updated=%d pending=%d", len(updated), len(pending))
         self.next_sync = time.monotonic() + 300
 
@@ -176,10 +205,10 @@ class Listener:
                         "MR_NEW !%s sha=%s draft=%s via=%s",
                         iid,
                         row["sha"],
-                        row["draft"],
+                        is_draft(row),
                         source,
                     )
-            self.head(iid, row["sha"], source)
+            self.head(iid, row, source)
             self.subscribe("diff", DIFF % row["id"], iid)
             self.subscribe(
                 "notes",
@@ -194,20 +223,35 @@ class Listener:
         self.initial = False
         save(self.project.state_file, self.state)
 
-    def head(self, iid, sha, source):
-        old = self.state[iid]["sha"]
+    def head(self, iid, row, source):
+        mr = self.state[iid]
+        sha = row["sha"]
+        old = mr["sha"]
+        was_draft = mr.get("draft", False)
+        mr["draft"] = is_draft(row)
         if sha and sha != old:
             self.log.info(
                 "HEAD_CHANGED !%s old=%s sha=%s via=%s", iid, old, sha, source
             )
-            self.state[iid]["sha"] = sha
+            mr["sha"] = sha
+        if mr["draft"]:
+            if not was_draft or sha != old:
+                self.log.info("DRAFT_SKIPPED !%s sha=%s", iid, sha)
+            return
+        if was_draft:
+            # Overlapping version scans must not replay commits made while drafting.
+            mr["ready_at"] = datetime.now(UTC).isoformat()
+            mr["baseline"] = None
+            self.log.info("MR_READY !%s sha=%s", iid, sha)
         if not self.project.policy.allows(iid):
-            self.state[iid]["baseline"] = sha
-        elif sha and sha != self.state[iid]["baseline"]:
+            mr["baseline"] = sha
+        elif was_draft and sha:
+            review.enqueue(self.project, iid, sha)
+        elif sha and sha != mr["baseline"]:
             if self.full_review and source != "reconcile":
                 if sha != old or source == "pipeline":
                     self.next_sync = 0
-            elif sha != old or source in ("connect", "pipeline", "reconcile"):
+            elif sha != old or source in ("connect", "pipeline", "reconcile", "status"):
                 review.enqueue(self.project, iid, sha)
 
     def handle(self, frame):
@@ -273,7 +317,7 @@ class Listener:
             if row["state"] != "opened":
                 self.refresh("closed")
             else:
-                self.head(iid, row["sha"], "sync" if confirmed else "diff")
+                self.head(iid, row, "sync" if confirmed else "diff")
                 save(self.project.state_file, self.state)
 
     def run(self):
@@ -298,12 +342,17 @@ class Listener:
             if waiting > 90 or (not self.authenticated and now - self.last_status > 20):
                 raise Failure("subscription handshake timed out")
             if (
-                self.full_review
+                self.project.policy.auto_review
                 and self.authenticated
                 and not self.pending
                 and now >= self.next_sync
             ):
-                self.reconcile()
+                if self.full_review:
+                    self.reconcile()
+                else:
+                    # A status-only change need not produce a diff or pipeline event.
+                    self.refresh("status")
+                    self.next_sync = now + 300
             if (
                 self.authenticated
                 and not self.pending
