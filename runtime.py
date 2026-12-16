@@ -70,8 +70,10 @@ def start_broker(group, uid, profiles):
     pid = os.fork()
     if not pid:
         client.close()
+        # Private staged inputs are owned by the configuration user. Only this
+        # process gets the socket group. The listener drops it permanently.
         os.setgid(group)
-        os.setuid(65532 if uid != 65532 else 65533)
+        os.setuid(uid)
         os.environ.clear()
         os.environ.update(HOME="/nonexistent", PATH="/usr/local/bin:/usr/bin:/bin")
         serve(server, profiles)

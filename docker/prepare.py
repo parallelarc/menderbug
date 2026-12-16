@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import parse_wheel_filename
 
+git_cache = Path("/git")
 output = Path("/trusted-deps")
 private_site = Path("/private")
 platforms = [f"manylinux_2_{v}_aarch64" for v in range(36, 16, -1)] + [
@@ -101,7 +102,18 @@ def private(pkg, dest):
 
 
 def stage(pid, sha):
-    repo = Path("/git") / f"{pid}.git"
+    # The listener creates its Git cache with mode 0700. Drop privileges before
+    # opening the repository, reading private packages or making network calls.
+    if os.getuid() == 0:
+        owner = git_cache.stat()
+        os.setgroups([])
+        os.setgid(owner.st_gid or 10001)
+        os.setuid(owner.st_uid or 10001)
+    repo = git_cache / f"{pid}.git"
+    if not os.access(repo, os.R_OK | os.X_OK):
+        raise PermissionError("Expected a readable cached repository in /git")
+    if not os.access(output, os.W_OK | os.X_OK):
+        raise PermissionError("Git cache owner needs write access to /trusted-deps")
     lock = subprocess.check_output(["git", "-C", repo, "show", f"{sha}:uv.lock"])
     cache = output / ".wheels"
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
