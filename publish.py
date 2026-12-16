@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 from context import Snapshot
 from notes import REPORTS, Plan, checked, prose, translate
-from projects import Failure, bot_token, gitlab, is_draft
+from projects import Failure, bot_token, gitlab
 
 
 def identity(project):
@@ -99,8 +99,7 @@ class Publisher:
         mr = gitlab(self.base, self.token)
         if mr["state"] != "opened" or mr["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
-        if is_draft(mr):
-            raise Failure("draft_mr")
+        self.plan.project.policy.require_head(self.plan.iid, self.plan.sha, mr)
         refs = mr.get("diff_refs") or {}
         if (
             refs.get("head_sha") != self.plan.sha

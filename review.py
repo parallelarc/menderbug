@@ -11,18 +11,16 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from queue import Queue
 
+import admission
 import checks
 import publish
 from context import Snapshot
 from notes import REPORTS, preferred
-from projects import Failure
+from projects import Failure, is_draft
 
 log = logging.getLogger("review")
-jobs = Queue()
-in_flight = set()
-queue_lock = threading.Lock()
+jobs = admission.ReviewQueue()
 SKILL = Path.home() / ".codex/skills/.system/review-agent/SKILL.md"
 SKILL_REV = "6b5312b8cd19a173a6f71934ff5086ce015c3f94"
 SKILL_SHA256 = "07079efd0dc76f05fade424e5dfb048dce1de2df7626e1a4f56292a4f3f92228"
@@ -241,10 +239,40 @@ def render(result, known, changed, version_id):
     return f"## 新增问题\n\n{new}\n\n## 历史问题变化\n\n{updates}\n\n## 总体评估与验证边界\n\n{result['limits']}"
 
 
+def read_report(path):
+    cached = preferred(path)
+    return cached.read_text() if cached.is_file() else ""
+
+
+def inspect_report(project, iid, sha, *, current=True, recovery=False):
+    """Keep an unreadable report intact for retry without stopping a scan."""
+    path = report_path(project, iid, sha)
+    try:
+        if recovery:
+            if (
+                not project.policy.publishes(iid)
+                or not path.with_suffix(".pending.md").is_file()
+                or path.with_suffix(".sent.md").is_file()
+            ):
+                return "skip"
+        elif not needs_work(project, iid, sha, current=current):
+            return "skip"
+        read_report(path)
+        return "ready"
+    except (OSError, UnicodeError) as exc:
+        log.error(
+            "REPORT_UNREADABLE project=%s mr=%s sha=%s reason=%s",
+            project.id,
+            iid,
+            sha,
+            type(exc).__name__,
+        )
+        return "unreadable"
+
+
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    cached = preferred(path)
-    if cached.is_file() and "## Docker 验证" in cached.read_text():
+    if "## Docker 验证" in read_report(path):
         return
     if path.is_file():
         backup = path.with_suffix(".static.md")
@@ -265,6 +293,7 @@ def review(project, iid, sha, path):
     platform = project.policy.platform
     changed, patch = repo.changes(start, sha)
     docs, omitted = repo.context(base, sha, changed)
+    project.require_head(iid, sha)
     log.info(
         "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d",
         label,
@@ -275,7 +304,10 @@ def review(project, iid, sha, path):
         len(docs),
         len(known),
     )
-    proof = checks.evidence(repo, project.id, sha, start)
+    # A fork grant covers one head. Never execute an earlier fork revision
+    # when a failed check needs a comparison against a known baseline.
+    comparison = base if project.policy.fork_approvals.get(iid) == sha else start
+    proof = checks.evidence(repo, project.id, sha, comparison)
     log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
     verification = proof.copy()
     if "comparison" in proof:
@@ -288,8 +320,7 @@ def review(project, iid, sha, path):
             )
     if changed:
         # Docker checks may finish long after the job was dequeued.
-        if project.target(iid)[1]:
-            raise Failure("draft_mr")
+        project.require_head(iid, sha)
         data = {
             "verification": verification,
             "mr": label,
@@ -338,44 +369,111 @@ def needs_work(project, iid, sha, *, current=True):
         return False
     if not preferred(path).is_file():
         return True
-    if policy.provider != "github":
+    if policy.provider != "github" or not current:
         return False
     return (
-        (policy.publish == "queue" or policy.publishes(iid))
-        and not path.with_suffix(".pending.md").is_file()
-        # Reopening a PR can make a previously stale head current again.
-        and (current or not path.with_suffix(".stale.md").is_file())
+        policy.publish == "queue" or policy.publishes(iid)
+    ) and not path.with_suffix(".pending.md").is_file()
+
+
+def recheck_missing(project, pending, observed, skipped, after):
+    # Most of these requests have already closed. Limit detail requests per
+    # scan and remember progress even if the provider asks us to back off.
+    missing = sorted(pending.keys() - observed, key=lambda i: (int(i) <= after, int(i)))
+    unchecked = {iid: pending[iid] for iid in missing}
+    for iid in missing[: project.policy.queue_limit]:
+        after = int(iid)
+        try:
+            if project.policy.provider == "github":
+                row = project.pull(iid)
+                head = row["head"]["sha"]
+            else:
+                row = project.get(f"/{int(iid)}")
+                head = row["sha"]
+            allowed = not is_draft(row) and project.policy.trusted(iid, head, row)
+        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+            if isinstance(exc, Failure) and str(exc) in (
+                "github_http_404",
+                "gitlab_http_404",
+            ):
+                unchecked.pop(iid)
+                skipped.add(iid)
+                continue
+            log.warning(
+                "RECHECK_DEFERRED project=%s mr=%s reason=%s",
+                project.id,
+                iid,
+                str(exc) if isinstance(exc, Failure) else type(exc).__name__,
+            )
+            if getattr(exc, "retry_seconds", 0) or str(exc) == "gitlab_http_429":
+                break
+            continue
+        unchecked.pop(iid)
+        if allowed:
+            pending[iid] = head
+        else:
+            skipped.add(iid)
+    return unchecked, after
+
+
+def plan(project, pending, observed, skipped, *, checkpoint):
+    """Build the next checkpoint, including a bounded batch for the worker."""
+    pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
+    unchecked, after = recheck_missing(
+        project, pending, observed, skipped, checkpoint.get("recheck_after", 0)
     )
+    for iid in skipped:
+        jobs.discard(project, iid)
+    candidates, unreadable = [], {}
+    for iid, sha in pending.items():
+        if iid in skipped or iid in unchecked or not sha:
+            continue
+        status = inspect_report(project, iid, sha, current=iid in observed)
+        if status in ("skip", "unreadable"):
+            jobs.discard(project, iid)
+            if status == "unreadable":
+                unreadable[iid] = sha
+            continue
+        candidates.append([iid, sha])
+    waiting, deferred = jobs.batch(
+        project, candidates, unchecked, checkpoint.get("pending", ())
+    )
+    state = {"pending": waiting}
+    if unchecked:
+        skipped.update(unchecked)
+        state["recheck_after"] = after
+        deferred.update(unchecked)
+    deferred.update(unreadable)
+    if deferred:
+        state["deferred"] = deferred
+    return state
 
 
-def enqueue(project, iid, sha):
+def enqueue(project, iid, sha, *, recovery=False):
+    iid = str(iid)
     if (
-        not project.policy.allows(iid)
-        or not sha
+        not re.fullmatch("[1-9][0-9]*", iid)
+        or not project.policy.allows(iid)
+        or not isinstance(sha, str)
         or not re.fullmatch("[a-f0-9]{40}", sha)
     ):
         return
     path = report_path(project, iid, sha)
-    with queue_lock:
-        if path in in_flight:
-            return
-        retry_note = (
-            project.policy.publishes(iid)
-            and path.with_suffix(".pending.md").is_file()
-            and not path.with_suffix(".sent.md").is_file()
-        )
-        if retry_note or needs_work(project, iid, sha):
-            in_flight.add(path)
-            jobs.put((project, iid, sha, path))
+    status = inspect_report(project, iid, sha, recovery=recovery)
+    if status in ("unreadable", "skip"):
+        if not recovery:
+            jobs.discard(project, iid)
+        return
+    jobs.submit(project, iid, sha, path, recovery=recovery)
 
 
-def resume_notes(project, drafts):
+def resume_notes(project, skipped):
     if not project.policy.publish or project.policy.publish == "queue":
         return
     for path in (REPORTS / str(project.id)).glob("mr-*/*.pending.md"):
         iid = path.parent.name.removeprefix("mr-")
-        if iid.isdecimal() and iid not in drafts and project.policy.publishes(iid):
-            enqueue(project, iid, path.name.removesuffix(".pending.md"))
+        if iid.isdecimal() and iid not in skipped and project.policy.publishes(iid):
+            enqueue(project, iid, path.name.removesuffix(".pending.md"), recovery=True)
 
 
 def worker():
@@ -385,8 +483,7 @@ def worker():
             step = "REVIEW"
             try:
                 # The author can switch back to draft while a job is waiting or retrying.
-                if project.target(iid)[1]:
-                    raise Failure("draft_mr")
+                project.require_head(iid, sha)
                 review(project, iid, sha, path)
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
@@ -408,6 +505,25 @@ def worker():
                 )
                 if reason == "draft_mr":
                     log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
+                    break
+                if reason in ("untrusted_source", "superseded_head"):
+                    if reason == "superseded_head":
+                        pending = path.with_suffix(".pending.md")
+                        try:
+                            if pending.is_file():
+                                pending.replace(path.with_suffix(".stale.md"))
+                        except OSError:
+                            log.error(
+                                "NOTE_STALE_FAILED %s sha=%s",
+                                project.policy.title(iid),
+                                sha,
+                            )
+                    log.info(
+                        "REVIEW_DEFERRED %s sha=%s reason=%s",
+                        project.policy.title(iid),
+                        sha,
+                        reason,
+                    )
                     break
                 if step == "NOTE":
                     log.error(
@@ -440,8 +556,6 @@ def worker():
                 )
                 if attempt < 3:
                     time.sleep(10 * attempt)
-        with queue_lock:
-            in_flight.discard(path)
         jobs.task_done()
 
 
