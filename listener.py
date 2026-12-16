@@ -158,11 +158,15 @@ class Listener:
             skipped,
             after=snapshot.get("recheck_after", 0),
         )
-        # A numbered scope shares outstanding work, never the project-wide
-        # scan window. Expanding it later starts at the new listener baseline.
+        # Keep in-scope draft transitions even if the MR leaves the open list
+        # before the first project-wide scan. Only that scan advances "since".
+        state["drafts"] = sorted(
+            iid
+            for iid in drafts | closed_after_draft
+            if self.project.policy.allows(iid)
+        )
         if self.full_review:
             state["since"] = max(cutoff, since).isoformat()
-            state["drafts"] = sorted(drafts | closed_after_draft)
         save(path, state)
         for iid, sha in state["pending"]:
             review.enqueue(self.project, iid, sha)
