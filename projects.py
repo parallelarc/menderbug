@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import logging
 import os
 import re
 import stat
@@ -241,6 +242,12 @@ def load(path=CONFIG):
     for row in data["projects"]:
         if not isinstance(row, dict):
             raise TypeError("Expected a project table")
+        if "daily_limit" in row:
+            row.pop("daily_limit")
+            logging.getLogger("review").warning(
+                "daily_limit is ignored. Daily review quotas were removed. "
+                "Remove daily_limit from projects.toml."
+            )
         for option in ("review_mrs", "publish"):
             mrs = row.get(option, [] if option == "review_mrs" else False)
             if mrs == "all" or (
