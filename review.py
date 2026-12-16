@@ -376,11 +376,16 @@ def enqueue(project, iid, sha):
     ):
         return
     path = report_path(project, iid, sha)
-    retry_note = (
-        project.policy.publishes(iid) and path.with_suffix(".pending.md").is_file()
+    # A PR can become ready with a report cached before publication was enabled.
+    needs_note = project.policy.publishes(iid) and (
+        path.with_suffix(".pending.md").is_file()
+        or (
+            project.policy.provider == "github"
+            and not path.with_suffix(".sent.md").is_file()
+        )
     )
     with queue_lock:
-        if (not path.exists() or retry_note) and path not in in_flight:
+        if (not path.exists() or needs_note) and path not in in_flight:
             in_flight.add(path)
             jobs.put((project, iid, sha, path))
 

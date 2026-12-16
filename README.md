@@ -62,6 +62,8 @@ docker compose logs -f --tail 50 review-bot
 
 ## GitHub
 
+GitHub 评论以令牌所属账号发布。汇总直接显示审查结论，汇总和行内评论都不附加工具署名。隐藏标记用于定位和更新同一账号的审查评论，不影响该账号的普通留言。草稿转为就绪时，若当前提交已有未发布的正式报告，服务会复用报告并按发布设置处理。
+
 在 `projects.toml` 增加下表，可与原 GitLab 项目共用一个常驻服务。将项目路径和编号换成实际值。编号为 [GitHub 仓库 API](https://docs.github.com/en/rest/repos/repos#get-a-repository) 返回的数字 `id`。当前支持 GitHub.com。
 
 ```toml

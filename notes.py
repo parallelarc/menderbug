@@ -239,7 +239,8 @@ class Plan:
         )
         resource = "pull" if self.github else "merge_requests"
         self.url = f"{self.root}/{resource}/{self.iid}"
-        self.tag = f"codex-mr-review:{project.id}:{self.iid}"
+        prefix = "pr-review" if self.github else "codex-mr-review"
+        self.tag = f"{prefix}:{project.id}:{self.iid}"
         self.marker = f"<!-- {self.tag}:summary -->"
         latest = {f.key: f for r in self.series for f in r.changes}
         self.items = sorted(latest.values(), key=lambda f: (f.fixed, f.priority, f.key))
@@ -304,7 +305,7 @@ class Plan:
             else f"{self.root}/compare/{r.start}...{self.sha}?straight=true"
         )
         lines = [
-            f"### Codex 自动审查 · {headline}",
+            f"### {headline}" if self.github else f"### Codex 自动审查 · {headline}",
             "",
             f"[{mode} · `{r.start[:8]} → {self.sha[:8]}`]({compare}) · {r.count} 个文件 · {delta}",
         ]
