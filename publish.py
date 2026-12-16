@@ -290,26 +290,19 @@ def publication_lock(home):
         lock.rmdir()
 
 
-def publish(project, iid, sha, path, *, automatic=False):
+def publish(project, iid, sha, path):
     iid = str(int(iid))
     home = REPORTS / str(project.id) / f"mr-{iid}"
     pending = home / f"{sha}.pending.md"
     sent = home / f"{sha}.sent.md"
     with publication_lock(home):
-        # A manual publication may have completed while the worker was waiting.
-        if automatic and sent.is_file():
+        if sent.is_file():
             return
         plan = Plan(project, iid, sha, path)
-        if automatic:
-            stage_note(plan, pending)
-            if not project.policy.publishes(iid):
-                log.info("NOTE_QUEUED project=%s mr=%s sha=%s", project.id, iid, sha)
-                return
-        elif plan.github:
-            # An explicit replay can differ from the queued report for this SHA.
-            preview = plan.preview()
-            if path.parent == home and pending.is_file():
-                stage_note(plan, pending)
+        stage_note(plan, pending)
+        if not project.policy.publishes(iid):
+            log.info("NOTE_QUEUED project=%s mr=%s sha=%s", project.id, iid, sha)
+            return
         try:
             if plan.github:
                 from github_publish import GitHubPublisher
@@ -319,8 +312,6 @@ def publish(project, iid, sha, path, *, automatic=False):
                 publisher = Publisher(plan)
             result = publisher.run()
         except Failure as exc:
-            if not automatic:
-                raise
             if str(exc) == "draft_mr":
                 log.info(
                     "NOTE_DEFERRED project=%s mr=%s sha=%s draft", project.id, iid, sha
@@ -337,21 +328,7 @@ def publish(project, iid, sha, path, *, automatic=False):
             )
             return
 
-        # Promoted replay versions take precedence over same-SHA legacy reports.
-        if path.parent != home:
-            for r in plan.series:
-                src = path.with_name(r.sha + ".md")
-                dest = (home / src.name).with_suffix(".published.md")
-                tmp = dest.with_suffix(".tmp")
-                tmp.write_bytes(src.read_bytes())
-                tmp.replace(dest)
-        if automatic:
-            pending.replace(sent)
-        elif plan.github:
-            tmp = sent.with_suffix(".tmp")
-            tmp.write_text(preview + "\n")
-            tmp.replace(sent)
-            pending.unlink(missing_ok=True)
+        pending.replace(sent)
         log.info(
             "NOTE_VERIFIED project=%s mr=%s sha=%s url=%s", project.id, iid, sha, result
         )

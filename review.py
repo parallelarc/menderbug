@@ -1,6 +1,5 @@
 """One local, context-aware Codex review per authorized project, MR and head."""
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -241,21 +240,15 @@ def render(result, known, changed, version_id):
     return f"## 新增问题\n\n{new}\n\n## 历史问题变化\n\n{updates}\n\n## 总体评估与验证边界\n\n{result['limits']}"
 
 
-def review(project, iid, sha, path, *, automatic=False):
+def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Manual and background requests for the same MR share a report and baseline.
-    with (path.parent / ".review.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists() and "## Docker 验证" in path.read_text():
-            return
-        if path.exists():
-            backup = path.with_suffix(".static.md")
-            if not backup.exists():
-                backup.write_bytes(path.read_bytes())
-        generate(project, iid, sha, path, automatic=automatic)
-
-
-def generate(project, iid, sha, path, *, automatic):
+    cached = preferred(path)
+    if cached.is_file() and "## Docker 验证" in cached.read_text():
+        return
+    if path.is_file():
+        backup = path.with_suffix(".static.md")
+        if not backup.exists():
+            backup.write_bytes(path.read_bytes())
     label = project.policy.title(iid)
     version, previous, known = history(project, iid, sha, path)
     base = version["base_commit_sha"]
@@ -268,35 +261,7 @@ def generate(project, iid, sha, path, *, automatic):
         else:
             mode = "合并基准变更，重新全量核对"
     repo = Snapshot(project, base, start, sha)
-    write_report(
-        repo,
-        path,
-        label,
-        version,
-        start,
-        mode,
-        known,
-        project.id,
-        project.policy.platform,
-        draft_check=(lambda: project.target(iid)[1]) if automatic else None,
-    )
-
-
-def write_report(
-    repo,
-    path,
-    label,
-    version,
-    start,
-    mode,
-    known,
-    project_id,
-    platform,
-    *,
-    draft_check=None,
-):
-    sha = version["head_commit_sha"]
-    base = version["base_commit_sha"]
+    platform = project.policy.platform
     changed, patch = repo.changes(start, sha)
     docs, omitted = repo.context(base, sha, changed)
     log.info(
@@ -309,11 +274,7 @@ def write_report(
         len(docs),
         len(known),
     )
-    proof = (
-        checks.evidence(repo, project_id, sha, start)
-        if project_id is not None
-        else {"status": "未配置测试", "sha": sha}
-    )
+    proof = checks.evidence(repo, project.id, sha, start)
     log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
     verification = proof.copy()
     if "comparison" in proof:
@@ -326,7 +287,7 @@ def write_report(
             )
     if changed:
         # Docker checks may finish long after the job was dequeued.
-        if draft_check and draft_check():
+        if project.target(iid)[1]:
             raise Failure("draft_mr")
         data = {
             "verification": verification,
@@ -344,7 +305,7 @@ def write_report(
     else:
         engine = "无净变化，未调用模型"
         body = "两个提交间无文件净变化，未调用模型。"
-    kind = {"GitLab": "MR", "GitHub": "PR", "Git": "Git"}[platform]
+    kind = "PR" if platform == "GitHub" else "MR"
     header = (
         f"# {label} · {sha[:12]}\n\n"
         f"- 生成时间 {datetime.now().astimezone().isoformat(timespec='seconds')}\n"
@@ -372,12 +333,12 @@ def needs_work(project, iid, sha, *, current=True):
     """Retain scan retries until the report and any note are durable."""
     path = report_path(project, iid, sha)
     policy = project.policy
-    if policy.provider != "github":
-        return not path.is_file()
     if path.with_suffix(".sent.md").is_file():
         return False
     if not preferred(path).is_file():
         return True
+    if policy.provider != "github":
+        return False
     return (
         (policy.publish == "queue" or policy.publishes(iid))
         and not path.with_suffix(".pending.md").is_file()
@@ -425,10 +386,10 @@ def worker():
                 # The author can switch back to draft while a job is waiting or retrying.
                 if project.target(iid)[1]:
                     raise Failure("draft_mr")
-                review(project, iid, sha, path, automatic=True)
+                review(project, iid, sha, path)
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
-                    publish.publish(project, iid, sha, path, automatic=True)
+                    publish.publish(project, iid, sha, path)
                 break
             except (
                 Failure,

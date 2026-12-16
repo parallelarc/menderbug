@@ -1,20 +1,16 @@
-# Copy to projects.toml. Start with event logging only.
+# Replace the path and numeric ID. Use one [[projects]] table per repository.
 [[projects]]
 path = "example-group/example-project"
-# Compose requires the numeric GitLab project ID and its Bot token.
-# project_id = 12345
-listen = true
-auto_review = false
+project_id = 12345
+auto_review = true
+review_mrs = "all"
 publish = false
-# To review all MRs, enable auto_review and uncomment the next line.
-# review_mrs = "all"
 
-# Optional GitHub.com project. Use its repository ID, not the PR number.
+# For GitHub only, replace the GitLab table above with this one.
 # [[projects]]
 # provider = "github"
 # path = "owner/repo"
 # project_id = 67890
-# listen = true
 # auto_review = true
 # review_mrs = "all"
 # publish = false

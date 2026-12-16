@@ -1,9 +1,11 @@
 services:
   review-bot:
-    image: local/review-bot:latest
+    image: local/review-bot:static
+    pull_policy: build
     build:
       context: .
       dockerfile: docker/Bot.Dockerfile
+      target: bot
     init: true
     restart: unless-stopped
     read_only: true
@@ -22,18 +24,8 @@ services:
       - /home/review/.codex:size=96m,mode=1777,nosuid,nodev
     volumes:
       - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
         source: ./projects.toml
         target: /app/projects.toml
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ./checks.toml
-        target: /app/checks.toml
         read_only: true
         bind: {create_host_path: false}
       - type: bind
@@ -54,7 +46,6 @@ services:
       - ${BOT_DATA:-./state}:/home/review/Library/Application Support/gitlab-review-bot
       - ${BOT_LOGS:-./logs}:/home/review/Library/Logs/gitlab-review-bot
       - ./reports:/app/reports
-      - ./trusted-deps:/app/trusted-deps:ro
     logging:
       driver: json-file
       options: {max-size: "2m", max-file: "4"}

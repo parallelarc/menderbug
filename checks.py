@@ -19,8 +19,6 @@ CONFIG = Path(__file__).with_name("checks.toml")
 
 
 def local_checks(pid):
-    if not CONFIG.exists():
-        return None
     with CONFIG.open("rb") as file:
         config = tomllib.load(file)
     item = config.get(str(pid))
@@ -195,7 +193,7 @@ def execute(image, archive, command, sha):
 
 
 def verify(repo, pid, sha):
-    profile = local_checks(pid)
+    profile = local_checks(pid) if BROKER is not None else None
     if profile is None:
         return {"status": "未配置测试", "sha": sha}
     digest = None
@@ -218,14 +216,12 @@ def verify(repo, pid, sha):
             check=True,
             timeout=90,
         )
-        if BROKER is not None:
-            request = json.dumps([pid, sha, digest]).encode()
-            socket.send_fds(BROKER, [request], [archive.fileno()])
-            result = json.loads(BROKER.recv(256 * 1024))
-            if "failure" in result:
-                raise Failure(result["failure"])
-            return result
-        return run_checks(pid, sha, digest, profile, archive)
+        request = json.dumps([pid, sha, digest]).encode()
+        socket.send_fds(BROKER, [request], [archive.fileno()])
+        result = json.loads(BROKER.recv(256 * 1024))
+        if "failure" in result:
+            raise Failure(result["failure"])
+        return result
 
 
 def run_checks(pid, sha, digest, profile, archive):

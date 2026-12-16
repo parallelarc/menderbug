@@ -1,9 +1,10 @@
-# Copy to checks.toml and replace 12345 with the GitLab project ID.
+# Only used with compose.checks.yaml. Each command runs in a fresh test container.
+# Use trusted commands and enable only for repositories you trust.
 [12345]
 use_uv_lock = false
 commands = ["python -m unittest discover -s tests"]
 
-# GitHub check profiles use a separate key.
+# GitHub keys include the provider prefix.
 # [github-67890]
 # use_uv_lock = false
 # commands = ["python -m unittest discover -s tests"]

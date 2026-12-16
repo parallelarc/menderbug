@@ -2,11 +2,9 @@
 
 import http.client
 import json
-import logging
 import os
 import re
 import stat
-import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,42 +85,15 @@ def gitlab(endpoint, token, payload=None, method=None):
         conn.close()
 
 
-def glab(*args):
-    result = subprocess.run(
-        ["glab", *args],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=25,
-        text=True,
-        check=True,
-    )
-    return result.stdout.strip()
-
-
-def api(endpoint, project_id=None):
-    if project_id is not None:
-        return gitlab("projects/" + endpoint, bot_token(project_id))
-    args = ("api", "--hostname", HOST, "--method", "GET", f"projects/{endpoint}")
-    for retry in range(2):
-        try:
-            return json.loads(glab(*args))
-        except subprocess.TimeoutExpired:
-            logging.getLogger("review").warning(
-                "GET_TIMEOUT project=%s retry=%d", endpoint.split("/")[0], retry + 1
-            )
-    return json.loads(glab(*args))
-
-
 @dataclass(frozen=True)
 class Policy:
     path: str
+    project_id: int
     listen: bool = True
     auto_review: bool = False
     review_mrs: tuple[int, ...] | str = ()
     publish: bool | tuple[int, ...] | str = False
     cards_dir: str = "docs/cards"
-    project_id: int | None = None
     provider: str = "gitlab"
     github_bot_login: str | None = None
     webhook: bool = False
@@ -171,8 +142,10 @@ class Policy:
             from github_provider import GitHubProject
 
             return GitHubProject(self).verify()
-        info = api(quote(self.path, safe=""), self.project_id)
-        if self.project_id is not None and info["id"] != self.project_id:
+        info = gitlab(
+            "projects/" + quote(self.path, safe=""), bot_token(self.project_id)
+        )
+        if info["id"] != self.project_id:
             raise Failure("configured project ID does not match path")
         if info["path_with_namespace"] != self.path or type(info["id"]) is not int:
             raise Failure("unexpected project identity")
@@ -196,14 +169,15 @@ class Project:
         return mr["sha"], is_draft(mr)
 
     def check(self):
-        self.get("?state=opened&per_page=1")
-        if self.policy.project_id is not None:
-            from publish import identity
+        from publish import identity
 
-            identity(self)
+        self.get("?state=opened&per_page=1")
+        identity(self)
 
     def get(self, endpoint):
-        return api(f"{self.id}/merge_requests{endpoint}", self.policy.project_id)
+        return gitlab(
+            f"projects/{self.id}/merge_requests{endpoint}", bot_token(self.id)
+        )
 
     def pages(self, endpoint):
         sep = "&" if "?" in endpoint else "?"
@@ -245,7 +219,9 @@ def load(path=CONFIG):
         try:
             policy = Policy(**row)
         except TypeError as exc:
-            raise ValueError("Missing path or unknown project setting") from exc
+            raise ValueError(
+                "Missing path or project_id, or unknown project setting"
+            ) from exc
         name = policy.path
         if (
             not isinstance(name, str)
@@ -263,12 +239,10 @@ def load(path=CONFIG):
         if policy.label.casefold() in seen:
             raise ValueError(f"Duplicate project {name}")
         seen.add(policy.label.casefold())
-        if policy.project_id is not None and (
-            type(policy.project_id) is not int or policy.project_id < 1
-        ):
+        if type(policy.project_id) is not int or policy.project_id < 1:
             raise ValueError(f"{name}: project_id must be a positive integer")
         if policy.provider == "github":
-            if policy.project_id is None or name.count("/") != 1:
+            if name.count("/") != 1:
                 raise ValueError("GitHub needs owner/repository and numeric project_id")
             login = policy.github_bot_login
             if login is not None and (
@@ -284,10 +258,9 @@ def load(path=CONFIG):
             raise ValueError("webhook and github_bot_login are GitHub-only settings")
         elif policy.listen and not HOST:
             raise ValueError("Set GITLAB_HOST to your GitLab hostname")
-        if policy.project_id is not None:
-            if policy.key in ids:
-                raise ValueError(f"Duplicate project ID {policy.key}")
-            ids.add(policy.key)
+        if policy.key in ids:
+            raise ValueError(f"Duplicate project ID {policy.key}")
+        ids.add(policy.key)
         directory = policy.cards_dir
         if (
             not isinstance(directory, str)

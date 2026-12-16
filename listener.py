@@ -1,11 +1,8 @@
 """GitLab and GitHub event listeners for configured projects."""
 
-import argparse
 import fcntl
 import json
 import logging
-import os
-import subprocess
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -16,10 +13,9 @@ from urllib.parse import quote
 from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
-import checks
 import github_hooks
 import review
-from projects import DATA, HOST, Failure, bot_token, glab, is_draft, load
+from projects import DATA, HOST, Failure, bot_token, is_draft
 
 LOG = Path.home() / "Library/Logs/gitlab-review-bot/events.log"
 PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/Project/%d")
@@ -139,9 +135,7 @@ class Listener:
         pending = [
             (iid, sha)
             for iid, sha in pending
-            if iid not in drafts
-            and sha
-            and not review.report_path(self.project, iid, sha).exists()
+            if iid not in drafts and sha and review.needs_work(self.project, iid, sha)
         ]
         save(
             path,
@@ -386,20 +380,15 @@ def listen(policy, wake):
             if policy.provider == "github":
                 project.listen(review, READY, wake)
                 return
-            token = (
-                bot_token(project.id)
-                if policy.project_id
-                else glab("config", "get", "token", "--host", HOST)
-            )
-            if not token:
-                raise Failure("missing glab token")
             with (
                 connect(
                     "wss://" + HOST + "/-/cable",
                     origin="https://" + HOST,
                     subprotocols=["actioncable-v1-json"],
                     proxy=None,
-                    additional_headers={"Authorization": "Bearer " + token},
+                    additional_headers={
+                        "Authorization": "Bearer " + bot_token(project.id)
+                    },
                     open_timeout=12,
                     ping_interval=None,  # Action Cable already sends heartbeats monitored by recv().
                     close_timeout=3,
@@ -409,7 +398,6 @@ def listen(policy, wake):
         except (
             OSError,
             WebSocketException,
-            subprocess.SubprocessError,
             Failure,
             json.JSONDecodeError,
         ) as exc:
@@ -428,36 +416,8 @@ def listen(policy, wake):
             delay = min(120, delay * 2)
 
 
-def main():
-    os.umask(0o077)
-    parser = argparse.ArgumentParser()
-    actions = parser.add_mutually_exclusive_group()
-    actions.add_argument("--check", action="store_true")
-    actions.add_argument("--reload", action="store_true")
-    args = parser.parse_args()
-    policies = load()
-    if args.reload and checks.BROKER is not None:
-        parser.error("use docker compose up -d --force-recreate")
-    if args.check or args.reload:
-        for policy in policies:
-            project = policy.resolve()
-            project.check()
-            print(
-                f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} publish={policy.publish or 'off'}"
-            )
-        if args.reload:
-            subprocess.run(
-                [
-                    "/bin/launchctl",
-                    "kickstart",
-                    "-k",
-                    f"gui/{os.getuid()}/local.gitlab-review-bot",
-                ],
-                check=True,
-            )
-        return
+def main(policies):
     DATA.mkdir(parents=True, exist_ok=True)
-    # Both native and Compose deployments share this state and publication queue.
     with (DATA / "listener.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -479,10 +439,9 @@ def run(policies):
     alerts.setLevel(logging.ERROR)
     alerts.setFormatter(handler.formatter)
     log.addHandler(alerts)
-    if checks.BROKER is not None:
-        console = logging.StreamHandler()
-        console.setFormatter(handler.formatter)
-        log.addHandler(console)
+    console = logging.StreamHandler()
+    console.setFormatter(handler.formatter)
+    log.addHandler(console)
     log.setLevel(logging.INFO)
     log.info(
         "START projects=%d queue_only=%d publishing_projects=%d",
@@ -491,7 +450,7 @@ def run(policies):
         sum(bool(p.publish) and p.publish != "queue" for p in policies),
     )
     wakes = {p.label: threading.Event() for p in policies}
-    github_hooks.start(policies, wakes, container=checks.BROKER is not None)
+    github_hooks.start(policies, wakes)
     review.start()
     threads = [
         threading.Thread(
@@ -506,7 +465,7 @@ def run(policies):
         thread.start()
     # A crashed listener must not leave a silently half-running service.
     while all(t.is_alive() for t in threads):
-        if checks.BROKER is not None and all(
+        if all(
             time.monotonic() - READY.get(p.label, float("-inf"))
             < (375 if p.provider == "github" else 75)
             for p in policies
@@ -514,7 +473,3 @@ def run(policies):
             Path("/tmp/subscriptions-ready").touch()
         time.sleep(5)
     raise SystemExit("listener thread stopped")
-
-
-if __name__ == "__main__":
-    main()
