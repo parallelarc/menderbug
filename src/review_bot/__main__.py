@@ -11,11 +11,9 @@ import sys
 import threading
 from pathlib import Path
 
-import checks
-import listener
-import projects
-import review
-from projects import Failure
+from review_bot import projects, service
+from review_bot.projects import Failure
+from review_bot.review import checks, codex
 
 
 def serve(channel, profiles):
@@ -87,7 +85,7 @@ def start_broker(group, profiles):
 
 
 def start():
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog="review-bot", allow_abbrev=False)
     parser.add_argument(
         "--check", action="store_true", help="check connections and exit"
     )
@@ -144,7 +142,7 @@ def start():
         threading.Thread(target=monitor, args=(broker,), daemon=True).start()
 
     if any(p.auto_review for p in policies):
-        review.review_prompt({})
+        codex.review_prompt({})
         subprocess.run(["codex", "login", "status"], check=True, timeout=30)
     if args.check:
         for policy in policies:
@@ -157,7 +155,7 @@ def start():
                 f"fork_approvals={len(policy.fork_approvals)}"
             )
         return
-    listener.main(policies)
+    service.main(policies)
 
 
 if __name__ == "__main__":

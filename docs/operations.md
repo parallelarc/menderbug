@@ -1,0 +1,39 @@
+# 升级与排查
+
+[返回首页](../README.md) · [本地数据](#本地数据) · [更新服务](#更新服务) · [运行状态与故障排查](#运行状态与故障排查)
+
+下文的命令均在仓库根目录执行。
+
+## 本地数据
+
+| 位置 | 用途 |
+| --- | --- |
+| `.env`、`projects.toml` | 本机凭证和项目设置，仅当前用户可读写 |
+| `state/` | 扫描状态、待审任务和 Git 裸仓库，可用 `BOT_DATA` 指定 |
+| `reports/` | 按项目、请求和提交归档的审查报告、待发意见和发送凭证 |
+| `logs/` | 轮转的事件日志和 `alerts.log`，可用 `BOT_LOGS` 指定 |
+| `checks.toml`、`trusted-deps/` | 增强模式的本地测试策略和可信输入 |
+
+macOS 上默认数据目录可由 Compose 创建。Linux 上请先以配置文件所属的普通用户创建可写目录，确保容器用户能访问对应的挂载。不要让多个实例共用一套数据并同时发布。
+
+## 更新服务
+
+**从旧版本升级**　部署入口统一为 Docker Compose。升级前等当前任务完成，停掉旧实例，备份配置和数据。已有测试的安装必须显式启用 [增强模式](checks.md#开启增强模式)，仅保留 `checks.toml` 不会开启执行权限。每个项目都需要数字 `project_id`。保留原来的 `BOT_DATA` 和 `BOT_LOGS`，避免重新初始化。旧版已发布的 `.published.md` 继续用于历史对照。已有草稿和重放目录不会被清理，也不会作为新任务入口。
+
+若旧配置中有 `daily_limit`，请从 `projects.toml` 删除该项。保留该项时，启动和 `--check` 会发出警告并忽略它。服务不再读写旧计数文件 `*-usage.json`，无需清理这些文件。
+
+更新代码后执行 `docker compose up -d --build --wait`。配置变更、切换模式或更新登录文件后执行 `docker compose up -d --force-recreate --wait`。使用增强模式或 Webhook 时保留相应叠加配置。
+
+## 运行状态与故障排查
+
+```sh
+docker compose ps
+docker compose logs --tail 50 review-bot
+docker compose run --rm review-bot --check
+```
+
+- 容器健康检查反映各仓库订阅和最近同步状态。模型可用性、测试结果和写入权限需看实际任务日志。模型代理使用 `CODEX_HTTPS_PROXY`。报告保留在本机，定期检查磁盘空间。
+- `publication_busy` 表示等待同一请求的发布锁超过 180 秒。异常退出可能留下 `.publishing`。停止服务，确认无发布任务后，仅用 `rmdir` 移除该请求目录下的空锁，再重启并核对评论。
+- 常驻容器上限为 1 CPU、1 GiB 内存。每个临时测试容器上限为 3 CPU、4 GiB 内存。Docker 运行时启动后，服务按 `unless-stopped` 策略恢复。单纯显示 `unhealthy` 不会自动重启。
+
+排队、授权与报告异常的日志见[来源与排队](configuration.md#来源与排队)。

@@ -30,8 +30,9 @@ FROM runtime AS app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/review USER=review
 # Enforce traversal permissions on the image, independent of host UID mapping.
 RUN install -d -m 0710 -g 65531 "$HOME"
-COPY --chmod=0444 *.py ./
-ENTRYPOINT ["python","/app/runtime.py"]
+COPY src/review_bot/ ./review_bot/
+RUN chmod -R a=rX ./review_bot
+ENTRYPOINT ["python", "-m", "review_bot"]
 
 FROM app AS checks
 COPY --from=engine /out/usr/bin/docker /usr/local/bin/

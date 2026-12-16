@@ -1,29 +1,21 @@
-"""GitLab and GitHub event listeners for configured projects."""
+"""Subscribe to GitLab events and reconcile open and recently updated MRs."""
 
-import fcntl
 import json
 import logging
-import threading
 import time
 from datetime import UTC, datetime, timedelta
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
 from urllib.parse import quote
 
-from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
-import github_hooks
-import review
-from projects import DATA, HOST, Failure, bot_token, is_draft
+from review_bot.paths import DATA
+from review_bot.projects import HOST, Failure, bot_token, is_draft
+from review_bot.review import worker
 
-LOG = Path.home() / "Library/Logs/gitlab-review-bot/events.log"
 PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/Project/%d")
     {id source sha mergeRequest {iid}}}"""
 DIFF = """subscription {mergeRequestDiffGenerated(issuableId:"gid://gitlab/MergeRequest/%d")
     {... on MergeRequest {iid diffHeadSha}}}"""
-log = logging.getLogger("review")
-READY = {}
 
 
 def save(path, state):
@@ -151,7 +143,7 @@ class Listener:
                 pending[iid] = mr["sha"]
         skipped = drafts | blocked
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
-        state = review.plan(
+        state = worker.plan(
             self.project,
             pending,
             observed,
@@ -169,8 +161,8 @@ class Listener:
             state["since"] = max(cutoff, since).isoformat()
         save(path, state)
         for iid, sha in state["pending"]:
-            review.enqueue(self.project, iid, sha)
-        review.resume_notes(self.project, skipped)
+            worker.enqueue(self.project, iid, sha)
+        worker.resume_notes(self.project, skipped)
         self.log.info(
             "RECONCILED updated=%d pending=%d deferred=%d",
             len(updated),
@@ -261,13 +253,13 @@ class Listener:
             mr["sha"] = sha
             mr["baseline"] = None
         if mr["draft"]:
-            review.jobs.discard(self.project, iid)
+            worker.jobs.discard(self.project, iid)
             if not was_draft or sha != old:
                 self.log.info("DRAFT_SKIPPED !%s sha=%s", iid, sha)
             return
         if not self.project.policy.trusted(iid, sha, row):
             mr["blocked"] = True
-            review.jobs.discard(self.project, iid)
+            worker.jobs.discard(self.project, iid)
             if not was_blocked or sha != old:
                 self.log.info("SOURCE_SKIPPED !%s sha=%s", iid, sha)
             return
@@ -354,7 +346,7 @@ class Listener:
                 self.head(iid, row, "sync" if confirmed else "diff")
                 save(self.project.state_file, self.state)
 
-    def run(self):
+    def run(self, ready):
         if json.loads(self.ws.recv(timeout=10)).get("type") != "welcome":
             raise Failure("expected Action Cable welcome")
         self.subscribe(
@@ -402,114 +394,18 @@ class Listener:
                 self.last_status = now
                 self.ready = True
             if self.ready and not self.pending:
-                READY[self.project.policy.label] = time.monotonic()
+                ready[self.project.policy.label] = time.monotonic()
 
 
-def listen(policy, wake):
-    delay = 3
-    while True:
-        start = time.monotonic()
-        try:
-            project = policy.resolve()
-            log.info(
-                "CONNECT path=%s project=%s review=%s",
-                policy.label,
-                project.id,
-                policy.review_mrs if policy.auto_review else "off",
-            )
-            if policy.provider == "github":
-                project.listen(review, READY, wake)
-                return
-            with (
-                connect(
-                    "wss://" + HOST + "/-/cable",
-                    origin="https://" + HOST,
-                    subprotocols=["actioncable-v1-json"],
-                    proxy=None,
-                    additional_headers={
-                        "Authorization": "Bearer " + bot_token(project.id)
-                    },
-                    open_timeout=12,
-                    ping_interval=None,  # Action Cable already sends heartbeats monitored by recv().
-                    close_timeout=3,
-                ) as ws
-            ):
-                Listener(ws, project).run()
-        except (
-            OSError,
-            WebSocketException,
-            Failure,
-            json.JSONDecodeError,
-        ) as exc:
-            READY.pop(policy.label, None)
-            if time.monotonic() - start > 120:
-                delay = 3
-            reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
-            wait = max(delay, getattr(exc, "retry_seconds", 0))
-            log.warning(
-                "RECONNECT path=%s reason=%s retry_seconds=%d",
-                policy.label,
-                reason,
-                wait,
-            )
-            time.sleep(wait)
-            delay = min(120, delay * 2)
-
-
-def main(policies):
-    DATA.mkdir(parents=True, exist_ok=True)
-    with (DATA / "listener.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit("another listener owns the state directory") from None
-        run(policies)
-
-
-def run(policies):
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(LOG, maxBytes=2_000_000, backupCount=4)
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-    )
-    log.addHandler(handler)
-    alerts = RotatingFileHandler(
-        LOG.with_name("alerts.log"), maxBytes=512_000, backupCount=2
-    )
-    alerts.setLevel(logging.ERROR)
-    alerts.setFormatter(handler.formatter)
-    log.addHandler(alerts)
-    console = logging.StreamHandler()
-    console.setFormatter(handler.formatter)
-    log.addHandler(console)
-    log.setLevel(logging.INFO)
-    log.info(
-        "START projects=%d queue_only=%d publishing_projects=%d",
-        len(policies),
-        sum(p.publish == "queue" for p in policies),
-        sum(bool(p.publish) and p.publish != "queue" for p in policies),
-    )
-    wakes = {p.label: threading.Event() for p in policies}
-    github_hooks.start(policies, wakes)
-    review.start()
-    threads = [
-        threading.Thread(
-            target=listen,
-            args=(policy, wakes[policy.label]),
-            name=policy.label,
-            daemon=True,
-        )
-        for policy in policies
-    ]
-    for thread in threads:
-        thread.start()
-    # A crashed listener must not leave a silently half-running service.
-    while all(t.is_alive() for t in threads):
-        if all(
-            time.monotonic() - READY.get(p.label, float("-inf"))
-            < (375 if p.provider == "github" else 75)
-            for p in policies
-        ):
-            Path("/tmp/subscriptions-ready").touch()
-        time.sleep(5)
-    raise SystemExit("listener thread stopped")
+def listen(project, ready):
+    with connect(
+        "wss://" + HOST + "/-/cable",
+        origin="https://" + HOST,
+        subprotocols=["actioncable-v1-json"],
+        proxy=None,
+        additional_headers={"Authorization": "Bearer " + bot_token(project.id)},
+        open_timeout=12,
+        ping_interval=None,  # Action Cable already sends heartbeats monitored by recv().
+        close_timeout=3,
+    ) as ws:
+        Listener(ws, project).run(ready)

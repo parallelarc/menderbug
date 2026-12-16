@@ -7,7 +7,29 @@ import re
 import subprocess
 from pathlib import PurePosixPath
 
-from projects import DATA, Failure, bot_token
+from review_bot.paths import DATA
+from review_bot.projects import Failure, bot_token
+
+
+def imported_files(text, tree):
+    # Work on the snapshot's file names only. Review inputs may be truncated.
+    for module, names in re.findall(
+        r"^(?:from|import) ([\w.]+)(?:[ \t]+import[ \t]+([^\n]+))?",
+        text,
+        re.MULTILINE,
+    ):
+        for root in ("", "src/"):
+            stem = root + module.replace(".", "/")
+            if stem + ".py" in tree:
+                yield stem + ".py"
+                break
+            if stem + "/__init__.py" in tree:
+                yield stem + "/__init__.py"
+                for item in names.split(","):
+                    name = item.strip().split(" ", 1)[0]
+                    if name.isidentifier() and f"{stem}/{name}.py" in tree:
+                        yield f"{stem}/{name}.py"
+                break
 
 
 class Snapshot:
@@ -178,10 +200,7 @@ class Snapshot:
             add(head, name)
         # Supply configuration and imported modules even when the diff doesn't touch them.
         for text in list(docs.values()):
-            links.extend(
-                mod.replace(".", "/") + ".py"
-                for mod in re.findall(r"^(?:from|import) ([\w.]+)", text, re.MULTILINE)
-            )
+            links.extend(imported_files(text, tree))
         for n in dict.fromkeys(links):
             if n in tree and n.endswith((".py", ".yaml", ".yml", ".md", ".toml")):
                 add(head, n, 10000)

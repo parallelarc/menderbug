@@ -5,10 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from context import Snapshot
-from projects import HOST, Failure
+from review_bot.projects import HOST, Failure
+from review_bot.review.context import Snapshot
 
-REPORTS = Path(__file__).resolve().parent / "reports"
 SHA = r"[0-9a-f]{40}"
 ENTRY = re.compile(
     r"^### \[(P[0-3])\] \[([VS]\d+-\d+)\] ([^\n]+)\n\n"

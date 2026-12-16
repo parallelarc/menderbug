@@ -1,0 +1,43 @@
+# 源码导览
+
+[返回首页](../README.md) · [仓库配置](configuration.md) · [增强模式](checks.md) · [运行与维护](operations.md)
+
+## 一次提交如何变成审查意见
+
+```mermaid
+flowchart TD
+    GL[GitLab 订阅与补查] --> Policy{审查范围、草稿和来源}
+    GH[GitHub 定时同步或 Webhook 唤醒] --> Policy
+    Policy -->|符合条件| Queue[按仓库排队，合并重复提交]
+    Queue --> Snapshot[核对提交，读取 Git 快照与历史报告]
+    Snapshot -->|静态模式| Review[Codex 审查]
+    Snapshot -->|配置了测试| Checks[临时容器验证]
+    Checks --> Review
+    Review --> Report[本地报告]
+    Report -->|仅入队或自动发布| Pending[保存待发意见]
+    Pending -->|允许发布| Verify[核实账号、来源与当前提交]
+    Verify --> Publish[更新行内讨论与汇总，读回并保存凭证]
+```
+
+## 从哪里开始读
+
+[Compose](../compose.yaml) 通过 [Bot.Dockerfile](../docker/Bot.Dockerfile) 构建运行镜像。镜像把 [src/review_bot/](../src/review_bot/) 复制到 `/app/review_bot/`，以 `python -m review_bot` 启动。容器内挂载路径独立于 Python 源码目录。
+
+| 要了解的行为 | 源码入口 |
+| --- | --- |
+| 配置校验、权限切换与测试调度进程 | [`__main__.py`](../src/review_bot/__main__.py) |
+| 服务启动、监听重连、日志与健康检查 | [service.py](../src/review_bot/service.py) |
+| 本机配置、凭证、审查范围和 Fork 授权 | [projects.py](../src/review_bot/projects.py) 与 [paths.py](../src/review_bot/paths.py) |
+| GitHub 的 PR 同步、Webhook 和评论 | [github/](../src/review_bot/github/) |
+| GitLab 的 MR 订阅、补查和讨论 | [gitlab/](../src/review_bot/gitlab/) |
+| 排队、去重、轮转与重启恢复 | [admission.py](../src/review_bot/review/admission.py) 与 [worker.py](../src/review_bot/review/worker.py) |
+| Git 快照、检查与模型调用 | [context.py](../src/review_bot/review/context.py)、[checks.py](../src/review_bot/review/checks.py)、[codex.py](../src/review_bot/review/codex.py) |
+| 历史问题、行内定位与待发恢复 | [notes.py](../src/review_bot/publication/notes.py)、[threads.py](../src/review_bot/publication/threads.py)、[delivery.py](../src/review_bot/publication/delivery.py) |
+
+两个平台各自处理身份、字段和远端写入。修改共用的审查规则时，检查两种平台的行为。修改发布逻辑时，使用模拟接口覆盖重复事件、写入中断、提交变化和讨论状态变化。
+
+## 部署文件
+
+- 根目录保留默认 Compose 文件和可选的[测试](../compose.checks.yaml)、[Webhook](../compose.webhook.yaml) 叠加文件。示例统一放在 [examples/](../examples/)。
+- [docker/](../docker/) 存放镜像配方和构建工具。[.dockerignore](../.dockerignore) 控制发送给构建器的文件。新增运行时资源时，核对默认和增强镜像中的文件。
+- 凭证、Git 缓存和[运行数据](operations.md#本地数据)只保存在本机。验证新版本时使用独立的目录和镜像标签，避免同时启动两个实例处理同一批请求。
