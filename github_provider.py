@@ -152,8 +152,9 @@ class GitHubProject:
             raise Failure("github_pull_mismatch")
         return pr
 
-    def head(self, iid):
-        return sha(self.pull(iid)["head"]["sha"])
+    def target(self, iid):
+        pr = self.pull(iid)
+        return sha(pr["head"]["sha"]), projects.is_draft(pr)
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.
@@ -204,16 +205,22 @@ class GitHubProject:
             iid = str(int(row["number"]))
             head = sha(row["head"]["sha"])
             prior = last.get(iid)
-            opened[iid] = {"head": head, "updated": row["updated_at"]}
+            draft = projects.is_draft(row)
+            opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
+            if draft:
+                if not prior or not prior.get("draft") or prior["head"] != head:
+                    log.info("DRAFT_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
+                continue
             if snapshot is None:
                 continue
-            if prior and head == prior["head"]:
+            ready = prior and prior.get("draft")
+            if prior and not ready and head == prior["head"]:
                 if row["updated_at"] != prior["updated"]:
                     log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
                 continue
             log.info(
                 "%s project=%s #%s sha=%s",
-                "PR_NEW" if not prior else "HEAD_CHANGED",
+                "PR_NEW" if not prior else "PR_READY" if ready else "HEAD_CHANGED",
                 self.id,
                 iid,
                 head,
@@ -224,10 +231,12 @@ class GitHubProject:
                     pending.append((iid, head))
         for iid in last.keys() - opened.keys():
             log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
+        drafts = {iid for iid, row in opened.items() if row["draft"]}
+        pending = [(iid, head) for iid, head in pending if iid not in drafts]
         save(self.state_file, {"open": opened, "pending": pending})
         for iid, head in pending:
             review.enqueue(self, iid, head)
-        review.resume_notes(self)
+        review.resume_notes(self, drafts)
         return len(opened)
 
     def listen(self, review, ready, wake):

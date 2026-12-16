@@ -6,7 +6,7 @@ import re
 
 from context import Snapshot
 from notes import REPORTS, Plan, checked, prose, translate
-from projects import DATA, Failure, bot_token, gitlab
+from projects import DATA, Failure, bot_token, gitlab, is_draft
 
 
 def identity(project):
@@ -98,6 +98,8 @@ class Publisher:
         mr = gitlab(self.base, self.token)
         if mr["state"] != "opened" or mr["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
+        if is_draft(mr):
+            raise Failure("draft_mr")
         refs = mr.get("diff_refs") or {}
         if (
             refs.get("head_sha") != self.plan.sha

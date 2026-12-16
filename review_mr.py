@@ -40,8 +40,15 @@ def main():
     iid = str(args.iid)
     if not project.policy.allows(iid):
         parser.error("Review is disabled for this MR")
-    sha = project.head(iid)
+    sha, draft = project.target(iid)
+    if draft and args.publish:
+        parser.error("Cannot publish a review on a draft")
     path = report_path(project, iid, sha)
+    if draft:
+        # A local preview must not suppress the first review after the draft is ready.
+        path = (
+            path.parents[2] / "drafts" / str(project.id) / path.parent.name / path.name
+        )
     if args.publish and args.publish != sha:
         parser.error("Requested SHA differs from the current MR head")
     if args.replay:
@@ -60,7 +67,7 @@ def main():
         if previous:
             review(project, iid, previous, path.with_name(previous + ".md"))
     review(project, iid, sha, path)
-    if project.head(iid) != sha:
+    if project.target(iid) != (sha, draft):
         raise SystemExit("MR changed while reviewing. Run again for the current head.")
     report = path.read_text()
     print(path)

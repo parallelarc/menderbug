@@ -241,7 +241,7 @@ def render(result, known, changed, version_id):
     return f"## 新增问题\n\n{new}\n\n## 历史问题变化\n\n{updates}\n\n## 总体评估与验证边界\n\n{result['limits']}"
 
 
-def review(project, iid, sha, path):
+def review(project, iid, sha, path, *, automatic=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Manual and background requests for the same MR share a report and baseline.
     with (path.parent / ".review.lock").open("a") as lock:
@@ -252,10 +252,10 @@ def review(project, iid, sha, path):
             backup = path.with_suffix(".static.md")
             if not backup.exists():
                 backup.write_bytes(path.read_bytes())
-        generate(project, iid, sha, path)
+        generate(project, iid, sha, path, automatic=automatic)
 
 
-def generate(project, iid, sha, path):
+def generate(project, iid, sha, path, *, automatic):
     label = project.policy.title(iid)
     version, previous, known = history(project, iid, sha, path)
     base = version["base_commit_sha"]
@@ -278,10 +278,23 @@ def generate(project, iid, sha, path):
         known,
         project.id,
         project.policy.platform,
+        draft_check=(lambda: project.target(iid)[1]) if automatic else None,
     )
 
 
-def write_report(repo, path, label, version, start, mode, known, project_id, platform):
+def write_report(
+    repo,
+    path,
+    label,
+    version,
+    start,
+    mode,
+    known,
+    project_id,
+    platform,
+    *,
+    draft_check=None,
+):
     sha = version["head_commit_sha"]
     base = version["base_commit_sha"]
     changed, patch = repo.changes(start, sha)
@@ -312,6 +325,9 @@ def write_report(repo, path, label, version, start, mode, known, project_id, pla
                 "CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, run["sha"], reason
             )
     if changed:
+        # Docker checks may finish long after the job was dequeued.
+        if draft_check and draft_check():
+            raise Failure("draft_mr")
         data = {
             "verification": verification,
             "mr": label,
@@ -369,12 +385,12 @@ def enqueue(project, iid, sha):
             jobs.put((project, iid, sha, path))
 
 
-def resume_notes(project):
+def resume_notes(project, drafts):
     if not project.policy.publish or project.policy.publish == "queue":
         return
     for path in (REPORTS / str(project.id)).glob("mr-*/*.pending.md"):
         iid = path.parent.name.removeprefix("mr-")
-        if iid.isdecimal() and project.policy.publishes(iid):
+        if iid.isdecimal() and iid not in drafts and project.policy.publishes(iid):
             enqueue(project, iid, path.name.removesuffix(".pending.md"))
 
 
@@ -393,6 +409,12 @@ def handle_note(project, iid, sha, path):
     try:
         url = publish.publish(project, iid, sha, path)
     except Failure as exc:
+        if str(exc) == "draft_mr":
+            # Keep the pending note for a later ready transition on this same head.
+            log.info(
+                "NOTE_DEFERRED project=%s mr=%s sha=%s draft", project.id, iid, sha
+            )
+            return
         if str(exc) != "stale_or_closed_mr":
             raise
         pending.replace(path.with_suffix(".stale.md"))
@@ -410,7 +432,10 @@ def worker():
         for attempt in range(1, 4):
             step = "REVIEW"
             try:
-                review(project, iid, sha, path)
+                # The author can switch back to draft while a job is waiting or retrying.
+                if project.target(iid)[1]:
+                    raise Failure("draft_mr")
+                review(project, iid, sha, path, automatic=True)
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
                     handle_note(project, iid, sha, path)
@@ -429,6 +454,9 @@ def worker():
                     if isinstance(exc, (ReviewError, Failure))
                     else type(exc).__name__
                 )
+                if reason == "draft_mr":
+                    log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
+                    break
                 if step == "NOTE":
                     log.error(
                         "NOTE_%s project=%s mr=%s sha=%s reason=%s",

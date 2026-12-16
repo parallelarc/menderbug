@@ -77,7 +77,7 @@ publish = false
 
 - 公开仓库可以匿名只读运行，受共享 IP 的 API 限额影响。私有仓库或长期运行时，在权限为 600 的 `.env` 中为对应数字编号填写 `GITHUB_TOKEN_67890`。推荐使用限于指定仓库的独立机器账号和细粒度令牌。读取需要 Contents 和 Pull requests 读权限。发布需要 Pull requests 写权限和相应的讨论处理权限。
 - 开启自动发布时同时指定 `github_bot_login = "example-review-bot"` 和 `publish = "all"`。服务会检查令牌所属账号，写入前重新核对 PR 是否开放和头提交是否一致。只会编辑该账号带本服务标记的[汇总评论](https://docs.github.com/en/rest/issues/comments)和[行内评论](https://docs.github.com/en/rest/pulls/comments)。通过 [GitHub GraphQL](https://docs.github.com/en/graphql/reference/pulls) 解决或重开讨论。手动发布同样需要配置账号名。此方式使用用户令牌，不支持自动签发 GitHub App 安装令牌。
-- 首次扫描把已有开放 PR 作为基线。每五分钟用条件请求同步开放 PR，发现新 PR 或新的头提交就入队。密集推送可能合并为一次审查，扫描间已关闭的 PR 可能不会被发现。增量和重放基于本机实际记录的版本。要立即预览已有 PR，执行 `docker compose run --rm review-bot review github:owner/repo 42 --preview-note`。该 PR 必须在审查范围内。
+- 首次扫描把已有开放 PR 作为基线。每五分钟用条件请求同步开放 PR，发现新的非草稿 PR、草稿转为就绪或非草稿追加提交时入队。密集推送可能合并为一次审查，扫描间已关闭的 PR 可能不会被发现。增量和重放基于本机实际记录的版本。要立即预览已有 PR，执行 `docker compose run --rm review-bot review github:owner/repo 42 --preview-note`。该 PR 必须在审查范围内。
 - 报告保存在 `reports/github-67890/mr-42/`。测试配置使用 `[github-67890]`，准备依赖镜像时也使用 `github-67890`。同编号的 GitLab 项目仍使用数字编号。更新配置后执行 `docker compose run --rm review-bot --check` 和 `docker compose up -d --force-recreate --wait`。
 
 ### 可选的 GitHub Webhook
@@ -155,18 +155,20 @@ publish = false
 .venv/bin/python review_mr.py example-group/example-project 42 --preview-note
 ```
 
-该命令生成或复用本地报告，预览汇总和行内评论，不写入 GitLab。加上 `--replay` 可在独立目录重放最近两版。手动发布需要显式指定 `--publish` 和已核对的完整头提交 SHA，即使关闭自动发布也能单独执行。
+该命令生成或复用本地报告，预览汇总和行内评论，不写入 GitLab。加上 `--replay` 可在独立目录重放最近两版。草稿可手动预览，报告单独保存在 `reports/drafts/`，不作为正式审查的基线。草稿禁止发布评论。非草稿手动发布需要显式指定 `--publish` 和已核对的完整头提交 SHA，即使关闭自动发布也能单独执行。
 
 ## 发布模式
 
-`review_mrs` 控制审查范围，`publish` 控制自动发布范围。将 `review_mrs` 改为 `"all"` 可覆盖该项目所有 MR，包括草稿。修改配置后需要重启监听器。
+`review_mrs` 控制审查范围，`publish` 控制自动发布范围。将 `review_mrs` 改为 `"all"` 可覆盖该项目全部非草稿 MR 或 PR。修改配置后需要重启监听器。
+
+GitLab 和 GitHub 都继续跟踪草稿状态，但草稿期间不自动审查或发布，包括指定编号的项目。发现草稿转为正式时，即使没有新提交也会检查最新版本，不逐条补审已观察到的草稿提交。已有的正式报告按提交去重。仅状态变更可能等到下一轮同步才被发现。任务出队、调用 Codex 和发布前都会重新核对状态。转回草稿时保留已有报告和评论，已启动的检查或模型调用可能在本地完成。
 
 | `publish` | 自动审查完成后的行为 | 需要 Bot 令牌 |
 | --- | --- | --- |
 | `false` | 仅保存本地报告 | 否 |
 | `"queue"` | 另存待发意见，暂不上传 | 否 |
 | `[42]` | 仅向指定的 MR 发布，编号须在审查范围内 | 是 |
-| `"all"` | 向全部 MR 发布，要求 `review_mrs = "all"` | 是 |
+| `"all"` | 向全部非草稿 MR 或 PR 发布，要求 `review_mrs = "all"` | 是 |
 
 在每个目标项目创建独立的项目访问令牌，使用 Reporter 角色和 `api` 范围，确认该实例允许 Bot 发布、编辑和解决自己的讨论。`api` 还允许角色范围内的其他读写操作。
 
