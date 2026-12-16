@@ -31,7 +31,7 @@
 
 ```sh
 umask 077
-mkdir -p reports state logs
+mkdir -p reports state logs trusted-deps
 cp -n .env.example .env
 cp -n projects.example.toml projects.toml
 touch checks.toml
@@ -205,11 +205,28 @@ docker build --network none -f docker/BuildTools.Dockerfile -t local/mr-test-bui
 python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
 ```
 
-运行最后一条命令前，在安装了 `packaging` 和对应私有依赖的可信环境中，将 `PROJECT_ID` 设为项目编号，将 `COMMIT_SHA` 设为完整提交哈希。镜像缺失或锁摘要不匹配会终止该次检查。
+运行最后一条命令前，在安装了 `packaging` 和对应私有依赖的可信环境中，将 `PROJECT_ID` 设为项目编号，将 `COMMIT_SHA` 设为完整提交哈希。
 
 </details>
 
+### 按需离线构建
+
+在上述可信环境中，可为已审核的锁文件预备依赖。以下命令只准备构建材料，不启动测试。每个新锁摘要需要单独准备一次。
+
+```sh
+umask 077
+python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA" --stage
+```
+
+工具将锁文件、校验过的 wheel 和本机私有依赖保存到 `trusted-deps/<项目编号>/<完整锁摘要>/`，拒绝覆盖现有目录。该目录含私有代码，只允许可信操作者写入，禁止上传或从 MR 复制。迁移时可在新机器重新准备。Compose 将其只读挂载给常驻服务，临时测试容器没有该挂载。
+
+启用 `use_uv_lock` 后，服务优先检查本地镜像。镜像缺失时，测试进程核对预备目录的锁文件摘要，使用本地 `local/mr-test-build:1` 和服务自带的 [Deps.Dockerfile](docker/Deps.Dockerfile) 离线构建，再核对镜像标签中的完整摘要。服务不会根据 MR 下载依赖或运行 MR 提供的构建指令来制作镜像。
+
+缺少有效锁文件、预备材料不足、镜像摘要不匹配或离线构建失败时，服务保留静态审查，在汇总中标记“未执行测试”，具体原因只写到本地报告和日志。已执行的测试失败仍会触发基线对照。报告按提交缓存，补齐环境不会自动覆盖旧报告。需要单独复查时，可用 `docker compose run --rm review-bot review example-group/example-project 42 --replay --preview-note` 在独立目录重放最近版本，不发布评论。
+
 ## 运行与排查
+
+测试环境不可用、审查重试耗尽或评论发布异常时，监听器会同时写入事件日志和同目录的 `alerts.log`。Compose 默认保存在 `./logs/`，可用 `tail -F logs/alerts.log` 查看。设置 `BOT_LOGS` 后使用对应目录。告警只保存在本机。
 
 | 环节 | 行为与排查入口 |
 | --- | --- |
@@ -225,4 +242,4 @@ python3.12 docker/prepare.py "$PROJECT_ID" "$COMMIT_SHA"
 
 需要通过代理访问模型服务时，在启动环境或 LaunchAgent 中设置 `CODEX_HTTPS_PROXY`。审查器会将该值作为 `HTTPS_PROXY` 传给 Codex CLI。留空时审查器不传入代理设置。
 
-实际的 `projects.toml`、`checks.toml`、`.env`、日志、报告、缓存和本机服务配置均不应入库。分享前用 `git status` 和 `git diff --cached` 检查最终变更。
+实际的 `projects.toml`、`checks.toml`、`.env`、`trusted-deps/`、日志、报告、缓存和本机服务配置均不应入库。分享前用 `git status` 和 `git diff --cached` 检查最终变更。

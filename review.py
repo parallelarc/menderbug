@@ -301,7 +301,10 @@ def write_report(repo, path, label, version, start, mode, known, project_id, pla
         if project_id is not None
         else {"status": "未配置测试", "sha": sha}
     )
-    log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
+    if proof["status"] == "环境不可用":
+        log.error("CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, sha, proof["reason"])
+    else:
+        log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
     if changed:
         data = {
             "verification": proof,
@@ -421,7 +424,7 @@ def worker():
                     else type(exc).__name__
                 )
                 if step == "NOTE":
-                    log.warning(
+                    log.error(
                         "NOTE_%s project=%s mr=%s sha=%s reason=%s",
                         "PENDING"
                         if path.with_suffix(".pending.md").exists()
@@ -440,7 +443,8 @@ def worker():
                         reason,
                     )
                     break
-                log.warning(
+                log.log(
+                    logging.WARNING if attempt < 3 else logging.ERROR,
                     "REVIEW_%s %s sha=%s attempt=%d reason=%s",
                     "RETRY" if attempt < 3 else "FAILED",
                     project.policy.title(iid),

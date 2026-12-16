@@ -23,4 +23,5 @@ FROM runtime AS bot
 COPY --from=engine /out/usr/bin/docker /usr/local/bin/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/review USER=review
 COPY --chmod=0444 *.py ./
+COPY --chmod=0555 docker/Deps.Dockerfile ./docker/
 ENTRYPOINT ["python","/app/runtime.py"]

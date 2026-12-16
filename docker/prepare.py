@@ -1,11 +1,11 @@
 """Build offline dependency images from operator-approved snapshots only. Run in a trusted CPython 3.12 venv."""
 
+import argparse
 import hashlib
 import json
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -96,11 +96,17 @@ def private(pkg, dest):
         shutil.copyfile(dist.locate_file(item), path)
 
 
-def build(pid, sha):
+def build(pid, sha, stage=False):
     repo = data / "git" / f"{pid}.git"
     lock = subprocess.check_output(["git", "-C", repo, "show", f"{sha}:uv.lock"])
     digest = hashlib.sha256(lock).hexdigest()
-    with tempfile.TemporaryDirectory() as tmp:
+    if stage:
+        parent = root.parent / "trusted-deps" / pid
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = parent / digest
+        if target.exists():
+            raise FileExistsError(target)
+    with tempfile.TemporaryDirectory(dir=parent if stage else None) as tmp:
         dest = Path(tmp)
         deps = dest / "wheels"
         deps.mkdir()
@@ -119,6 +125,11 @@ def build(pid, sha):
         with ThreadPoolExecutor(8) as pool:
             for path in pool.map(wheel, packages):
                 shutil.copyfile(path, deps / path.name)
+        if stage:
+            (dest / "uv.lock").write_bytes(lock)
+            dest.rename(target)
+            print(target, flush=True)
+            return
         tag = f"local/mr-test-{pid}:{digest[:16]}"
         subprocess.run(
             [
@@ -139,6 +150,17 @@ def build(pid, sha):
 
 
 if __name__ == "__main__":
-    if not re.fullmatch(r"(?:github-)?[1-9][0-9]*", sys.argv[1]):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project")
+    parser.add_argument("commit")
+    parser.add_argument(
+        "--stage",
+        action="store_true",
+        help="Stage trusted inputs for offline builds on demand",
+    )
+    args = parser.parse_args()
+    if not re.fullmatch(r"(?:github-)?[1-9][0-9]*", args.project):
         raise ValueError("invalid project key")
-    build(sys.argv[1], sys.argv[2])
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        raise ValueError("expected full commit SHA")
+    build(args.project, args.commit, args.stage)

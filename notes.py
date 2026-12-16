@@ -115,11 +115,13 @@ def parse(project, iid, sha, body):
     elif not (has and split and "\n- 审查方式 OpenAI Codex review-agent · " in header):
         raise Failure("wrong_or_legacy_report")
     status = re.match(
-        rf"\s*\*\*当前提交 {sha[:12]} · (通过|失败|未配置测试)\*\*", docker
+        rf"\s*\*\*当前提交 {sha[:12]} · (通过|失败|未配置测试|环境不可用)\*\*", docker
     )
     if not status:
         raise Failure("missing_review_evidence")
     tests = "Docker 检查" + status[1]
+    if status[1] == "环境不可用":
+        tests = "Docker 测试环境不可用，未执行测试"
     result = re.search(
         r"(?m)^    (\d+) passed(?:, (\d+) skipped)? in [0-9.]+s$",
         docker.split("**比较基线")[0],
@@ -280,6 +282,12 @@ class Plan:
         r = self.report
         if "检查失败" in r.tests:
             headline = "Docker 检查失败 · " + headline
+        elif "环境不可用" in r.tests:
+            headline = (
+                ("未执行测试" if not r.count else "仅静态审查，未执行测试")
+                + " · "
+                + headline
+            )
         changes = [
             f"{kind} {sum(f.kind == kind for f in r.changes)} 项"
             for kind in ("新增", "已修复", "复发", "风险加重")
