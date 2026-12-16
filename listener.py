@@ -125,8 +125,12 @@ class Listener:
                     closed_after_draft.add(iid)
                 pending[iid] = row["sha"]
                 continue
-            # refresh() tracks open heads, including newly observed requests.
             if row.get("state") == "opened":
+                # The request may close between this response and refresh().
+                # Retain its observed head before advancing the sync cutoff.
+                baseline = self.state.get(iid, {}).get("baseline")
+                if iid in pending or row["sha"] != baseline:
+                    pending[iid] = row["sha"]
                 continue
             if iid in pending or any(
                 version["head_commit_sha"] == row["sha"]
@@ -147,23 +151,14 @@ class Listener:
             elif iid in pending or mr["sha"] != mr["baseline"]:
                 pending[iid] = mr["sha"]
         skipped = drafts | blocked
-        for iid in skipped:
-            review.jobs.discard(self.project, iid)
-        candidates = []
-        for iid, sha in pending.items():
-            if iid in skipped or not sha:
-                continue
-            if not review.needs_work(self.project, iid, sha):
-                review.jobs.discard(self.project, iid)
-                continue
-            candidates.append((iid, sha))
-        waiting, deferred = review.jobs.batch(self.project, candidates)
+        observed = self.state.keys() | {str(row["iid"]) for row in updated}
+        waiting, deferred = review.plan(self.project, pending, observed, skipped)
         save(
             path,
             {
                 "since": max(cutoff, since).isoformat(),
                 "pending": waiting,
-                "deferred": dict(deferred),
+                "deferred": deferred,
                 "drafts": sorted(drafts | closed_after_draft),
             },
         )
@@ -234,6 +229,21 @@ class Listener:
             )
         self.initial = False
         save(self.project.state_file, self.state)
+        if self.project.policy.auto_review and not self.full_review:
+            skipped = {
+                iid
+                for iid, mr in self.state.items()
+                if mr.get("draft") or mr.get("blocked")
+            }
+            changed = {
+                iid: mr["sha"]
+                for iid, mr in self.state.items()
+                if mr["sha"] != mr["baseline"]
+            }
+            waiting, _ = review.plan(self.project, changed, self.state.keys(), skipped)
+            for iid, sha in waiting:
+                review.enqueue(self.project, iid, sha)
+            review.resume_notes(self.project, skipped)
 
     def head(self, iid, row, source):
         mr = self.state[iid]
@@ -269,12 +279,12 @@ class Listener:
             mr["baseline"] = None
         if not self.project.policy.allows(iid):
             mr["baseline"] = sha
-        elif sha != mr["baseline"] and source != "reconcile":
-            if self.full_review:
-                if sha != old or was_draft or was_blocked or source == "pipeline":
-                    self.next_sync = 0
-            else:
-                review.enqueue(self.project, iid, sha)
+        elif (
+            sha != mr["baseline"]
+            and source != "reconcile"
+            and (sha != old or was_draft or was_blocked or source == "pipeline")
+        ):
+            self.next_sync = 0
 
     def handle(self, frame):
         typ = frame.get("type")
@@ -374,14 +384,6 @@ class Listener:
                 else:
                     # A status-only change need not produce a diff or pipeline event.
                     self.refresh("status")
-                    review.resume_notes(
-                        self.project,
-                        {
-                            iid
-                            for iid, mr in self.state.items()
-                            if mr.get("draft") or mr.get("blocked")
-                        },
-                    )
                     self.next_sync = now + 300
             if (
                 self.authenticated

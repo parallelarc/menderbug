@@ -17,7 +17,7 @@ import checks
 import publish
 from context import Snapshot
 from notes import REPORTS, preferred
-from projects import Failure
+from projects import Failure, is_draft
 
 log = logging.getLogger("review")
 jobs = admission.ReviewQueue()
@@ -244,8 +244,6 @@ def review(project, iid, sha, path):
     cached = preferred(path)
     if cached.is_file() and "## Docker 验证" in cached.read_text():
         return
-    if admission.usage(project.policy) >= project.policy.daily_limit:
-        raise Failure("daily_limit")
     if path.is_file():
         backup = path.with_suffix(".static.md")
         if not backup.exists():
@@ -266,7 +264,7 @@ def review(project, iid, sha, path):
     changed, patch = repo.changes(start, sha)
     docs, omitted = repo.context(base, sha, changed)
     project.require_head(iid, sha)
-    used = admission.usage(project.policy, reserve=True)
+    used = admission.usage(project.policy, reserve_for=iid)
     log.info(
         "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d daily=%d/%d",
         label,
@@ -336,7 +334,7 @@ def report_path(project, iid, sha):
     return REPORTS / str(project.id) / f"mr-{int(iid)}" / f"{sha}.md"
 
 
-def needs_work(project, iid, sha):
+def needs_work(project, iid, sha, *, current=True):
     """Retain scan retries until the report and any note are durable."""
     path = report_path(project, iid, sha)
     policy = project.policy
@@ -344,11 +342,48 @@ def needs_work(project, iid, sha):
         return False
     if not preferred(path).is_file():
         return True
-    if policy.provider != "github":
+    if policy.provider != "github" or not current:
         return False
     return (
         policy.publish == "queue" or policy.publishes(iid)
     ) and not path.with_suffix(".pending.md").is_file()
+
+
+def plan(project, pending, observed, skipped):
+    """Reconcile saved heads missing from the latest scan before applying limits."""
+    for iid in pending.keys() - observed:
+        if not project.policy.allows(iid):
+            skipped.add(iid)
+            continue
+        try:
+            if project.policy.provider == "github":
+                row = project.pull(iid)
+                head = row["head"]["sha"]
+            else:
+                row = project.get(f"/{int(iid)}")
+                head = row["sha"]
+        except Failure as exc:
+            if str(exc) not in ("github_http_404", "gitlab_http_404"):
+                raise
+            skipped.add(iid)
+            continue
+        if is_draft(row) or not project.policy.trusted(iid, head, row):
+            skipped.add(iid)
+            continue
+        pending[iid] = head
+    for iid in skipped:
+        jobs.discard(project, iid)
+    candidates, cached = [], set()
+    for iid, sha in pending.items():
+        if iid in skipped or not sha or not project.policy.allows(iid):
+            continue
+        if not needs_work(project, iid, sha, current=iid in observed):
+            jobs.discard(project, iid)
+            continue
+        candidates.append([iid, sha])
+        if preferred(report_path(project, iid, sha)).is_file():
+            cached.add(iid)
+    return jobs.batch(project, candidates, cached)
 
 
 def enqueue(project, iid, sha, *, recovery=False):
@@ -400,9 +435,14 @@ def resume_notes(project, skipped):
 def worker():
     while True:
         project, iid, sha, path = jobs.get()
+        advance = False
         for attempt in range(1, 4):
             step = "REVIEW"
             try:
+                if not preferred(path).is_file():
+                    if admission.usage(project.policy) >= project.policy.daily_limit:
+                        raise Failure("daily_limit")
+                    advance = True
                 # The author can switch back to draft while a job is waiting or retrying.
                 project.require_head(iid, sha)
                 review(project, iid, sha, path)
@@ -477,7 +517,7 @@ def worker():
                 )
                 if attempt < 3:
                     time.sleep(10 * attempt)
-        jobs.task_done()
+        jobs.task_done(advance=advance)
 
 
 def start():

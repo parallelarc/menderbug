@@ -12,36 +12,41 @@ from projects import Failure
 log = logging.getLogger("review")
 
 
-def usage(policy, *, reserve=False):
-    # The listener owns the state lock and only its review worker reserves slots.
-    # Write before starting work, so a crash cannot silently refund a paid call.
+def _budget(policy):
     path = projects.DATA / f"{policy.key}-usage.json"
     today = date.today()
-    count = 0
     try:
         entry = json.loads(path.read_text())
     except FileNotFoundError:
-        pass
+        return path, today, 0, 0
     except ValueError as exc:
         raise Failure("invalid_review_usage") from exc
-    else:
-        try:
-            previous = date.fromisoformat(entry["day"])
-            used = entry["used"]
-            if type(used) is not int or used < 0 or previous > today:
-                raise ValueError
-        except (ValueError, TypeError, KeyError) as exc:
-            raise Failure("invalid_review_usage") from exc
-        if previous == today:
-            count = used
-    if reserve:
-        if count >= policy.daily_limit:
-            raise Failure("daily_limit")
-        count += 1
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"day": today.isoformat(), "used": count}))
-        tmp.replace(path)
-    return count
+    try:
+        previous = date.fromisoformat(entry["day"])
+        used = entry["used"]
+        last = entry.get("last", 0)
+        if previous > today or any(type(n) is not int or n < 0 for n in (used, last)):
+            raise ValueError
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Failure("invalid_review_usage") from exc
+    # Reset only the count at midnight. A failing first request must not
+    # repeatedly spend the last slot before the next request gets a turn.
+    return path, today, used if previous == today else 0, last
+
+
+def usage(policy, *, reserve_for=None):
+    path, today, count, _ = _budget(policy)
+    if reserve_for is None:
+        return count
+    if count >= policy.daily_limit:
+        raise Failure("daily_limit")
+    # Only the worker under the listener lock writes. Persist the count and
+    # rotation point together before starting tests or calling the model.
+    entry = {"day": today.isoformat(), "used": count + 1, "last": int(reserve_for)}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entry))
+    tmp.replace(path)
+    return count + 1
 
 
 class ReviewQueue:
@@ -55,29 +60,57 @@ class ReviewQueue:
         with self.changed:
             self.waiting.pop((project.id, iid), None)
 
-    def batch(self, project, candidates):
-        limit = project.policy.queue_limit
-        if len(candidates) <= limit:
-            return candidates, []
-        # Refresh queued heads first. Rotate the rest past the last attempt so
-        # repeatedly failing requests cannot monopolize the next scan.
+    def batch(self, project, candidates, cached):
+        if not candidates:
+            return [], {}
+        policy = project.policy
+        try:
+            _, _, used, last = _budget(policy)
+            remaining = max(0, policy.daily_limit - used)
+        except (OSError, Failure):
+            log.error("REVIEW_DEFERRED project=%s reason=usage_unavailable", project.id)
+            remaining = last = 0
+        # Keep the running head recoverable on disk, behind every actual
+        # waiter. A newer head of that same request still needs a queue slot.
         with self.changed:
             queued = {iid for pid, iid in self.waiting if pid == project.id}
-            cursor = self.last_started.get(project.id, 0)
-        ordered = sorted(
-            candidates,
-            key=lambda pair: (
-                pair[0] not in queued,
-                int(pair[0]) <= cursor,
-                int(pair[0]),
-            ),
-        )
-        return ordered[:limit], ordered[limit:]
+            cursor = self.last_started.get(project.id, last)
+            active = (
+                self.running[1:3]
+                if self.running and self.running[0].id == project.id
+                else None
+            )
+        if active or cursor or len(candidates) > policy.queue_limit:
+            candidates.sort(
+                key=lambda pair: (
+                    tuple(pair) == active,
+                    pair[0] not in queued,
+                    int(pair[0]) <= cursor,
+                    int(pair[0]),
+                )
+            )
+        waiting, deferred = [], {}
+        for iid, sha in candidates:
+            fresh = iid not in cached
+            if len(waiting) == policy.queue_limit or (fresh and not remaining):
+                deferred[iid] = sha
+                continue
+            waiting.append([iid, sha])
+            if fresh:
+                remaining -= 1
+        if deferred:
+            log.info(
+                "REVIEW_DEFERRED project=%s count=%d reason=%s",
+                project.id,
+                len(deferred),
+                "queue_limit" if len(waiting) == policy.queue_limit else "daily_limit",
+            )
+        return waiting, deferred
 
     def submit(self, project, iid, sha, path, *, recovery=False):
         key = project.id, iid
         with self.changed:
-            if self.running == path:
+            if self.running and self.running[3] == path:
                 if not recovery:
                     self.waiting.pop(key, None)
                 return
@@ -105,10 +138,12 @@ class ReviewQueue:
         with self.changed:
             self.changed.wait_for(lambda: self.waiting)
             _, job = self.waiting.popitem(last=False)
-            self.running = job[3]
-            self.last_started[job[0].id] = int(job[1])
+            self.running = job
             return job
 
-    def task_done(self):
+    def task_done(self, *, advance=True):
         with self.changed:
+            if advance:
+                project, iid, _, _ = self.running
+                self.last_started[project.id] = int(iid)
             self.running = None

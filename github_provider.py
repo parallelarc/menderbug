@@ -216,6 +216,7 @@ class GitHubProject:
         last = snapshot["open"] if snapshot else {}
         # Older snapshots may have several revisions of the same PR.
         pending = dict((snapshot or {}).get("pending", []))
+        pending.update((snapshot or {}).get("deferred", {}))
         opened = {}
         skipped = set()
         for row in self.pages("/pulls?state=open", self.cache):
@@ -240,7 +241,7 @@ class GitHubProject:
                 continue
             ready = prior and (prior.get("draft") or prior.get("blocked"))
             if prior and not ready and head == prior["head"]:
-                if approved or iid in pending or prior.get("deferred"):
+                if approved or iid in pending:
                     pending[iid] = head
                 if row["updated_at"] != prior["updated"]:
                     log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
@@ -256,31 +257,15 @@ class GitHubProject:
                 pending[iid] = head
         for iid in last.keys() - opened.keys():
             log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
-        for iid in skipped | (last.keys() - opened.keys()):
-            review.jobs.discard(self, iid)
-        candidates = []
-        for iid, head in pending.items():
-            if iid not in opened or iid in skipped or not self.policy.allows(iid):
-                continue
-            if not review.needs_work(self, iid, head):
-                review.jobs.discard(self, iid)
-                continue
-            candidates.append([iid, head])
-        waiting, deferred = review.jobs.batch(self, candidates)
-        for iid, _ in deferred:
-            opened[iid]["deferred"] = True
+        waiting, deferred = review.plan(self, pending, opened.keys(), skipped)
         state = {"open": opened, "pending": waiting}
+        if deferred:
+            state["deferred"] = deferred
         if state != snapshot:
             save(self.state_file, state)
         for iid, head in waiting:
             review.enqueue(self, iid, head)
         review.resume_notes(self, skipped)
-        if deferred:
-            log.info(
-                "REVIEW_DEFERRED project=%s count=%d reason=queue_limit",
-                self.id,
-                len(deferred),
-            )
         return len(opened)
 
     def listen(self, review, ready, wake):
