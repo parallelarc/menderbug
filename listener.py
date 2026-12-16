@@ -110,14 +110,22 @@ class Listener:
             )
         )
         drafts = {iid for iid, mr in self.state.items() if mr.get("draft")}
+        # A reconnect can remove a closed draft from the open-MR cache first.
+        previous_drafts = set(snapshot.get("drafts", [])) - self.state.keys()
+        closed_after_draft = set()
         # Version order determines the review base. Preserve it across restarts.
         for row in updated:
             iid = str(row["iid"])
             if is_draft(row):
                 drafts.add(iid)
                 continue
-            if iid in drafts:
-                # refresh() will enqueue only the latest head on the ready transition.
+            if iid in drafts or iid in previous_drafts:
+                # The MR may already be closed and absent from refresh().
+                drafts.discard(iid)
+                if row.get("state") in ("closed", "merged"):
+                    closed_after_draft.add(iid)
+                if row["sha"]:
+                    pending[iid, row["sha"]] = None
                 continue
             earliest = since
             if ready_at := self.state.get(iid, {}).get("ready_at"):
@@ -135,7 +143,14 @@ class Listener:
             and sha
             and not review.report_path(self.project, iid, sha).exists()
         ]
-        save(path, {"since": max(cutoff, since).isoformat(), "pending": pending})
+        save(
+            path,
+            {
+                "since": max(cutoff, since).isoformat(),
+                "pending": pending,
+                "drafts": sorted(drafts | closed_after_draft),
+            },
+        )
         for iid, sha in pending:
             if not self.next_sync or (iid, sha) not in previous:
                 review.enqueue(self.project, iid, sha)
@@ -236,7 +251,7 @@ class Listener:
             if self.full_review and source != "reconcile":
                 if sha != old or source == "pipeline":
                     self.next_sync = 0
-            elif sha != old or source in ("connect", "pipeline", "reconcile"):
+            elif sha != old or source in ("connect", "pipeline", "reconcile", "status"):
                 review.enqueue(self.project, iid, sha)
 
     def handle(self, frame):

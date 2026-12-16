@@ -254,22 +254,70 @@ class Publisher:
         return f"{self.plan.url}#note_{saved['id']}"
 
 
-def publish(project, iid, sha, path):
+def stage_note(plan, pending):
+    body = plan.preview()
+    if pending.is_file():
+        saved = pending.read_text().strip()
+        if saved == body:
+            return
+        # Accept only the exact preview generated before the GitHub format change.
+        if not plan.github or saved != plan.preview(legacy=True):
+            raise Failure("pending_note_changed")
+    tmp = pending.with_suffix(".tmp")
+    tmp.write_text(body + "\n")
+    tmp.replace(pending)
+
+
+def publish(project, iid, sha, path, *, automatic=False):
     iid = str(int(iid))
     folder = DATA / "publication"
     folder.mkdir(mode=0o700, exist_ok=True)
+    home = REPORTS / str(project.id) / f"mr-{iid}"
+    pending = home / f"{sha}.pending.md"
+    sent = home / f"{sha}.sent.md"
     with (folder / f"{project.id}-{iid}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # A manual publication may have completed while the worker was waiting.
+        if automatic and sent.is_file():
+            return
         plan = Plan(project, iid, sha, path)
-        if project.policy.provider == "github":
-            from github_publish import GitHubPublisher
+        if automatic:
+            stage_note(plan, pending)
+            if not project.policy.publishes(iid):
+                log.info("NOTE_QUEUED project=%s mr=%s sha=%s", project.id, iid, sha)
+                return
+        elif plan.github:
+            preview = plan.preview()
+            if pending.is_file():
+                stage_note(plan, pending)
+        try:
+            if plan.github:
+                from github_publish import GitHubPublisher
 
-            publisher = GitHubPublisher(plan)
-        else:
-            publisher = Publisher(plan)
-        result = publisher.run()
+                publisher = GitHubPublisher(plan)
+            else:
+                publisher = Publisher(plan)
+            result = publisher.run()
+        except Failure as exc:
+            if not automatic:
+                raise
+            if str(exc) == "draft_mr":
+                log.info(
+                    "NOTE_DEFERRED project=%s mr=%s sha=%s draft", project.id, iid, sha
+                )
+                return
+            if str(exc) != "stale_or_closed_mr":
+                raise
+            pending.replace(home / f"{sha}.stale.md")
+            log.info(
+                "NOTE_SKIPPED project=%s mr=%s sha=%s stale_or_closed",
+                project.id,
+                iid,
+                sha,
+            )
+            return
+
         # Promoted replay versions take precedence over same-SHA legacy reports.
-        home = REPORTS / str(project.id) / f"mr-{iid}"
         if path.parent != home:
             home.mkdir(mode=0o700, parents=True, exist_ok=True)
             for r in plan.series:
@@ -278,4 +326,14 @@ def publish(project, iid, sha, path):
                 tmp = dest.with_suffix(".tmp")
                 tmp.write_bytes(src.read_bytes())
                 tmp.replace(dest)
+        if automatic:
+            pending.replace(sent)
+        elif plan.github:
+            tmp = sent.with_suffix(".tmp")
+            tmp.write_text(preview + "\n")
+            tmp.replace(sent)
+            pending.unlink(missing_ok=True)
+        log.info(
+            "NOTE_VERIFIED project=%s mr=%s sha=%s url=%s", project.id, iid, sha, result
+        )
         return result

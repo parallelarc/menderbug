@@ -17,7 +17,7 @@ from queue import Queue
 import checks
 import publish
 from context import Snapshot
-from notes import REPORTS, Plan, preferred
+from notes import REPORTS, preferred
 from projects import Failure
 
 log = logging.getLogger("review")
@@ -368,6 +368,24 @@ def report_path(project, iid, sha):
     return REPORTS / str(project.id) / f"mr-{int(iid)}" / f"{sha}.md"
 
 
+def needs_work(project, iid, sha, *, current=True):
+    """Retain scan retries until the report and any note are durable."""
+    path = report_path(project, iid, sha)
+    policy = project.policy
+    if policy.provider != "github":
+        return not path.is_file()
+    if path.with_suffix(".sent.md").is_file():
+        return False
+    if not preferred(path).is_file():
+        return True
+    return (
+        (policy.publish == "queue" or policy.publishes(iid))
+        and not path.with_suffix(".pending.md").is_file()
+        # Reopening a PR can make a previously stale head current again.
+        and (current or not path.with_suffix(".stale.md").is_file())
+    )
+
+
 def enqueue(project, iid, sha):
     if (
         not project.policy.allows(iid)
@@ -376,16 +394,15 @@ def enqueue(project, iid, sha):
     ):
         return
     path = report_path(project, iid, sha)
-    # A PR can become ready with a report cached before publication was enabled.
-    needs_note = project.policy.publishes(iid) and (
-        path.with_suffix(".pending.md").is_file()
-        or (
-            project.policy.provider == "github"
+    with queue_lock:
+        if path in in_flight:
+            return
+        retry_note = (
+            project.policy.publishes(iid)
+            and path.with_suffix(".pending.md").is_file()
             and not path.with_suffix(".sent.md").is_file()
         )
-    )
-    with queue_lock:
-        if (not path.exists() or needs_note) and path not in in_flight:
+        if retry_note or needs_work(project, iid, sha):
             in_flight.add(path)
             jobs.put((project, iid, sha, path))
 
@@ -397,38 +414,6 @@ def resume_notes(project, drafts):
         iid = path.parent.name.removeprefix("mr-")
         if iid.isdecimal() and iid not in drafts and project.policy.publishes(iid):
             enqueue(project, iid, path.name.removesuffix(".pending.md"))
-
-
-def handle_note(project, iid, sha, path):
-    pending = path.with_suffix(".pending.md")
-    body = Plan(project, iid, sha, path).preview()
-    if not pending.exists():
-        temp = pending.with_suffix(".tmp")
-        temp.write_text(body + "\n")
-        temp.replace(pending)
-    elif pending.read_text().strip() != body:
-        raise Failure("pending_note_changed")
-    if not project.policy.publishes(iid):
-        log.info("NOTE_QUEUED project=%s mr=%s sha=%s", project.id, iid, sha)
-        return
-    try:
-        url = publish.publish(project, iid, sha, path)
-    except Failure as exc:
-        if str(exc) == "draft_mr":
-            # Keep the pending note for a later ready transition on this same head.
-            log.info(
-                "NOTE_DEFERRED project=%s mr=%s sha=%s draft", project.id, iid, sha
-            )
-            return
-        if str(exc) != "stale_or_closed_mr":
-            raise
-        pending.replace(path.with_suffix(".stale.md"))
-        log.info(
-            "NOTE_SKIPPED project=%s mr=%s sha=%s stale_or_closed", project.id, iid, sha
-        )
-        return
-    pending.replace(path.with_suffix(".sent.md"))
-    log.info("NOTE_VERIFIED project=%s mr=%s sha=%s url=%s", project.id, iid, sha, url)
 
 
 def worker():
@@ -443,7 +428,7 @@ def worker():
                 review(project, iid, sha, path, automatic=True)
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
-                    handle_note(project, iid, sha, path)
+                    publish.publish(project, iid, sha, path, automatic=True)
                 break
             except (
                 Failure,

@@ -265,7 +265,7 @@ class Plan:
         ref, line = self.locations[f.key]
         return f"{self.root}/blob/{ref}/{quote(f.file)}#L{line}"
 
-    def summary(self, threads=None, fallback=(), unresolved=()):
+    def summary(self, threads=None, fallback=(), unresolved=(), *, legacy=False):
         threads = threads or {}
         active = [f for f in self.items if not f.fixed]
         high = [f for f in active if f.priority in ("P0", "P1")]
@@ -305,7 +305,9 @@ class Plan:
             else f"{self.root}/compare/{r.start}...{self.sha}?straight=true"
         )
         lines = [
-            f"### {headline}" if self.github else f"### Codex 自动审查 · {headline}",
+            f"### {headline}"
+            if self.github and not legacy
+            else f"### Codex 自动审查 · {headline}",
             "",
             f"[{mode} · `{r.start[:8]} → {self.sha[:8]}`]({compare}) · {r.count} 个文件 · {delta}",
         ]
@@ -341,11 +343,16 @@ class Plan:
                 "",
                 f.message(),
             ]
-        lines += ["", r.tests, "", self.marker]
+        marker = (
+            self.marker.replace("<!-- pr-review:", "<!-- codex-mr-review:")
+            if legacy
+            else self.marker
+        )
+        lines += ["", r.tests, "", marker]
         return checked("\n".join(lines), self.project.policy.host)
 
-    def preview(self):
-        sections = [self.summary()]
+    def preview(self, *, legacy=False):
+        sections = [self.summary(legacy=legacy)]
         for f in self.items:
             if not f.fixed:
                 sections.append(f"[行内讨论]({self.link(f)})\n\n" + f.message())
