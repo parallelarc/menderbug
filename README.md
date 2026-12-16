@@ -139,7 +139,9 @@ docker build --network none -f docker/BuildTools.Dockerfile -t local/mr-test-bui
 
 选择监听器已缓存的可信提交，先核对它的 `uv.lock`。把 `PROJECT_ID` 设为检查配置的项目键，把 `COMMIT_SHA` 设为完整的 40 位提交哈希。一次性 `prepare` 容器只读挂载 Git 缓存并写入 `trusted-deps/`，不挂载引擎套接字、仓库令牌或 Codex 登录文件。
 
-请用同一普通用户管理 `projects.toml`、Git 缓存和 `trusted-deps/`。准备进程启动后先切换到缓存所有者身份，再读取仓库及依赖。监听和测试调度进程使用配置所有者的 UID，只有调度进程使用 Docker 套接字所属组。常驻容器以只读方式挂载可信依赖。目录可保持 `0700`，文件可保持 `0600`。
+请用同一普通用户管理 `projects.toml`、Git 缓存和 `trusted-deps/`。准备进程启动后先切换到缓存所有者身份，再读取仓库及依赖。常驻容器以只读方式挂载可信依赖，目录可保持 `0700`，文件可保持 `0600`。
+
+监听进程和调度进程使用不同的权限组。仓库令牌和 Codex 登录文件位于监听进程的私有目录，只有监听进程获得目录访问组。即使原生卷上两个进程需要相同的文件所有者 UID，调度进程也无法直接打开凭证文件。只有调度进程获得 Docker 套接字所属组。引擎权限本身仍具有前述风险。
 
 ```sh
 docker compose -f compose.yaml -f compose.checks.yaml run --rm prepare "$PROJECT_ID" "$COMMIT_SHA"

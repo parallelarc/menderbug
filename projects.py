@@ -28,7 +28,7 @@ def is_draft(row):
     return value
 
 
-ENV_FILE = Path(__file__).resolve().with_name(".env")
+ENV_FILE = Path.home() / ".env"
 
 
 def bot_token(project_id):

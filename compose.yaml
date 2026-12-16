@@ -30,7 +30,7 @@ services:
         bind: {create_host_path: false}
       - type: bind
         source: ./.env
-        target: /app/.env
+        target: /home/review/.env
         read_only: true
         bind: {create_host_path: false}
       - type: bind

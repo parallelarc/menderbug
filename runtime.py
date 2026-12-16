@@ -65,15 +65,18 @@ def monitor(pid):
     os._exit(1)
 
 
-def start_broker(group, uid, profiles):
+def start_broker(group, profiles):
     client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
     pid = os.fork()
     if not pid:
         client.close()
-        # Private staged inputs are owned by the configuration user. Only this
-        # process gets the socket group. The listener drops it permanently.
+        # Native volumes retain the staging UID. On UID-mapping mounts use a
+        # dedicated non-root user. Neither case gets the listener's home group.
+        owner = (checks.CONFIG.parent / "trusted-deps").stat().st_uid
         os.setgid(group)
-        os.setuid(uid)
+        os.setuid(owner or 65532)
+        if os.access(projects.ENV_FILE.parent, os.X_OK):
+            raise Failure("test broker must not have access to listener credentials")
         os.environ.clear()
         os.environ.update(HOME="/nonexistent", PATH="/usr/local/bin:/usr/bin:/bin")
         serve(server, profiles)
@@ -92,6 +95,9 @@ def start():
     if not Path("/.dockerenv").exists():
         parser.error("Run Review Bot with Docker Compose")
     os.umask(0o077)
+    home = projects.ENV_FILE.parent.stat()
+    if home.st_uid or not home.st_gid or stat.S_IMODE(home.st_mode) != 0o710:
+        raise Failure("require a private listener home in the image")
     config = projects.CONFIG.stat()
     # OrbStack reports host-owned bind mounts as the current effective user.
     uid, gid = config.st_uid or 10001, config.st_gid or 10001
@@ -107,7 +113,7 @@ def start():
         if (
             not stat.S_ISSOCK(engine.st_mode)
             or uid == engine.st_uid
-            or gid == engine.st_gid
+            or engine.st_gid in (gid, home.st_gid)
             or engine.st_mode & 0o002
         ):
             raise Failure(
@@ -125,10 +131,11 @@ def start():
 
     os.seteuid(0)
     broker = (
-        start_broker(engine.st_gid, uid, profiles)
-        if profiles and not args.check
-        else None
+        start_broker(engine.st_gid, profiles) if profiles and not args.check else None
     )
+    # Grant traversal only after the broker has forked, even if the broker
+    # shares the host UID needed to read private dependencies.
+    os.setgroups([home.st_gid])
     os.setgid(gid)
     os.setuid(uid)
     if os.access(engine_path, os.W_OK):

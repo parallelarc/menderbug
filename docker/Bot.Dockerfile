@@ -28,6 +28,8 @@ RUN case "$TARGETARCH" in \
 
 FROM runtime AS app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/review USER=review
+# Enforce traversal permissions on the image, independent of host UID mapping.
+RUN install -d -m 0710 -g 65531 "$HOME"
 COPY --chmod=0444 *.py ./
 ENTRYPOINT ["python","/app/runtime.py"]
 
