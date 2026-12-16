@@ -195,11 +195,12 @@ class GitHubProject:
             else None
         )
         last = snapshot["open"] if snapshot else {}
-        pending = [
+        # Keep retry order while deduplicating by PR and head across scans.
+        pending = dict.fromkeys(
             (i, s)
             for i, s in (snapshot or {}).get("pending", [])
             if not review.report_path(self, i, s).is_file()
-        ]
+        )
         opened = {}
         for row in self.pages("/pulls?state=open", self.cache):
             iid = str(int(row["number"]))
@@ -227,13 +228,15 @@ class GitHubProject:
             )
             if self.policy.allows(iid):
                 self.record(row)
-                if (iid, head) not in pending:
-                    pending.append((iid, head))
+                pending[iid, head] = None
         for iid in last.keys() - opened.keys():
             log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
         drafts = {iid for iid, row in opened.items() if row["draft"]}
-        pending = [(iid, head) for iid, head in pending if iid not in drafts]
-        save(self.state_file, {"open": opened, "pending": pending})
+        pending = [pair for pair in pending if pair[0] not in drafts]
+        # Match the JSON representation, including pending pairs read as lists.
+        state = {"open": opened, "pending": [list(pair) for pair in pending]}
+        if state != snapshot:
+            save(self.state_file, state)
         for iid, head in pending:
             review.enqueue(self, iid, head)
         review.resume_notes(self, drafts)
