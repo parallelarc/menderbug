@@ -178,7 +178,7 @@ class GitHubPublisher(Publisher):
                     "thread"
                 ]
             except Failure as exc:
-                if str(exc) != "github_graphql_forbidden":
+                if str(exc) not in ("github_graphql_forbidden", "github_http_403"):
                     raise
                 log.warning(
                     "NOTE_RESOLVE_FORBIDDEN project=%s mr=%s issue=%s action=%s",

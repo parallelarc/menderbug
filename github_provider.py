@@ -60,6 +60,8 @@ def request(token, path, payload=None, method=None, cache=None):
                 res.status == 429
                 or retry.isdecimal()
                 or res.getheader("X-RateLimit-Remaining") == "0"
+                # Secondary limits can return 403 without a Retry-After header.
+                or b"rate limit" in res.read(8192).lower()
             ):
                 until = time.time() + (int(retry) if retry.isdecimal() else 60)
                 if reset.isdecimal() and res.getheader("X-RateLimit-Remaining") == "0":
