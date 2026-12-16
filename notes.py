@@ -330,6 +330,8 @@ class Plan:
                 if f.fixed
                 else (f.kind if f.sha == self.sha else "待处理")
             )
+            if not f.fixed and f.key in unresolved:
+                state += "，待重新打开"
             loc = Path(f.file).name + ":" + str(n)
             if ref != self.sha:
                 loc += f" · {ref[:8]}"

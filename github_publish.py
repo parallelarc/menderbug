@@ -6,7 +6,7 @@ from context import Snapshot
 from github_provider import sha
 from notes import checked, translate
 from projects import Failure, is_draft
-from publish import Publisher, position
+from publish import Publisher, log, position
 
 THREADS = """
 query Threads($owner:String!, $name:String!, $number:Int!, $after:String) {
@@ -173,9 +173,21 @@ class GitHubPublisher(Publisher):
             action = "resolveReviewThread" if f.fixed else "unresolveReviewThread"
             query = f"mutation Update($id:ID!) {{ {action}(input:{{threadId:$id}}) {{ thread {{ id isResolved }} }} }}"
             self.guard()
-            updated = self.project.graphql(query, {"id": thread["id"]})[action][
-                "thread"
-            ]
+            try:
+                updated = self.project.graphql(query, {"id": thread["id"]})[action][
+                    "thread"
+                ]
+            except Failure as exc:
+                if str(exc) != "github_graphql_forbidden":
+                    raise
+                log.warning(
+                    "NOTE_RESOLVE_FORBIDDEN project=%s mr=%s issue=%s action=%s",
+                    self.project.id,
+                    self.plan.iid,
+                    f.key,
+                    action,
+                )
+                return False
             if updated["id"] != thread["id"] or updated["isResolved"] != f.fixed:
                 raise Failure("discussion_state_mismatch")
         return True

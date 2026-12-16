@@ -114,7 +114,10 @@ class GitHubProject:
         result = request(
             self.token, "/graphql", {"query": query, "variables": variables}
         )
-        if result.get("errors") or not result.get("data"):
+        errors = result.get("errors")
+        if errors and all(e.get("type") == "FORBIDDEN" for e in errors):
+            raise Failure("github_graphql_forbidden")
+        if errors or not result.get("data"):
             raise Failure("github_graphql_error")
         return result["data"]
 
