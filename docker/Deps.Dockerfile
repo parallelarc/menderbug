@@ -1,3 +1,8 @@
+FROM local/mr-test-build:1 AS deps
+COPY wheels/ /wheels/
+RUN uv pip install --prefix /packages --no-deps --no-index --offline /wheels/*.whl
+COPY private/ /packages/lib/python3.12/site-packages/
+RUN chmod -R u=rwX,go=rX /packages
+
 FROM local/mr-test-build:1
-RUN --mount=type=bind,source=wheels,target=/wheels uv pip install --system --no-deps --no-index --offline /wheels/*.whl
-COPY --chmod=u=rwX,go=rX private/ /usr/local/lib/python3.12/site-packages/
+COPY --from=deps /packages/ /usr/local/

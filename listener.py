@@ -424,6 +424,12 @@ def run(policies):
         logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
     log.addHandler(handler)
+    alerts = RotatingFileHandler(
+        LOG.with_name("alerts.log"), maxBytes=512_000, backupCount=2
+    )
+    alerts.setLevel(logging.ERROR)
+    alerts.setFormatter(handler.formatter)
+    log.addHandler(alerts)
     if checks.BROKER is not None:
         console = logging.StreamHandler()
         console.setFormatter(handler.formatter)

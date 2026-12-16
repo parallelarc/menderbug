@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import socket
 import subprocess
 import tempfile
@@ -37,13 +38,78 @@ def local_checks(pid):
     return item
 
 
+def verify_inputs(source, digest):
+    # Enumerate the actual directory rather than following paths from the manifest.
+    manifest = source / "manifest.json"
+    if source.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        raise Failure("缺少可信的预备依赖清单")
+    try:
+        expected = json.loads(manifest.read_bytes())
+    except ValueError as exc:
+        raise Failure("预备依赖清单无效") from exc
+    actual = {}
+    for path in source.rglob("*"):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise Failure("预备目录含不支持的文件")
+        if path.is_file() and path != manifest:
+            with path.open("rb") as stream:
+                actual[str(path.relative_to(source))] = hashlib.file_digest(
+                    stream, "sha256"
+                ).hexdigest()
+    if actual.get("uv.lock") != digest:
+        raise Failure("预备依赖与锁摘要不匹配")
+    if actual != expected:
+        raise Failure("预备依赖与文件清单不匹配")
+
+
+def prepare_image(pid, digest, tag):
+    # Only the operator stages these inputs. Never build from a merge request tree.
+    source = CONFIG.parent / "trusted-deps" / str(pid) / digest
+    if not source.is_dir():
+        raise Failure(f"未找到镜像或预备依赖 {tag}")
+    verify_inputs(source, digest)
+    base = subprocess.run(
+        [DOCKER, "image", "inspect", "local/mr-test-build:1"],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    if base.returncode:
+        raise Failure("缺少离线构建镜像 local/mr-test-build:1")
+    # Use Docker's local builder and the checked tag. BuildKit treats a raw ID as a registry reference.
+    recipe = Path(__file__).parent / "docker" / "Deps.Dockerfile"
+    built = subprocess.run(
+        [
+            DOCKER,
+            "build",
+            "--network=none",
+            "--pull=false",
+            "--label",
+            f"lock.sha256={digest}",
+            "-t",
+            tag,
+            "-f",
+            str(recipe),
+            str(source),
+        ],
+        env={k: v for k, v in os.environ.items() if k != "BUILDX_BUILDER"},
+        capture_output=True,
+        timeout=300,
+        check=False,
+    )
+    if built.returncode:
+        raise Failure(f"离线构建镜像失败 {tag}")
+
+
 def image_for(pid, digest):
     tag = "local/mr-test-base:1"
     if digest:
         tag = f"local/mr-test-{pid}:{digest[:16]}"
-    result = subprocess.run(
-        [DOCKER, "image", "inspect", tag], check=False, capture_output=True, timeout=30
-    )
+    inspect = [DOCKER, "image", "inspect", tag]
+    result = subprocess.run(inspect, check=False, capture_output=True, timeout=30)
+    if result.returncode and digest:
+        prepare_image(pid, digest, tag)
+        result = subprocess.run(inspect, check=False, capture_output=True, timeout=30)
     if result.returncode:
         raise Failure(f"无法访问 Docker 或缺少本地镜像 {tag}")
     info = json.loads(result.stdout)[0]
@@ -134,6 +200,10 @@ def verify(repo, pid, sha):
         return {"status": "未配置测试", "sha": sha}
     digest = None
     if profile["use_uv_lock"]:
+        if not repo.git("ls-tree", sha, "--", "uv.lock").startswith(
+            ("100644 ", "100755 ")
+        ):
+            return {"status": "环境不可用", "sha": sha, "reason": "缺少有效的 uv.lock"}
         digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
     with tempfile.TemporaryFile() as archive:
         # Include only this commit and its tree. Tests can inspect the actual Git HEAD.
@@ -159,7 +229,11 @@ def verify(repo, pid, sha):
 
 
 def run_checks(pid, sha, digest, profile, archive):
-    image = image_for(pid, digest)
+    try:
+        image = image_for(pid, digest)
+    except (Failure, OSError, subprocess.SubprocessError) as exc:
+        reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+        return {"status": "环境不可用", "sha": sha, "reason": reason}
     runs = [execute(image, archive, cmd, sha) for cmd in profile["commands"]]
     return {
         "sha": sha,
@@ -185,6 +259,8 @@ def section(result):
         if not run:
             continue
         lines.append(f"**{title} {run['sha'][:12]} · {run['status']}**")
+        if run.get("reason"):
+            lines.append(f"未执行测试。{run['reason']}")
         if run.get("image"):
             lines.append(f"镜像 `{run['image']}`")
         for step in run.get("runs", []):
