@@ -170,9 +170,8 @@ class GitHubProject:
             raise Failure("github_pull_mismatch")
         return pr
 
-    def target(self, iid):
-        pr = self.pull(iid)
-        return sha(pr["head"]["sha"]), projects.is_draft(pr)
+    def require_head(self, iid, head):
+        self.policy.require_head(iid, head, self.pull(iid))
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.
@@ -204,7 +203,9 @@ class GitHubProject:
 
     def versions(self, iid, head=None):
         pr = self.pull(iid)
-        return self.record(pr, head or pr["head"]["sha"])
+        current = head or pr["head"]["sha"]
+        self.policy.require_head(iid, current, pr)
+        return self.record(pr, current)
 
     def scan(self, review):
         snapshot = (
@@ -213,11 +214,10 @@ class GitHubProject:
             else None
         )
         last = snapshot["open"] if snapshot else {}
-        # Keep retry order while deduplicating by PR and head across scans.
-        pending = dict.fromkeys(
-            tuple(pair) for pair in (snapshot or {}).get("pending", [])
-        )
+        # Older snapshots may have several revisions of the same PR.
+        pending = dict((snapshot or {}).get("pending", []))
         opened = {}
+        skipped = set()
         for row in self.pages("/pulls?state=open", self.cache):
             iid = str(int(row["number"]))
             head = sha(row["head"]["sha"])
@@ -225,13 +225,23 @@ class GitHubProject:
             draft = projects.is_draft(row)
             opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
             if draft:
+                skipped.add(iid)
                 if not prior or not prior.get("draft") or prior["head"] != head:
                     log.info("DRAFT_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
                 continue
-            if snapshot is None:
+            if not self.policy.trusted(iid, head, row):
+                opened[iid]["blocked"] = True
+                skipped.add(iid)
+                if not prior or not prior.get("blocked") or prior["head"] != head:
+                    log.info("SOURCE_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
                 continue
-            ready = prior and prior.get("draft")
+            approved = self.policy.fork_approvals.get(iid) == head
+            if snapshot is None and not approved:
+                continue
+            ready = prior and (prior.get("draft") or prior.get("blocked"))
             if prior and not ready and head == prior["head"]:
+                if approved or iid in pending or prior.get("deferred"):
+                    pending[iid] = head
                 if row["updated_at"] != prior["updated"]:
                     log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
                 continue
@@ -243,27 +253,34 @@ class GitHubProject:
                 head,
             )
             if self.policy.allows(iid):
-                self.record(row)
-                pending[iid, head] = None
+                pending[iid] = head
         for iid in last.keys() - opened.keys():
             log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
-        drafts = {iid for iid, row in opened.items() if row["draft"]}
-        pending = [
-            (iid, head)
-            for iid, head in pending
-            if iid not in drafts
-            and self.policy.allows(iid)
-            and review.needs_work(
-                self, iid, head, current=opened.get(iid, {}).get("head") == head
-            )
-        ]
-        # Match the JSON representation, including pending pairs read as lists.
-        state = {"open": opened, "pending": [list(pair) for pair in pending]}
+        for iid in skipped | (last.keys() - opened.keys()):
+            review.jobs.discard(self, iid)
+        candidates = []
+        for iid, head in pending.items():
+            if iid not in opened or iid in skipped or not self.policy.allows(iid):
+                continue
+            if not review.needs_work(self, iid, head):
+                review.jobs.discard(self, iid)
+                continue
+            candidates.append([iid, head])
+        waiting, deferred = review.jobs.batch(self, candidates)
+        for iid, _ in deferred:
+            opened[iid]["deferred"] = True
+        state = {"open": opened, "pending": waiting}
         if state != snapshot:
             save(self.state_file, state)
-        for iid, head in pending:
+        for iid, head in waiting:
             review.enqueue(self, iid, head)
-        review.resume_notes(self, drafts)
+        review.resume_notes(self, skipped)
+        if deferred:
+            log.info(
+                "REVIEW_DEFERRED project=%s count=%d reason=queue_limit",
+                self.id,
+                len(deferred),
+            )
         return len(opened)
 
     def listen(self, review, ready, wake):

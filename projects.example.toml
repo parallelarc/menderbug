@@ -6,6 +6,13 @@ auto_review = true
 review_mrs = "all"
 publish = false
 
+# Optional per-project limits, shown with their defaults.
+# daily_limit = 30
+# queue_limit = 10
+# By default, only same-repository branches are reviewed. To trust one
+# fork head, replace both the request number and the full commit SHA.
+# fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
+
 # For GitHub only, replace the GitLab table above with this one.
 # [[projects]]
 # provider = "github"

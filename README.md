@@ -2,7 +2,7 @@
 
 为 Mac mini 设计的个人代码审查助手。用一个 Docker 容器持续关注 GitLab MR 和 GitHub.com PR。首次全量审查，追加提交时对照历史意见做增量审查。平时只运行监听服务，出现审查任务时才调用 Codex CLI。
 
-[快速开始](#快速开始) · [GitLab](#gitlab) · [GitHub](#github) · [自动审查与发布](#自动审查与发布) · [可选测试](#可选测试) · [升级与排查](#升级与排查)
+[快速开始](#快速开始) · [GitLab](#gitlab) · [GitHub](#github) · [来源与限额](#来源与限额) · [自动审查与发布](#自动审查与发布) · [可选测试](#可选测试) · [升级与排查](#升级与排查)
 
 | 运行模式 | 默认静态审查 | 增强模式 |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ docker compose ps
 docker compose logs -f --tail 50 review-bot
 ```
 
-每个仓库应出现一条 `READY`。首次连接将已开放的请求作为基线。此后创建非草稿请求、转为就绪或推送新提交，查看 `REVIEW_START`、`REVIEW_DONE` 和 `reports/` 下的结果。退出日志查看不会停止服务。停止服务使用 `docker compose down`。
+每个仓库应出现一条 `READY`。首次连接默认将已开放的请求作为基线。此后在同一仓库创建非草稿请求、转为就绪或推送新提交，查看 `REVIEW_START`、`REVIEW_DONE` 和 `reports/` 下的结果。外部贡献见[来源与限额](#来源与限额)。退出日志查看不会停止服务。停止服务使用 `docker compose down`。
 
 ## GitLab
 
@@ -54,7 +54,7 @@ review_mrs = "all"
 publish = false
 ```
 
-服务通过出站 WebSocket 订阅流水线、差异和评论事件，并定期同步。全项目审查还会补查扫描间的版本和已关闭请求。无需修改仓库 CI 或开放公网入口。
+服务通过出站 WebSocket 订阅流水线、差异和评论事件，并定期同步。全项目审查还会补查扫描间已关闭或合并的请求，只审查其最新提交并保留本地报告。无需修改仓库 CI 或开放公网入口。
 
 ## GitHub
 
@@ -88,10 +88,33 @@ docker compose -f compose.yaml -f compose.webhook.yaml up -d --force-recreate --
 
 端口只映射到宿主机 `127.0.0.1:8765`。让受信任的 HTTPS 反向代理把请求转发到 `/github`，保留原始请求体和签名。Webhook 使用 JSON、相同密钥和 Pull requests 事件。服务[验证签名](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)和仓库身份后唤醒 API 同步。可选的 Pull request reviews、Pull request review comments、Issue comments 只记录相关事件元数据。
 
+## 来源与限额
+
+GitLab 和 GitHub 默认只审查同仓库分支。服务用平台返回的来源和目标仓库数字编号判断。来源缺失或无法核实时，跳过审查和发布，记录 `SOURCE_SKIPPED`。作者、标签、评论和仓库中的文件都不能授权。
+
+需要审查 Fork 时，先在平台核对变更和最新提交。在本机 `projects.toml` 对应的 `[[projects]]` 中加入授权，替换示例中的请求编号和完整小写 SHA。每个编号只对应一个提交。
+
+```toml
+fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
+```
+
+等当前任务结束后执行 `docker compose up -d --force-recreate --wait`。已开放且符合审查范围的请求会在同步时被检查，无需再次推送。追加提交后须重新核准新 SHA。删除授权并重建容器即可撤回。草稿规则、测试和发布设置同样适用。**开启增强模式的项目可能执行获准提交的代码**。Fork 测试失败时使用目标分支的合并基准做对照，避免运行其他 Fork 提交。
+
+每个仓库独立使用以下默认值。需要调整时在同一张项目表里填入正整数。
+
+| 设置 | 默认值 | 行为 |
+| --- | --- | --- |
+| `daily_limit` | 30 | 准备好审查材料后、开始测试或静态审查前计一次。已开始的尝试即使失败也计入，重试重新计数。复用报告和补发意见不计入。 |
+| `queue_limit` | 10 | 最多等待的请求数。全服务同时只执行一个任务，执行中的任务不占等待名额。 |
+
+同一请求只保留最新的待审提交。队满或当天额度用尽时，服务在后续同步中自动重试仍符合条件的请求，通常每五分钟一次。同步记录和每日计数保存在 `BOT_DATA`，重启后接续。每日计数从升级后开始，按容器时区的自然日重置。默认 UTC，可在 `.env` 中设置 `BOT_TZ=Asia/Shanghai`。
+
+`docker compose run --rm review-bot --check` 显示各仓库的当日用量、排队上限和授权条数。`REVIEW_DEFERRED` 或同步日志中的 `deferred` 表示任务延后。若出现 `usage_unavailable`，检查数据目录的权限及 `*-usage.json` 的日期和内容。计数不可用时暂停该仓库的新审查。
+
 ## 自动审查与发布
 
 - `listen = false` 禁用该仓库。若只收集事件，将 `auto_review` 和 `publish` 都设为 `false`。
-- `review_mrs` 设为 `"all"` 或正整数列表，例如 `[42, 57]`。这是自动审查范围，修改配置不会主动发起指定编号的审查。
+- `review_mrs` 设为 `"all"` 或正整数列表，例如 `[42, 57]`。它限定自动审查范围，单独修改此项不会触发审查，也不能放行 Fork。
 - 草稿期间不审查、不发布。转为就绪时检查最新版本，不逐条补审草稿提交。服务在出队、调用模型和写入评论前核对状态。转回草稿前已启动的检查或模型调用可能在本地完成。
 - 首次比较合并基准与头提交，后续比较上次审查版本与新提交。基准改变时重新全量核对。审查参考仓库的 `AGENTS.md`、相关源码和说明卡。可用 `cards_dir` 指定说明卡目录，默认 `docs/cards`。
 - 同一请求复用一条汇总评论。问题优先定位到代码行，定位失败时保留在汇总。修复后在原评论写入提交与依据，核实后解决讨论。复发时更新并重新打开。单纯通过测试或后续报告没再提及不视为修复。
@@ -162,7 +185,7 @@ docker compose -f compose.yaml -f compose.checks.yaml run --rm prepare "$PROJECT
 | 位置 | 用途 |
 | --- | --- |
 | `.env`、`projects.toml` | 本机凭证和项目设置，仅当前用户可读写 |
-| `state/` | 扫描状态、待审任务和 Git 裸仓库，可用 `BOT_DATA` 指定 |
+| `state/` | 扫描状态、每日用量、待审任务和 Git 裸仓库，可用 `BOT_DATA` 指定 |
 | `reports/` | 按项目、请求和提交归档的审查报告、待发意见和发送凭证 |
 | `logs/` | 轮转的事件日志和 `alerts.log`，可用 `BOT_LOGS` 指定 |
 | `checks.toml`、`trusted-deps/` | 增强模式的本地测试策略和可信输入 |

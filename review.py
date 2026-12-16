@@ -11,8 +11,8 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from queue import Queue
 
+import admission
 import checks
 import publish
 from context import Snapshot
@@ -20,9 +20,7 @@ from notes import REPORTS, preferred
 from projects import Failure
 
 log = logging.getLogger("review")
-jobs = Queue()
-in_flight = set()
-queue_lock = threading.Lock()
+jobs = admission.ReviewQueue()
 SKILL = Path.home() / ".codex/skills/.system/review-agent/SKILL.md"
 SKILL_REV = "6b5312b8cd19a173a6f71934ff5086ce015c3f94"
 SKILL_SHA256 = "07079efd0dc76f05fade424e5dfb048dce1de2df7626e1a4f56292a4f3f92228"
@@ -246,6 +244,8 @@ def review(project, iid, sha, path):
     cached = preferred(path)
     if cached.is_file() and "## Docker 验证" in cached.read_text():
         return
+    if admission.usage(project.policy) >= project.policy.daily_limit:
+        raise Failure("daily_limit")
     if path.is_file():
         backup = path.with_suffix(".static.md")
         if not backup.exists():
@@ -265,8 +265,10 @@ def review(project, iid, sha, path):
     platform = project.policy.platform
     changed, patch = repo.changes(start, sha)
     docs, omitted = repo.context(base, sha, changed)
+    project.require_head(iid, sha)
+    used = admission.usage(project.policy, reserve=True)
     log.info(
-        "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d",
+        "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d daily=%d/%d",
         label,
         sha,
         mode,
@@ -274,8 +276,13 @@ def review(project, iid, sha, path):
         len(changed),
         len(docs),
         len(known),
+        used,
+        project.policy.daily_limit,
     )
-    proof = checks.evidence(repo, project.id, sha, start)
+    # A fork grant covers one head. Never execute an earlier fork revision
+    # when a failed check needs a comparison against a known baseline.
+    comparison = base if project.policy.fork_approvals.get(iid) == sha else start
+    proof = checks.evidence(repo, project.id, sha, comparison)
     log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
     verification = proof.copy()
     if "comparison" in proof:
@@ -288,8 +295,7 @@ def review(project, iid, sha, path):
             )
     if changed:
         # Docker checks may finish long after the job was dequeued.
-        if project.target(iid)[1]:
-            raise Failure("draft_mr")
+        project.require_head(iid, sha)
         data = {
             "verification": verification,
             "mr": label,
@@ -330,7 +336,7 @@ def report_path(project, iid, sha):
     return REPORTS / str(project.id) / f"mr-{int(iid)}" / f"{sha}.md"
 
 
-def needs_work(project, iid, sha, *, current=True):
+def needs_work(project, iid, sha):
     """Retain scan retries until the report and any note are durable."""
     path = report_path(project, iid, sha)
     policy = project.policy
@@ -341,41 +347,54 @@ def needs_work(project, iid, sha, *, current=True):
     if policy.provider != "github":
         return False
     return (
-        (policy.publish == "queue" or policy.publishes(iid))
-        and not path.with_suffix(".pending.md").is_file()
-        # Reopening a PR can make a previously stale head current again.
-        and (current or not path.with_suffix(".stale.md").is_file())
-    )
+        policy.publish == "queue" or policy.publishes(iid)
+    ) and not path.with_suffix(".pending.md").is_file()
 
 
-def enqueue(project, iid, sha):
+def enqueue(project, iid, sha, *, recovery=False):
+    iid = str(iid)
     if (
-        not project.policy.allows(iid)
-        or not sha
+        not re.fullmatch("[1-9][0-9]*", iid)
+        or not project.policy.allows(iid)
+        or not isinstance(sha, str)
         or not re.fullmatch("[a-f0-9]{40}", sha)
     ):
         return
     path = report_path(project, iid, sha)
-    with queue_lock:
-        if path in in_flight:
+    retry_note = (
+        project.policy.publishes(iid)
+        and path.with_suffix(".pending.md").is_file()
+        and not path.with_suffix(".sent.md").is_file()
+    )
+    if not retry_note and (recovery or not needs_work(project, iid, sha)):
+        if not recovery:
+            jobs.discard(project, iid)
+        return
+    if not preferred(path).is_file():
+        try:
+            full = admission.usage(project.policy) >= project.policy.daily_limit
+        except (OSError, Failure):
+            log.error(
+                "REVIEW_DEFERRED project=%s mr=%s reason=usage_unavailable",
+                project.id,
+                iid,
+            )
             return
-        retry_note = (
-            project.policy.publishes(iid)
-            and path.with_suffix(".pending.md").is_file()
-            and not path.with_suffix(".sent.md").is_file()
-        )
-        if retry_note or needs_work(project, iid, sha):
-            in_flight.add(path)
-            jobs.put((project, iid, sha, path))
+        if full:
+            log.info(
+                "REVIEW_DEFERRED project=%s mr=%s reason=daily_limit", project.id, iid
+            )
+            return
+    jobs.submit(project, iid, sha, path, recovery=recovery)
 
 
-def resume_notes(project, drafts):
+def resume_notes(project, skipped):
     if not project.policy.publish or project.policy.publish == "queue":
         return
     for path in (REPORTS / str(project.id)).glob("mr-*/*.pending.md"):
         iid = path.parent.name.removeprefix("mr-")
-        if iid.isdecimal() and iid not in drafts and project.policy.publishes(iid):
-            enqueue(project, iid, path.name.removesuffix(".pending.md"))
+        if iid.isdecimal() and iid not in skipped and project.policy.publishes(iid):
+            enqueue(project, iid, path.name.removesuffix(".pending.md"), recovery=True)
 
 
 def worker():
@@ -385,8 +404,7 @@ def worker():
             step = "REVIEW"
             try:
                 # The author can switch back to draft while a job is waiting or retrying.
-                if project.target(iid)[1]:
-                    raise Failure("draft_mr")
+                project.require_head(iid, sha)
                 review(project, iid, sha, path)
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
@@ -408,6 +426,25 @@ def worker():
                 )
                 if reason == "draft_mr":
                     log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
+                    break
+                if reason in ("untrusted_source", "superseded_head", "daily_limit"):
+                    if reason == "superseded_head":
+                        pending = path.with_suffix(".pending.md")
+                        try:
+                            if pending.is_file():
+                                pending.replace(path.with_suffix(".stale.md"))
+                        except OSError:
+                            log.error(
+                                "NOTE_STALE_FAILED %s sha=%s",
+                                project.policy.title(iid),
+                                sha,
+                            )
+                    log.info(
+                        "REVIEW_DEFERRED %s sha=%s reason=%s",
+                        project.policy.title(iid),
+                        sha,
+                        reason,
+                    )
                     break
                 if step == "NOTE":
                     log.error(
@@ -440,8 +477,6 @@ def worker():
                 )
                 if attempt < 3:
                     time.sleep(10 * attempt)
-        with queue_lock:
-            in_flight.discard(path)
         jobs.task_done()
 
 

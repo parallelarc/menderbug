@@ -5,7 +5,7 @@ import re
 from context import Snapshot
 from github_provider import sha
 from notes import checked, translate
-from projects import Failure, is_draft
+from projects import Failure
 from publish import Publisher, log, position
 
 THREADS = """
@@ -61,8 +61,7 @@ class GitHubPublisher(Publisher):
         pr = self.project.pull(self.plan.iid)
         if pr["state"] != "open" or pr["head"]["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
-        if is_draft(pr):
-            raise Failure("draft_mr")
+        self.project.policy.require_head(self.plan.iid, self.plan.sha, pr)
         return {"head_sha": self.plan.sha, "start_sha": pr["base"]["sha"]}
 
     def guard(self):

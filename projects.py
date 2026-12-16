@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
@@ -97,6 +97,9 @@ class Policy:
     provider: str = "gitlab"
     github_bot_login: str | None = None
     webhook: bool = False
+    fork_approvals: dict[str, str] = field(default_factory=dict)
+    daily_limit: int = 30
+    queue_limit: int = 10
 
     @property
     def key(self):
@@ -137,6 +140,43 @@ class Policy:
             and (self.publish == "all" or int(iid) in self.publish)
         )
 
+    def trusted(self, iid, head, row):
+        # Only platform-assigned repository IDs establish origin. Neither a
+        # familiar author nor an approval for a different revision is enough.
+        try:
+            if self.provider == "github":
+                number = row["number"]
+                actual = row["head"]["sha"]
+                source = row["head"]["repo"]["id"]
+                target = row["base"]["repo"]["id"]
+            else:
+                number, actual = row["iid"], row["sha"]
+                source, target = row["source_project_id"], row["target_project_id"]
+        except (TypeError, KeyError):
+            return False
+        return (
+            type(number) is int
+            and number > 0
+            and str(number) == str(iid)
+            and type(target) is int
+            and target == self.project_id
+            and type(source) is int
+            and source > 0
+            and isinstance(head, str)
+            and re.fullmatch("[a-f0-9]{40}", head) is not None
+            and actual == head
+            and (source == target or self.fork_approvals.get(str(iid)) == head)
+        )
+
+    def require_head(self, iid, head, row):
+        if is_draft(row):
+            raise Failure("draft_mr")
+        current = row["head"]["sha"] if self.provider == "github" else row["sha"]
+        if current != head:
+            raise Failure("superseded_head")
+        if not self.allows(iid) or not self.trusted(iid, head, row):
+            raise Failure("untrusted_source")
+
     def resolve(self):
         if self.provider == "github":
             from github_provider import GitHubProject
@@ -164,9 +204,8 @@ class Project:
     def versions(self, iid, head=None):
         return self.pages(f"/{iid}/versions")
 
-    def target(self, iid):
-        mr = self.get(f"/{iid}")
-        return mr["sha"], is_draft(mr)
+    def require_head(self, iid, head):
+        self.policy.require_head(iid, head, self.get(f"/{iid}"))
 
     def check(self):
         from publish import identity
@@ -203,10 +242,10 @@ def load(path=CONFIG):
     for row in data["projects"]:
         if not isinstance(row, dict):
             raise TypeError("Expected a project table")
-        for field in ("review_mrs", "publish"):
-            mrs = row.get(field, [] if field == "review_mrs" else False)
+        for option in ("review_mrs", "publish"):
+            mrs = row.get(option, [] if option == "review_mrs" else False)
             if mrs == "all" or (
-                field == "publish" and (mrs is False or mrs == "queue")
+                option == "publish" and (mrs is False or mrs == "queue")
             ):
                 continue
             if (
@@ -214,8 +253,8 @@ def load(path=CONFIG):
                 or not all(type(x) is int and x > 0 for x in mrs)
                 or len(set(mrs)) != len(mrs)
             ):
-                raise ValueError(f'{field} requires unique positive integers or "all"')
-            row[field] = tuple(mrs)
+                raise ValueError(f'{option} requires unique positive integers or "all"')
+            row[option] = tuple(mrs)
         try:
             policy = Policy(**row)
         except TypeError as exc:
@@ -241,6 +280,19 @@ def load(path=CONFIG):
         seen.add(policy.label.casefold())
         if type(policy.project_id) is not int or policy.project_id < 1:
             raise ValueError(f"{name}: project_id must be a positive integer")
+        for key in ("daily_limit", "queue_limit"):
+            limit = getattr(policy, key)
+            if type(limit) is not int or limit <= 0:
+                raise ValueError(f"{name}: {key} must be a positive integer")
+        if not isinstance(policy.fork_approvals, dict) or not all(
+            re.fullmatch("[1-9][0-9]*", iid)
+            and isinstance(head, str)
+            and re.fullmatch("[a-f0-9]{40}", head)
+            for iid, head in policy.fork_approvals.items()
+        ):
+            raise ValueError(
+                f"{name}: fork_approvals must map request numbers to full lowercase commit SHAs"
+            )
         if policy.provider == "github":
             if name.count("/") != 1:
                 raise ValueError("GitHub needs owner/repository and numeric project_id")

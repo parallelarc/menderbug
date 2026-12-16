@@ -87,8 +87,8 @@ class Listener:
         self.last_push = None
 
     def reconcile(self):
-        # There is no project-wide MR-created subscription. Include MRs that
-        # merged or closed between two scans, and intermediate push versions.
+        # There is no project-wide MR-created subscription. Include the latest
+        # revision even for MRs that merged or closed between two scans.
         path = DATA / f"{self.project.id}-sync.json"
         snapshot = (
             json.loads(path.read_text())
@@ -97,8 +97,8 @@ class Listener:
         )
         since = datetime.fromisoformat(snapshot["since"])
         cutoff = datetime.now(UTC) - timedelta(seconds=30)
-        pending = dict.fromkeys(tuple(item) for item in snapshot["pending"])
-        previous = pending.copy()
+        pending = dict(snapshot["pending"])
+        pending.update(snapshot.get("deferred", {}))
         updated = list(
             self.project.pages(
                 "?scope=all&state=all&order_by=updated_at&sort=asc&updated_after="
@@ -109,55 +109,73 @@ class Listener:
         # A reconnect can remove a closed draft from the open-MR cache first.
         previous_drafts = set(snapshot.get("drafts", [])) - self.state.keys()
         closed_after_draft = set()
-        # Version order determines the review base. Preserve it across restarts.
+        blocked = set()
         for row in updated:
             iid = str(row["iid"])
             if is_draft(row):
                 drafts.add(iid)
+                continue
+            if not self.project.policy.trusted(iid, row["sha"], row):
+                blocked.add(iid)
                 continue
             if iid in drafts or iid in previous_drafts:
                 # The MR may already be closed and absent from refresh().
                 drafts.discard(iid)
                 if row.get("state") in ("closed", "merged"):
                     closed_after_draft.add(iid)
-                if row["sha"]:
-                    pending[iid, row["sha"]] = None
+                pending[iid] = row["sha"]
                 continue
-            earliest = since
-            if ready_at := self.state.get(iid, {}).get("ready_at"):
-                earliest = max(since, datetime.fromisoformat(ready_at))
-            versions = sorted(
-                self.project.pages(f"/{iid}/versions"), key=lambda v: int(v["id"])
-            )
-            for version in versions:
-                if datetime.fromisoformat(version["created_at"]) >= earliest:
-                    pending[iid, version["head_commit_sha"]] = None
-        pending = [
-            (iid, sha)
-            for iid, sha in pending
-            if iid not in drafts and sha and review.needs_work(self.project, iid, sha)
-        ]
+            # refresh() tracks open heads, including newly observed requests.
+            if row.get("state") == "opened":
+                continue
+            if iid in pending or any(
+                version["head_commit_sha"] == row["sha"]
+                and datetime.fromisoformat(version["created_at"]) >= since
+                for version in self.project.pages(f"/{iid}/versions")
+            ):
+                pending[iid] = row["sha"]
+        if updated or drafts:
+            self.refresh("reconcile")
+        # The open-MR refresh may be newer than the updated-since response.
+        for iid, mr in self.state.items():
+            drafts.discard(iid)
+            blocked.discard(iid)
+            if mr.get("draft"):
+                drafts.add(iid)
+            elif mr.get("blocked"):
+                blocked.add(iid)
+            elif iid in pending or mr["sha"] != mr["baseline"]:
+                pending[iid] = mr["sha"]
+        skipped = drafts | blocked
+        for iid in skipped:
+            review.jobs.discard(self.project, iid)
+        candidates = []
+        for iid, sha in pending.items():
+            if iid in skipped or not sha:
+                continue
+            if not review.needs_work(self.project, iid, sha):
+                review.jobs.discard(self.project, iid)
+                continue
+            candidates.append((iid, sha))
+        waiting, deferred = review.jobs.batch(self.project, candidates)
         save(
             path,
             {
                 "since": max(cutoff, since).isoformat(),
-                "pending": pending,
+                "pending": waiting,
+                "deferred": dict(deferred),
                 "drafts": sorted(drafts | closed_after_draft),
             },
         )
-        for iid, sha in pending:
-            if not self.next_sync or (iid, sha) not in previous:
-                review.enqueue(self.project, iid, sha)
-        if updated or drafts:
-            self.refresh("reconcile")
-        if not self.next_sync:
-            for iid, mr in self.state.items():
-                if not mr.get("draft") and mr["sha"] != mr["baseline"]:
-                    review.enqueue(self.project, iid, mr["sha"])
-        review.resume_notes(
-            self.project, {iid for iid, mr in self.state.items() if mr.get("draft")}
+        for iid, sha in waiting:
+            review.enqueue(self.project, iid, sha)
+        review.resume_notes(self.project, skipped)
+        self.log.info(
+            "RECONCILED updated=%d pending=%d deferred=%d",
+            len(updated),
+            len(waiting),
+            len(deferred),
         )
-        self.log.info("RECONCILED updated=%d pending=%d", len(updated), len(pending))
         self.next_sync = time.monotonic() + 300
 
     def subscribe(self, kind, query, iid=None):
@@ -222,30 +240,40 @@ class Listener:
         sha = row["sha"]
         old = mr["sha"]
         was_draft = mr.get("draft", False)
+        was_blocked = mr.pop("blocked", False)
         mr["draft"] = is_draft(row)
         if sha and sha != old:
             self.log.info(
                 "HEAD_CHANGED !%s old=%s sha=%s via=%s", iid, old, sha, source
             )
             mr["sha"] = sha
+            mr["baseline"] = None
         if mr["draft"]:
+            review.jobs.discard(self.project, iid)
             if not was_draft or sha != old:
                 self.log.info("DRAFT_SKIPPED !%s sha=%s", iid, sha)
             return
+        if not self.project.policy.trusted(iid, sha, row):
+            mr["blocked"] = True
+            review.jobs.discard(self.project, iid)
+            if not was_blocked or sha != old:
+                self.log.info("SOURCE_SKIPPED !%s sha=%s", iid, sha)
+            return
         if was_draft:
-            # Overlapping version scans must not replay commits made while drafting.
-            mr["ready_at"] = datetime.now(UTC).isoformat()
-            mr["baseline"] = None
             self.log.info("MR_READY !%s sha=%s", iid, sha)
+        if (
+            was_draft
+            or was_blocked
+            or self.project.policy.fork_approvals.get(iid) == sha
+        ):
+            mr["baseline"] = None
         if not self.project.policy.allows(iid):
             mr["baseline"] = sha
-        elif was_draft and sha:
-            review.enqueue(self.project, iid, sha)
-        elif sha and sha != mr["baseline"]:
-            if self.full_review and source != "reconcile":
-                if sha != old or source == "pipeline":
+        elif sha != mr["baseline"] and source != "reconcile":
+            if self.full_review:
+                if sha != old or was_draft or was_blocked or source == "pipeline":
                     self.next_sync = 0
-            elif sha != old or source in ("connect", "pipeline", "reconcile", "status"):
+            else:
                 review.enqueue(self.project, iid, sha)
 
     def handle(self, frame):
@@ -346,6 +374,14 @@ class Listener:
                 else:
                     # A status-only change need not produce a diff or pipeline event.
                     self.refresh("status")
+                    review.resume_notes(
+                        self.project,
+                        {
+                            iid
+                            for iid, mr in self.state.items()
+                            if mr.get("draft") or mr.get("blocked")
+                        },
+                    )
                     self.next_sync = now + 300
             if (
                 self.authenticated

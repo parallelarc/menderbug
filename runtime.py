@@ -11,6 +11,7 @@ import sys
 import threading
 from pathlib import Path
 
+import admission
 import checks
 import listener
 import projects
@@ -152,7 +153,9 @@ def start():
             project.check()
             print(
                 f"{policy.path} id={project.id} review={policy.review_mrs if policy.auto_review else 'off'} "
-                f"publish={policy.publish or 'off'} checks={policy.key in profiles}"
+                f"publish={policy.publish or 'off'} checks={policy.key in profiles} "
+                f"daily={admission.usage(policy)}/{policy.daily_limit} queue_limit={policy.queue_limit} "
+                f"fork_approvals={len(policy.fork_approvals)}"
             )
         return
     listener.main(policies)
