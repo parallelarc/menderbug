@@ -18,13 +18,21 @@ cleanup() {
 # A shell defers traps while a foreground command is running. An explicit
 # wait lets us stop the Docker client even when only this script gets TERM.
 client=
+pending=
 run_docker() {
+    client=starting
     docker "$@" &
     client=$!
+    if [ -n "$pending" ]; then interrupt "$pending"; fi
     wait "$client"
     client=
 }
 interrupt() {
+    # A trap can run between launching Docker and saving $!.
+    if [ "$client" = starting ]; then
+        pending=$1
+        return
+    fi
     trap '' HUP INT TERM
     if [ -n "$client" ]; then
         # Docker may leave its Buildx plugin waiting on an active build.
