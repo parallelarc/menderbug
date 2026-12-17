@@ -30,7 +30,9 @@ umask 077
 ./bot init
 ```
 
-`doctor` 检查引擎、Compose 配置及启动所需选项。`init` 仅创建缺失的空 `.env` 和 `projects.toml`，权限为 `600`。保留已有文件和设置。权限异常时确认文件归当前用户独占、没有符号链接或其他硬链接，再收紧权限。不要在 Shell 里加载 `.env`。首次安装时以同一普通用户创建私有数据目录，默认是 `state/`、`logs/`、`reports/`，已有安装遵循[原挂载设置](docs/operations.md#本地数据)。
+`doctor` 检查引擎、Compose 配置及启动所需选项。`init` 仅创建缺失的空 `.env` 和 `projects.toml`，权限为 `600`，保留已有文件和设置。不要在 Shell 里加载 `.env`。首次安装时以同一普通用户创建私有数据目录，默认是 `state/`、`logs/`、`reports/`，已有安装遵循[原挂载设置](docs/operations.md#本地数据)。
+
+权限异常时先确认文件归当前用户独占、没有符号链接或其他硬链接，再收紧权限。macOS 还需核对文件和父目录的扩展 ACL。发现额外授权时暂停写入，保留用户原来的 ACL，不要直接清除。
 
 检查 `~/.codex/auth.json` 是否可读，已有 `CODEX_AUTH_FILE` 时检查对应路径。只检查文件属性，不输出或复制内容。缺少登录时，由你发起本机 Codex 登录，请用户只完成交互授权。如果登录文件在其他位置，在 `.env` 中设置 `CODEX_AUTH_FILE` 为该文件的绝对路径。Compose 只读挂载此文件。
 
@@ -54,7 +56,9 @@ umask 077
 ./bot token gitlab 12345 < /private/path/gitlab-token
 ```
 
-命令只新增对应的 `GITHUB_TOKEN_67890` 或 `GITLAB_BOT_TOKEN_12345`，已有同名项时停止。不要把密钥放进聊天、命令参数、日志或 Git。不要打印整个 `.env`、渲染后的 Compose 配置或完整的容器信息。不要自行创建令牌或增加权限。
+命令只新增对应的 `GITHUB_TOKEN_67890` 或 `GITLAB_BOT_TOKEN_12345`，已有同名项时停止。服务读取令牌需要无引号的 `KEY=value` 格式。遇到冒号、`export` 等其他格式，先核对已有配置，不能再追加一个同名变量。
+
+不要把密钥放进聊天、命令参数、日志或 Git。不要打印整个 `.env`、渲染后的 Compose 配置或完整的容器信息。不要自行创建令牌或增加权限。
 
 令牌导入串行执行。若提示锁不可用，等待其他导入结束后重试。只有在确认导入进程已异常退出且留下空锁目录时，才用 `rmdir .env.token.lock` 清理。
 

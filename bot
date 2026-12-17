@@ -25,6 +25,13 @@ private_file() {
     [ -f "$1" ] && [ ! -L "$1" ] || fail "$1 应为普通文件，请核对路径或运行 ./bot init。"
     [ -n "$(find "$1" -prune -type f -user "$(id -un)" -links 1 \( -perm 0600 -o -perm 0400 \) -print)" ] ||
         fail "$1 需归当前用户独占。请核对属主和硬链接，确认后设为 600。"
+    # On macOS a 0600 file may still grant access through an inherited ACL.
+    if [ "$(uname -s)" = Darwin ]; then
+        acl=$(LC_ALL=C /bin/ls -ldne "$1") || fail "无法核对 $1 的 ACL。"
+        if printf '%s\n' "$acl" | grep -Eq ' allow ([^ ]*,)?(read|write|append|writesecurity|chown)(,|$)'; then
+            fail "$1 存在额外的 ACL 授权，请核对文件及其父目录。"
+        fi
+    fi
 }
 
 initialize_file() {
@@ -33,6 +40,7 @@ initialize_file() {
         printf '保留 %s\n' "$1"
     else
         (set -C; : >"$1")
+        private_file "$1"
         printf '已创建 %s\n' "$1"
     fi
 }
@@ -51,8 +59,9 @@ add_token() {
     mkdir .env.token.lock 2>/dev/null || fail "令牌导入锁不可用，请按 INSTALL.md 排查。"
     trap 'rmdir .env.token.lock' EXIT
     trap 'exit 1' HUP INT TERM
-    # Never overwrite a credential or pass its value as a command argument.
-    if LC_ALL=C grep -Eq "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" .env; then
+    # Compose also recognizes colon assignments, key-only lines and a UTF-8 BOM.
+    bom=$(printf '\357\273\277')
+    if LC_ALL=C grep -Eq "^($bom)?[[:space:]]*(export[[:space:]]+)?${key}([[:space:]:=]|$)" .env; then
         fail "${key} 已存在，未覆盖。"
     else
         [ "$?" = 1 ] || fail "无法检查 .env 中的现有设置。"
