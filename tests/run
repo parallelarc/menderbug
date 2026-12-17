@@ -1,7 +1,24 @@
 #!/bin/sh
 set -eu
 CDPATH='' cd -P "$(dirname "$0")/.."
-image=$(docker build --quiet --load --target tests --file docker/Bot.Dockerfile .)
+
+# Concurrent builds can share an image ID. Only remove this run's tag.
+receipt=$(mktemp "${TMPDIR:-/tmp}/review-bot-tests.XXXXXXXXXX")
+image="local/review-bot-tests:${receipt##*.}"
+cleanup() {
+    result=$?
+    if ! docker image rm --no-prune "$image" >/dev/null 2>&1 && [ -s "$receipt" ]; then
+        echo "Could not remove test image $image" >&2
+    fi
+    rm -f "$receipt" || :
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+docker build --quiet --load --target tests --tag "$image" --file docker/Bot.Dockerfile . >"$receipt"
 # Installer tests execute the copied launcher and a fake Docker CLI in /tmp.
-exec docker run --rm --pull never --network none --read-only --tmpfs /tmp:exec,nosuid,nodev,size=64m,mode=1777 \
+docker run --rm --pull never --network none --read-only --tmpfs /tmp:exec,nosuid,nodev,size=64m,mode=1777 \
     --cap-drop ALL --security-opt no-new-privileges "$image"

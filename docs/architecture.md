@@ -46,7 +46,7 @@ flowchart TD
 ./tests/run
 ```
 
-[测试入口](../tests/run)构建独立的 `tests` 镜像，首次构建需要联网获取基础镜像、Git 和 Python 依赖。随后在断网、只读的临时容器中运行 Python 标准库 `unittest`。用例使用临时文件、Git 快照和模拟的平台与模型响应，不挂载本机配置或 Docker 套接字。
+[测试入口](../tests/run)构建独立的 `tests` 镜像，首次构建需要联网获取基础镜像、Git 和 Python 依赖。随后在断网、只读的临时容器中运行 Python 标准库 `unittest`。用例使用临时文件、Git 快照和模拟的平台与模型响应，不挂载本机配置或 Docker 套接字。每次运行结束时只清理自己的容器和镜像标签，保留 Docker 构建缓存。
 
 [GitHub Actions](../.github/workflows/tests.yml) 在 PR 和推送到 `main` 时运行同一命令。它覆盖安装脚本、事件与排队、增量审查和评论发布逻辑。真实平台权限、Codex 登录和 macOS 文件访问控制仍需按[安装指南](../INSTALL.md)验收。要在审查时执行目标仓库的测试，见[增强模式](checks.md)。
 
