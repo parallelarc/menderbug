@@ -1,6 +1,6 @@
 # 仓库配置与审查规则
 
-[返回首页](../README.md) · [GitLab](#gitlab) · [GitHub](#github) · [来源与排队](#来源与排队) · [自动审查与发布](#自动审查与发布)
+[English home](../README.md) · [中文首页](../README.zh-CN.md) · [GitLab](#gitlab) · [GitHub](#github) · [来源与排队](#来源与排队) · [自动审查与发布](#自动审查与发布)
 
 首次接入请让本机 Agent 按[安装指南](../INSTALL.md)完成配置。以下内容供 Agent 和维护者核对配置含义。凭证保存在根目录 `.env`，每个仓库在 `projects.toml` 中使用一个独立的 `[[projects]]` 表。
 
