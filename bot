@@ -26,10 +26,13 @@ private_file() {
     [ -n "$(find "$1" -prune -type f -user "$(id -un)" -links 1 \( -perm 0600 -o -perm 0400 \) -print)" ] ||
         fail "$1 需归当前用户独占。请核对属主和硬链接，确认后设为 600。"
     # On macOS a 0600 file may still grant access through an inherited ACL.
-    if [ "$(uname -s)" = Darwin ]; then
+    platform=$(uname -s) || fail "无法确定系统类型，已停止权限检查。"
+    if [ "$platform" = Darwin ]; then
         acl=$(LC_ALL=C /bin/ls -ldne "$1") || fail "无法核对 $1 的 ACL。"
-        if printf '%s\n' "$acl" | grep -Eq ' allow ([^ ]*,)?(read|write|append|writesecurity|chown)(,|$)'; then
+        if printf '%s\n' "$acl" | LC_ALL=C grep -Eq ' allow ([^ ]*,)?(read|write|append|writesecurity|chown)(,|$)'; then
             fail "$1 存在额外的 ACL 授权，请核对文件及其父目录。"
+        else
+            [ "$?" = 1 ] || fail "无法解析 $1 的 ACL。"
         fi
     fi
 }
