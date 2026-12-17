@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 log = logging.getLogger("review")
-SKILL = Path.home() / ".codex/skills/.system/review-agent/SKILL.md"
+SKILL = Path("/usr/local/share/review-bot/SKILL.md")
 SKILL_REV = "6b5312b8cd19a173a6f71934ff5086ce015c3f94"
 SKILL_SHA256 = "07079efd0dc76f05fade424e5dfb048dce1de2df7626e1a4f56292a4f3f92228"
 EFFORT = "high"

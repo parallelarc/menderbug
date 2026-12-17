@@ -3,6 +3,10 @@ FROM base AS cli
 COPY docker/install_codex.py /tmp/
 RUN --mount=type=cache,id=review-bot-cli,target=/var/cache/review-cli python /tmp/install_codex.py && codex --version
 
+FROM base AS skill
+COPY docker/install_skill.py src/review_bot/review/codex.py /tmp/
+RUN python /tmp/install_skill.py
+
 FROM base AS git
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends git && rm -r /var/lib/apt/lists/*
 WORKDIR /app
@@ -13,7 +17,7 @@ COPY --chmod=0444 docker/prepare.py ./
 ENTRYPOINT ["python", "-B", "/app/prepare.py"]
 
 FROM git AS runtime
-COPY requirements.txt .
+COPY --chmod=0444 requirements.txt .
 RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
 COPY --from=cli /usr/local/bin/codex /usr/local/bin/
 
@@ -30,6 +34,7 @@ FROM runtime AS app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/review USER=review
 # Enforce traversal permissions on the image, independent of host UID mapping.
 RUN install -d -m 0710 -g 65531 "$HOME"
+COPY --from=skill /usr/local/share/review-bot/ /usr/local/share/review-bot/
 COPY src/review_bot/ ./review_bot/
 RUN chmod -R a=rX ./review_bot
 ENTRYPOINT ["python", "-m", "review_bot"]

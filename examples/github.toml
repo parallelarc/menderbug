@@ -1,0 +1,12 @@
+# Replace the path and numeric ID with the GitHub repository values.
+[[projects]]
+provider = "github"
+path = "owner/repo"
+project_id = 67890
+auto_review = true
+review_mrs = "all"
+publish = false
+
+# For publishing, set this to the token owner's login and change publish.
+# github_bot_login = "example-review-bot"
+# webhook = true

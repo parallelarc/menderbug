@@ -19,11 +19,11 @@ docker build --target base -t local/mr-test-base:1 docker
 参照[示例](../examples/checks.toml)，在本机 `checks.toml` 中配置项目键、命令和依赖策略。GitLab 使用 `[12345]`，GitHub 使用 `[github-67890]`。每条命令在新容器内执行。不配置测试的仓库继续静态审查。令 `use_uv_lock = false` 使用基础镜像。需要锁定依赖时设为 `true`，并按下一节准备。
 
 ```sh
-docker compose -f compose.yaml -f compose.checks.yaml run --rm review-bot --check
-docker compose -f compose.yaml -f compose.checks.yaml up -d --wait
+# 先在 .env 中设置 COMPOSE_FILE=compose.yaml:compose.checks.yaml
+./bot up
 ```
 
-输出中的 `checks=True` 表示已配置测试，不代表依赖已齐全或测试已通过。建议在 macOS 的 `.env` 中设置 `COMPOSE_FILE=compose.yaml:compose.checks.yaml`，以后直接使用 `docker compose`。同时启用 Webhook 时在其后追加 `:compose.webhook.yaml`。显式使用 `-f` 时必须列出所有所需文件。切回默认模式只需取消测试叠加文件再重建服务，已有测试镜像和依赖会保留。
+输出中的 `checks=True` 表示已配置测试，不代表依赖已齐全或测试已通过。同时启用 Webhook 时在 `COMPOSE_FILE` 末尾追加 `:compose.webhook.yaml`。显式使用 `-f` 时必须列出所有所需文件。切回默认模式只需取消测试叠加文件再重建服务，已有测试镜像和依赖会保留。
 
 ## 准备可信依赖
 

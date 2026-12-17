@@ -38,11 +38,6 @@ services:
         target: /home/review/.codex/auth.json
         read_only: true
         bind: {create_host_path: false}
-      - type: bind
-        source: ${REVIEW_SKILL_FILE:-${HOME}/.codex/skills/.system/review-agent/SKILL.md}
-        target: /home/review/.codex/skills/.system/review-agent/SKILL.md
-        read_only: true
-        bind: {create_host_path: false}
       - ${BOT_DATA:-./state}:/home/review/Library/Application Support/gitlab-review-bot
       - ${BOT_LOGS:-./logs}:/home/review/Library/Logs/gitlab-review-bot
       - ./reports:/app/reports

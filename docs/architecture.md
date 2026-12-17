@@ -21,7 +21,9 @@ flowchart TD
 
 ## 从哪里开始读
 
-[Compose](../compose.yaml) 通过 [Bot.Dockerfile](../docker/Bot.Dockerfile) 构建运行镜像。镜像把 [src/review_bot/](../src/review_bot/) 复制到 `/app/review_bot/`，以 `python -m review_bot` 启动。容器内挂载路径独立于 Python 源码目录。
+用户的本机 Agent 按[安装指南](../INSTALL.md)识别仓库、配置和验收服务。根目录的 [bot](../bot) 提供环境诊断、私有配置初始化、标准输入令牌导入和 Compose 操作。检查使用一次性容器，成功后 `up` 才重建常驻容器。后续审查在容器内自动执行，安装 Agent 可以退出。
+
+[Compose](../compose.yaml) 通过 [Bot.Dockerfile](../docker/Bot.Dockerfile) 构建运行镜像。构建阶段由 [install_skill.py](../docker/install_skill.py) 读取审查模块固定的版本和摘要，下载并校验官方技能。镜像把 [src/review_bot/](../src/review_bot/) 复制到 `/app/review_bot/`，以 `python -m review_bot` 启动。容器内挂载路径独立于 Python 源码目录。
 
 | 要了解的行为 | 源码入口 |
 | --- | --- |
