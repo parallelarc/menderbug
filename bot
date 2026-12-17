@@ -47,13 +47,18 @@ add_token() {
     case "$2" in ''|0*|*[!0-9]*) fail "项目编号必须是正整数。" ;; esac
     private_file .env
     key=${prefix}_$2
+    # Keep the duplicate check and append together across concurrent agents.
+    mkdir .env.token.lock 2>/dev/null || fail "令牌导入锁不可用，请按 INSTALL.md 排查。"
+    trap 'rmdir .env.token.lock' EXIT
+    trap 'exit 1' HUP INT TERM
     # Never overwrite a credential or pass its value as a command argument.
     if LC_ALL=C grep -Eq "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" .env; then
         fail "${key} 已存在，未覆盖。"
     else
         [ "$?" = 1 ] || fail "无法检查 .env 中的现有设置。"
     fi
-    LC_ALL=C awk -v key="$key" '
+    # macOS awk can truncate a record at a NUL and accept just the prefix.
+    LC_ALL=C tr '\000' '?' | LC_ALL=C awk -v key="$key" '
         NR == 1 { token = $0 }
         END {
             if (NR != 1 || length(token) < 16 || length(token) > 512 || token ~ /[^A-Za-z0-9_.-]/) exit 1
