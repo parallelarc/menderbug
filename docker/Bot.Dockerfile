@@ -16,9 +16,20 @@ RUN pip install --disable-pip-version-check --no-cache-dir 'packaging>=24'
 COPY --chmod=0444 docker/prepare.py ./
 ENTRYPOINT ["python", "-B", "/app/prepare.py"]
 
-FROM git AS runtime
+FROM git AS dependencies
 COPY --chmod=0444 requirements.txt .
 RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
+
+FROM dependencies AS tests
+COPY src/review_bot/ ./review_bot/
+COPY tests/test_*.py ./tests/
+COPY examples/projects.toml examples/github.toml ./examples/
+COPY bot ./
+RUN chmod -R a=rX ./bot ./review_bot ./tests ./examples
+USER 65534:65534
+CMD ["python", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+FROM dependencies AS runtime
 COPY --from=cli /usr/local/bin/codex /usr/local/bin/
 
 FROM base AS engine

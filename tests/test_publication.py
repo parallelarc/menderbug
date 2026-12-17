@@ -1,0 +1,182 @@
+"""Provider writes are simulated. The outbox, read-back checks and markers are real."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from review_bot.github.publisher import GitHubPublisher
+from review_bot.gitlab import publisher as gitlab
+from review_bot.projects import Failure, Policy
+from review_bot.publication import delivery, notes
+
+BASE, HEAD = "a" * 40, "b" * 40
+ACCOUNT = {"id": 42}
+
+
+class Publication(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(delivery, "REPORTS", root))
+        policy = Policy(
+            "team/demo",
+            7,
+            provider="github",
+            github_bot_login="reviewer",
+            auto_review=True,
+            review_mrs="all",
+            publish="all",
+        )
+        self.project = Mock(id=policy.key, policy=policy)
+        self.project.identity.return_value = ACCOUNT
+        self.project.pages.return_value = []
+        self.project.pull.return_value = {
+            "state": "open",
+            "number": 1,
+            "draft": False,
+            "head": {"sha": HEAD, "repo": {"id": 7}},
+            "base": {"sha": BASE, "repo": {"id": 7}},
+        }
+        self.path = root / policy.key / "mr-1" / f"{HEAD}.md"
+        self.report = notes.Report(HEAD, 2, BASE, "增量", 1, "未配置测试", [])
+        self.enterContext(patch.object(notes, "reports", return_value=[self.report]))
+        self.plan = notes.Plan(self.project, 1, HEAD, self.path)
+
+    def publish(self):
+        return delivery.publish(self.project, 1, HEAD, self.path)
+
+    def test_readback_failure_retries_without_posting_a_second_summary(self):
+        summary = self.plan.summary()
+        self.assertNotIn("codex", summary.lower())
+        saved = {"id": 8, "user": ACCOUNT, "body": summary}
+        self.project.api.side_effect = [saved, dict(saved, body="unexpected")]
+        with self.assertRaisesRegex(Failure, "published_note_mismatch"):
+            self.publish()
+        self.assertTrue(self.path.with_suffix(".pending.md").is_file())
+        self.assertFalse(self.path.with_suffix(".sent.md").exists())
+
+        self.project.pages.side_effect = [[saved], []]
+        self.project.api.side_effect = [saved]
+        self.assertTrue(self.publish().endswith("#issuecomment-8"))
+        self.assertTrue(self.path.with_suffix(".sent.md").is_file())
+        self.assertFalse(self.path.with_suffix(".pending.md").exists())
+        self.publish()
+        writes = [c.args for c in self.project.api.call_args_list if len(c.args) > 1]
+        self.assertEqual(writes, [("/issues/1/comments", {"body": summary}, "POST")])
+
+    def test_update_only_the_matching_summary_owned_by_this_account(self):
+        old = {"id": 8, "user": ACCOUNT, "body": "previous\n" + self.plan.marker}
+        self.project.pages.side_effect = [
+            [dict(old, id=9, user={"id": 99}), dict(old, id=10, body="unrelated"), old],
+            [],
+        ]
+        self.project.api.side_effect = [{}, dict(old, body=self.plan.summary())]
+        self.publish()
+        self.assertEqual(
+            self.project.api.call_args_list[0].args,
+            ("/issues/comments/8", {"body": self.plan.summary()}, "PATCH"),
+        )
+
+    def test_draft_stays_pending_and_obsolete_revision_becomes_stale(self):
+        pr = self.project.pull.return_value
+        pr["draft"] = True
+        self.publish()
+        self.assertTrue(self.path.with_suffix(".pending.md").is_file())
+        pr["draft"] = False
+        pr["head"]["sha"] = "c" * 40
+        self.publish()
+        self.assertTrue(self.path.with_suffix(".stale.md").is_file())
+        self.project.api.assert_not_called()
+
+    def test_fixed_issue_edits_root_with_evidence_before_resolving(self):
+        fixed = notes.Finding(
+            "P2",
+            "V1-1",
+            "Guard",
+            "已修复",
+            "parse.py",
+            2,
+            False,
+            "Empty input returns.",
+            HEAD,
+            BASE,
+        )
+        self.report.changes.append(fixed)
+        plan = notes.Plan(self.project, 1, HEAD, self.path)
+        note = {
+            "id": 5,
+            "node_id": "root",
+            "user": ACCOUNT,
+            "body": "original\n" + plan.thread_marker(fixed),
+        }
+        self.project.pages.side_effect = [[], [note]]
+        publisher = GitHubPublisher(plan)
+        publisher.thread = Mock(return_value={"id": "thread", "isResolved": False})
+
+        def api(path, data=None, method=None):
+            self.assertEqual(path, "/pulls/comments/5")
+            if data:
+                self.assertEqual(method, "PATCH")
+                note.update(data)
+            return note
+
+        self.project.api.side_effect = api
+        self.project.graphql.return_value = {
+            "resolveReviewThread": {"thread": {"id": "thread", "isResolved": True}}
+        }
+        self.assertTrue(publisher.update(fixed, publisher.threads[fixed.key]))
+        self.assertTrue(note["body"].startswith("original"))
+        self.assertIn(HEAD, note["body"])
+        self.assertIn(fixed.detail, note["body"])
+        calls = [
+            name
+            for name, _, _ in self.project.method_calls
+            if name in ("api", "graphql")
+        ]
+        self.assertEqual(calls, ["api", "api", "graphql"])
+        self.assertIn("resolveReviewThread", self.project.graphql.call_args.args[0])
+
+    def test_publish_lock_does_not_evict_a_concurrent_writer(self):
+        with (
+            delivery.publication_lock(self.path.parent),
+            patch.object(delivery.time, "monotonic", side_effect=[0, 181]),
+        ):
+            with self.assertRaisesRegex(Failure, "publication_busy"):
+                self.publish()
+            self.assertTrue((self.path.parent / ".publishing").is_dir())
+        self.assertFalse((self.path.parent / ".publishing").exists())
+
+
+class GitLabWrites(unittest.TestCase):
+    def test_recheck_draft_ownership_and_revision_after_reading_discussions(self):
+        policy = Policy(
+            "team/demo", 7, auto_review=True, review_mrs="all", publish="all"
+        )
+        project = Mock(id=7, policy=policy)
+        plan = Mock(project=project, iid="1", sha=HEAD)
+        mr = {
+            "iid": 1,
+            "draft": False,
+            "state": "opened",
+            "sha": HEAD,
+            "source_project_id": 7,
+            "target_project_id": 7,
+            "diff_refs": {"head_sha": HEAD, "base_sha": BASE, "start_sha": BASE},
+        }
+        for change, expected in (
+            ({"draft": True}, "draft_mr"),
+            ({"source_project_id": 8}, "untrusted_source"),
+            ({"sha": "c" * 40}, "stale_or_closed_mr"),
+        ):
+            with (
+                self.subTest(change=change),
+                patch.object(gitlab, "identity", return_value=(ACCOUNT, "stub")),
+                patch.object(
+                    gitlab, "gitlab", side_effect=[mr, [], mr | change]
+                ) as api,
+            ):
+                publisher = gitlab.GitLabPublisher(plan)
+                with self.assertRaisesRegex(Failure, expected):
+                    publisher.write("/notes", {"body": "summary"})
+                paths = [c.args[0] for c in api.call_args_list]
+                self.assertNotIn(publisher.base + "/notes", paths)
