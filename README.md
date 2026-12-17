@@ -46,6 +46,7 @@ Agent 会检查 Docker 和 Codex 登录、查询仓库编号，并验证每个�
 | [examples/](examples/) | 环境变量、项目和测试配置模板 |
 | [docs/](docs/) | 配置、部署、维护与源码导览 |
 | [src/review_bot/](src/review_bot/) | 容器入口、平台接入、自动审查与评论发布 |
+| [tests/](tests/) | Review Bot 自身的[回归测试](docs/architecture.md#项目回归测试) |
 | [docker/](docker/) | 常驻镜像、临时测试镜像与依赖准备工具 |
 
 已有安装保留原来的配置和数据目录，升级步骤见[运维指南](docs/operations.md#更新服务)。

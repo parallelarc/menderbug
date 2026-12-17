@@ -38,6 +38,18 @@ flowchart TD
 
 两个平台各自处理身份、字段和远端写入。修改共用的审查规则时，检查两种平台的行为。修改发布逻辑时，使用模拟接口覆盖重复事件、写入中断、提交变化和讨论状态变化。
 
+## 项目回归测试
+
+在已启动 Docker 的机器上，从仓库根目录运行以下命令。无需安装服务、配置仓库或登录 Codex。
+
+```sh
+./tests/run
+```
+
+[测试入口](../tests/run)构建独立的 `tests` 镜像，首次构建需要联网获取基础镜像、Git 和 Python 依赖。随后在断网、只读的临时容器中运行 Python 标准库 `unittest`。用例使用临时文件、Git 快照和模拟的平台与模型响应，不挂载本机配置或 Docker 套接字。每次运行结束时只清理自己的容器和镜像标签，保留 Docker 构建缓存。
+
+[GitHub Actions](../.github/workflows/tests.yml) 在 PR 和推送到 `main` 时运行同一命令。它覆盖安装脚本、事件与排队、增量审查和评论发布逻辑。真实平台权限、Codex 登录和 macOS 文件访问控制仍需按[安装指南](../INSTALL.md)验收。要在审查时执行目标仓库的测试，见[增强模式](checks.md)。
+
 ## 部署文件
 
 - 根目录保留默认 Compose 文件和可选的[测试](../compose.checks.yaml)、[Webhook](../compose.webhook.yaml) 叠加文件。示例统一放在 [examples/](../examples/)。

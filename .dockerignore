@@ -1,5 +1,9 @@
 **
 !requirements.txt
+!bot
+!tests/test_*.py
+!examples/projects.toml
+!examples/github.toml
 !src/review_bot/**/*.py
 !docker/Bot.Dockerfile
 !docker/Deps.Dockerfile
