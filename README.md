@@ -1,52 +1,60 @@
 # Review Bot
 
-为 Mac mini 设计的自托管代码审查助手。一个 Docker 容器持续监听 GitHub PR 和 GitLab MR，在请求就绪或推送新提交时调用 Codex。默认只保存本地报告。
+**中文** · [English](README.en.md)　|　[审查示例](docs/review-example.md) · [安装指南](INSTALL.md) · [安全说明](SECURITY.md)
+
+Review Bot 是为 Mac mini 设计的个人自托管代码审查助手。把仓库链接交给你的编程 Agent，它负责安装和验收。之后，一个 Docker 容器就能持续监听多个 GitHub.com 和 GitLab 仓库，在 PR 或 MR 就绪、追加提交时调用 Codex 审查。
+
+**默认只保存本地报告**，不执行目标仓库的代码，也不发布评论。你可以保留原来的 CI，无需开放入站端口。
 
 ## 让你的 Agent 安装
 
-把下面这段话发给能操作这台 Mac 的编程 Agent，附上要监听的 GitHub 或 GitLab 仓库链接。可以一次给多个链接。
+把下面这段话发给能操作这台 Mac 的 Agent，附上要监听的仓库链接。服务仅通过 Docker Compose 部署，需要可用的 Codex 登录。公开的 GitHub 仓库可匿名读取，私有 GitHub 仓库和 GitLab 项目需要[配置访问令牌](docs/configuration.md)。
 
 ```text
-请在这台 Mac 上安装 Review Bot，项目地址是 https://github.com/parallelarc/review-bot
-按仓库根目录的 INSTALL.md 完成配置、启动和验收。监听我提供的仓库，缺少链接时问我。
-只保存本地报告，跳过草稿。需要登录或授权时提醒我，不要在聊天中索要密钥。
-完成后告诉我哪些仓库已就绪、报告存在哪里。
+请在这台 Mac 上安装 https://github.com/parallelarc/review-bot
+按仓库根目录的 INSTALL.md 完成配置、启动和验收。
+只接入我提供的仓库，缺少链接时问我。已有配置和数据请保留。
+新仓库跳过草稿，只做静态审查，报告保存在本地，不发布评论。
+需要登录或授权时提醒我，不要在聊天中索要密钥。
+完成后告诉我哪些仓库已就绪，以及到哪里查看报告。
 ```
 
-Agent 会检查 Docker 和 Codex 登录、查询仓库编号，并验证每个仓库的监听状态。安装完成后，Agent 可以退出，Docker 容器会继续监听。首次接入时，已有请求用作基线。后续符合条件的 PR、MR 或追加提交会触发审查。
+**数据会发往哪里？** 监听器、Git 缓存和报告保存在你的 Mac 上。审查时，Codex 会收到差异、选中的代码和文档、历史问题摘要，以及已配置的测试结果。请只接入允许这样处理的仓库。
 
-**数据与权限**　审查会把差异、选中的代码和文档、历史问题摘要及测试结果发送给 Codex。请只接入允许这样处理的仓库。令牌通过本机安全输入或指定的文件提供。默认不开入站端口、不执行目标仓库代码、不发布评论。
-
-[Agent 安装指南](INSTALL.md) · [仓库配置](docs/configuration.md) · [可选测试](docs/checks.md) · [升级与排查](docs/operations.md) · [源码导览](docs/architecture.md)
+安装完成后可以关闭 Agent。让 Mac 保持唤醒、联网并运行 Docker。首次同步会把已有请求记为基线。接入后，在同仓库分支上新建一个非草稿请求，或给已有的非草稿请求推送新提交。审查完成后，到安装目录的 `reports/` 下查看中文 Markdown 报告。
 
 ## 审查流程
 
-- **发现变更**　跳过草稿。默认只审查同仓库分支，外部 Fork 需要[按提交授权](docs/configuration.md#来源与排队)。
-- **自动审查**　首次全量审查，后续结合历史意见审查增量。排队时只保留同一请求的最新提交。
-- **跟踪问题**　启用[自动发布](docs/configuration.md#自动审查与发布)后，更新同一条汇总评论，在代码行讨论具体问题。确认修复后将提交与依据写回原评论，自动解决讨论。
+| 发生了什么 | Review Bot 如何处理 |
+| --- | --- |
+| 新建 PR 或 MR | 默认只审查同仓库分支。草稿转为就绪后审查最新版本。Fork 需要[按提交授权](docs/configuration.md#来源与排队)。 |
+| 首次审查 | 从合并基准开始，结合仓库的 `AGENTS.md`、相关代码和说明卡审查完整差异。 |
+| 追加提交 | 对照上次审查的提交和历史问题，只审查增量。合并基准改变时重新全量审查。排队时只保留最新提交。 |
+| 确认修复 | 启用评论后，在原行内评论中写入修复提交和依据，权限允许时自动解决讨论。 |
 
-| 运行模式 | 默认静态审查 | 增强模式 |
-| --- | --- | --- |
-| 部署 | [compose.yaml](compose.yaml) | 再叠加 [compose.checks.yaml](compose.checks.yaml) |
-| 审查、历史、行内评论 | 支持 | 支持 |
-| 执行仓库代码 | 不执行 | 仅针对已配置的仓库启动临时测试容器 |
-| Docker CLI、引擎套接字 | 无 | 有，仅测试调度进程需要引擎权限 |
-| 入站端口 | 默认无 | 默认无 |
+GitLab 使用出站 WebSocket 订阅和定期同步。GitHub 默认每五分钟同步一次，也可配置 [Webhook](docs/configuration.md#可选的-github-webhook)。审查使用 [OpenAI Codex 的 review-agent 技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)和 `high` 推理档位。
 
-服务在容器内使用 [OpenAI review-agent 官方技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)和 `high` 推理档位。审查器使用只读沙箱，关闭 Shell、插件和联网搜索。仓库令牌不会传给 Codex 子进程。
+## 审查意见长什么样
+
+下面是虚构的行内评论节选。启用[自动发布](docs/configuration.md#自动审查与发布)后，每个请求保留一条汇总评论，能定位到差异行的问题会单独开讨论。
+
+> **[P2] 空列表会触发除零错误**
+>
+> 传入空列表时，分母为零，调用方拿不到约定的 `None`。
+>
+> **建议**　在计算平均值前先处理空列表。
+
+[查看首次报告、汇总评论和修复后的原讨论](docs/review-example.md)
 
 ## 后续维护
 
-也可以让 Agent 维护服务。例如「再接入这个仓库，保留原来的设置」或「等当前审查结束，更新到主分支最新版本并验证所有仓库」。要开启自动评论，请说明目标仓库和发布账号。
+可以直接告诉 Agent「再接入这个仓库，保留其他设置」或「等当前审查完成，更新到主分支并验证所有仓库」。自动发布和执行测试可以分别开启。开启评论时，请指定仓库和发布账号。
 
-## 仓库导航
+- [仓库与权限](docs/configuration.md) · [升级与排查](docs/operations.md)
+- [可选的容器测试](docs/checks.md)会执行目标代码，测试调度进程需要 Docker 引擎权限。仅对可信仓库启用。
 
-| 目录 | 内容 |
-| --- | --- |
-| [examples/](examples/) | 环境变量、项目和测试配置模板 |
-| [docs/](docs/) | 配置、部署、维护与源码导览 |
-| [src/review_bot/](src/review_bot/) | 容器入口、平台接入、自动审查与评论发布 |
-| [tests/](tests/) | Review Bot 自身的[回归测试](docs/architecture.md#项目回归测试) |
-| [docker/](docker/) | 常驻镜像、临时测试镜像与依赖准备工具 |
+## 参与开发
 
-已有安装保留原来的配置和数据目录，升级步骤见[运维指南](docs/operations.md#更新服务)。
+[贡献指南](CONTRIBUTING.md) · [源码导览](docs/architecture.md) · [配置示例](examples/) · [回归测试](docs/architecture.md#项目回归测试) · [报告安全问题](SECURITY.md)
+
+Review Bot 采用 [MIT 许可证](LICENSE)。
