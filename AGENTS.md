@@ -1,12 +1,16 @@
 # Review Bot 工程约定
 
+## 安装与维护任务
+
+当用户要求安装、接入仓库、升级或排查本机服务时，先读根目录的 [INSTALL.md](INSTALL.md)，按用户授权直接操作并验证结果。用户提供仓库链接，Agent 负责识别编号、配置和验收。只在缺少必要信息、登录或权限时请求用户介入。代码开发、阅读和审查任务不触发安装。
+
 ## 产品范围
 
 为 Mac mini 上的个人开发者提供常驻的自动代码审查。仅支持 Docker Compose 部署，默认单容器、出站连接和静态审查。保持启动步骤简短，不引入额外常驻基础设施。服务只从配置的 GitLab 或 GitHub 事件与补查队列接收任务。`--check` 仅做诊断。
 
 ## 目录约定
 
-[源码导览](docs/architecture.md) 标明各模块的职责。Python 源码放在 `src/review_bot/`，平台专属逻辑归入 `github/` 或 `gitlab/`，共用审查和发布逻辑分别归入 `review/` 和 `publication/`。容器构建文件放在 `docker/`，部署示例放在 `examples/`。根目录的 [bot](bot) 只初始化配置并调用 Compose，不加载凭证、不在宿主机运行审查。保持 Compose 命令、配置和数据路径稳定。
+[源码导览](docs/architecture.md) 标明各模块的职责。Python 源码放在 `src/review_bot/`，平台专属逻辑归入 `github/` 或 `gitlab/`，共用审查和发布逻辑分别归入 `review/` 和 `publication/`。容器构建文件放在 `docker/`，部署示例放在 `examples/`。根目录的 [bot](bot) 为安装 Agent 准备本机配置并调用 Compose。令牌只从标准输入导入，不执行 `.env`，不在宿主机运行审查。保持 Compose 命令、配置和数据路径稳定。
 
 ## 权限与数据
 

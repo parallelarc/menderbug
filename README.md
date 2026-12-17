@@ -2,7 +2,22 @@
 
 为 Mac mini 设计的自托管代码审查助手。一个 Docker 容器持续监听 GitHub PR 和 GitLab MR，在请求就绪或推送新提交时调用 Codex。默认只保存本地报告。
 
-[快速开始](#快速开始) · [仓库配置](docs/configuration.md) · [可选测试](docs/checks.md) · [升级与排查](docs/operations.md) · [源码导览](docs/architecture.md)
+## 让你的 Agent 安装
+
+把下面这段话发给能操作这台 Mac 的编程 Agent，附上要监听的 GitHub 或 GitLab 仓库链接。可以一次给多个链接。
+
+```text
+请在这台 Mac 上安装 Review Bot，项目地址是 https://github.com/parallelarc/review-bot
+按仓库根目录的 INSTALL.md 完成配置、启动和验收。监听我提供的仓库，缺少链接时问我。
+只保存本地报告，跳过草稿。需要登录或授权时提醒我，不要在聊天中索要密钥。
+完成后告诉我哪些仓库已就绪、报告存在哪里。
+```
+
+Agent 会检查 Docker 和 Codex 登录、查询仓库编号，并验证每个仓库的监听状态。安装完成后，Agent 可以退出，Docker 容器会继续监听。首次接入时，已有请求用作基线。后续符合条件的 PR、MR 或追加提交会触发审查。
+
+**数据与权限**　审查会把差异、选中的代码和文档、历史问题摘要及测试结果发送给 Codex。请只接入允许这样处理的仓库。令牌通过本机安全输入或指定的文件提供。默认不开入站端口、不执行目标仓库代码、不发布评论。
+
+[Agent 安装指南](INSTALL.md) · [仓库配置](docs/configuration.md) · [可选测试](docs/checks.md) · [升级与排查](docs/operations.md) · [源码导览](docs/architecture.md)
 
 ## 审查流程
 
@@ -18,36 +33,11 @@
 | Docker CLI、引擎套接字 | 无 | 有，仅测试调度进程需要引擎权限 |
 | 入站端口 | 默认无 | 默认无 |
 
-**数据边界**　凭证、仓库快照、报告和日志保存在本机。审查时，差异、选中的源码和文档、历史问题摘要及测试结果会发送到模型服务。请确认仓库允许这种处理方式。审查器使用只读沙箱，关闭 Shell、插件和联网搜索，不把仓库令牌传给 Codex 子进程。避免把秘密写入源码和测试输出。启用自动发布后，选定的意见还会发到对应平台。
+服务在容器内使用 [OpenAI review-agent 官方技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)和 `high` 推理档位。审查器使用只读沙箱，关闭 Shell、插件和联网搜索。仓库令牌不会传给 Codex 子进程。
 
-## 快速开始
+## 后续维护
 
-准备好能运行 Linux 容器的 Docker 和支持 `--wait` 的 Compose V2 或更高版本，以及已登录的 Codex 文件 `~/.codex/auth.json`。支持 ARM64 和 AMD64，宿主机无需安装 Python。以下命令在仓库根目录执行。
-
-### 1. 选择平台
-
-```sh
-./bot init github
-```
-
-接入 GitLab 时改用 `./bot init gitlab`。`init` 只创建缺少的文件，权限为 `600`。重复执行会保留现有内容。接入多个平台时，在同一份配置中[追加仓库](docs/configuration.md)。
-
-### 2. 填写仓库信息
-
-- 在 `projects.toml` 替换仓库路径和数字 `project_id`。首次使用保留 `publish = false`，只生成本地报告。
-- 在 `.env` 按需填写[GitHub 令牌](docs/configuration.md#github)或 [GitLab 主机和项目令牌](docs/configuration.md#gitlab)，令牌变量名末尾的编号须与仓库一致。公开 GitHub 仓库可匿名读取。登录文件在其他位置时设置 `CODEX_AUTH_FILE` 为绝对路径。
-
-### 3. 启动
-
-```sh
-./bot up
-```
-
-首次构建会下载并校验固定版本的 [OpenAI review-agent 官方技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)。容器只读挂载登录文件，审查使用 `high` 推理档位。启动前自动检查配置、登录和各仓库连接，随后等待容器健康。只做检查可用 `./bot check`。
-
-用 `./bot status` 查看健康状态。运行 `docker compose logs -f --tail 50 review-bot`，每个仓库应出现一条 `READY`。首次连接默认把已有请求作为基线。此后创建非草稿请求、将草稿转为就绪或推送新提交，查看 `REVIEW_START`、`REVIEW_DONE` 和 `reports/` 下的报告。
-
-退出日志查看不会停止服务。停止服务使用 `docker compose down`。
+也可以让 Agent 维护服务。例如「再接入这个仓库，保留原来的设置」或「等当前审查结束，更新到主分支最新版本并验证所有仓库」。要开启自动评论，请说明目标仓库和发布账号。
 
 ## 仓库导航
 

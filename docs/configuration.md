@@ -2,11 +2,11 @@
 
 [返回首页](../README.md) · [GitLab](#gitlab) · [GitHub](#github) · [来源与排队](#来源与排队) · [自动审查与发布](#自动审查与发布)
 
-在仓库根目录编辑 `.env` 和 `projects.toml`。凭证写入 `.env`，每个仓库在 `projects.toml` 中使用一个独立的 `[[projects]]` 表。只保留需要的项目。下文的命令均在仓库根目录执行。
+首次接入请让本机 Agent 按[安装指南](../INSTALL.md)完成配置。以下内容供 Agent 和维护者核对配置含义。凭证保存在根目录 `.env`，每个仓库在 `projects.toml` 中使用一个独立的 `[[projects]]` 表。
 
 - [环境变量示例](../examples/env.example) 展示令牌名称和可选的挂载路径。
-- 运行 `./bot init gitlab` 或 `./bot init github` 生成初始配置。追加项目时，将[GitLab 模板](../examples/projects.toml)或 [GitHub 模板](../examples/github.toml)中的项目表复制到已有的 `projects.toml` 末尾，修改路径与编号。两者可同时使用。
-- 使用普通用户管理配置，执行 `chmod 600 .env projects.toml` 限制读取权限。不要在 Shell 中加载 `.env`。
+- [GitLab 模板](../examples/projects.toml)与 [GitHub 模板](../examples/github.toml)可以同时使用。每个实例对应一个 GitLab 主机。追加仓库时保留已配置的项目。
+- 由同一普通用户管理两个配置文件，权限为 `600`，只读文件也可保留 `400`。不要在 Shell 中加载 `.env`。
 - 已运行的服务需要在当前任务完成后[重建容器](operations.md#更新服务)才能加载新配置。
 
 ## GitLab

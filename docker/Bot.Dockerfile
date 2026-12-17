@@ -17,7 +17,7 @@ COPY --chmod=0444 docker/prepare.py ./
 ENTRYPOINT ["python", "-B", "/app/prepare.py"]
 
 FROM git AS runtime
-COPY requirements.txt .
+COPY --chmod=0444 requirements.txt .
 RUN pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
 COPY --from=cli /usr/local/bin/codex /usr/local/bin/
 

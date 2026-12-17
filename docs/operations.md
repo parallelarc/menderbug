@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [本地数据](#本地数据) · [更新服务](#更新服务) · [运行状态与故障排查](#运行状态与故障排查)
 
-下文的命令均在仓库根目录执行。
+可直接让 Agent 检查或更新已有服务。以下命令供 Agent 和维护者在原部署目录执行。首次部署参见[安装指南](../INSTALL.md)。
 
 ## 本地数据
 
@@ -35,13 +35,15 @@ git pull --ff-only
 
 ```sh
 ./bot status
-docker compose logs --tail 50 review-bot
+./bot doctor
 ./bot check
 ```
 
+- `./bot status` 只有在容器健康时才返回成功。按[验收步骤](../INSTALL.md#验收)逐个核对仓库。排错时只提取相关状态和错误类型，避免把完整日志或配置送入聊天。
+- `./bot doctor` 在构建前检查 Docker 和 Compose 功能。使用支持 `run --pull`、`up --pull`、`up --wait` 和 `up --wait-timeout` 的 Compose。遇到选项不支持时先升级 Compose。
 - `./bot check` 构建镜像并检查目录权限、仓库身份和请求读取。开启审查时还会校验技能和本地 Codex 登录状态。检查不会启动监听、调用模型、执行测试或发布评论。模型可用性、测试结果和写入权限需看实际任务日志。
 - 如果构建技能失败，检查 Docker 构建环境能否访问 `raw.githubusercontent.com`，不要跳过摘要校验。若登录文件缺失或不可读，确认 `CODEX_AUTH_FILE` 指向已登录的文件，默认路径是 `~/.codex/auth.json`。模型代理使用 `CODEX_HTTPS_PROXY`。
-- 若仓库检查失败，核对项目路径、数字编号、令牌变量后缀和账号权限。确保 `.env` 与 `projects.toml` 属主相同，并执行 `chmod 600 .env projects.toml`。不要分享令牌或完整配置。容器健康检查反映各仓库订阅和最近同步状态。报告保留在本机，定期检查磁盘空间。
+- 若仓库检查失败，核对项目路径、数字编号、令牌变量后缀和账号权限。确认 `.env` 与 `projects.toml` 归当前用户独占且无链接，必要时执行 `chmod 600 .env projects.toml`。容器健康检查反映各仓库订阅和最近同步状态。报告保留在本机，定期检查磁盘空间。
 - `publication_busy` 表示等待同一请求的发布锁超过 180 秒。异常退出可能留下 `.publishing`。停止服务，确认无发布任务后，仅用 `rmdir` 移除该请求目录下的空锁，再重启并核对评论。
 - 常驻容器上限为 1 CPU、1 GiB 内存。每个临时测试容器上限为 3 CPU、4 GiB 内存。建议在 Mac mini 上开启 Docker 运行环境的登录自启。运行环境启动后，服务按 `unless-stopped` 策略恢复。手动停掉或删除的容器需重新执行 `./bot up`。单纯显示 `unhealthy` 不会自动重启。
 
