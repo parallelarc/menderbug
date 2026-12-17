@@ -1,6 +1,12 @@
 <h1 align="center">Review Bot</h1>
 
 <p align="center">
+  <a href="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml"><img src="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml/badge.svg?branch=main" alt="主分支测试"></a>
+  <a href="INSTALL.md"><img src="https://img.shields.io/badge/Compose-1769aa?logo=docker&amp;logoColor=white" alt="Docker Compose"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-586575" alt="MIT 许可证"></a>
+</p>
+
+<p align="center">
   <strong>让 Codex 自动审查 GitHub PR 和 GitLab MR</strong><br>
   在 Mac mini 上用一个 Docker 容器监听多个仓库，无需修改 CI。
 </p>

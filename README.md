@@ -1,6 +1,12 @@
 <h1 align="center">Review Bot</h1>
 
 <p align="center">
+  <a href="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml"><img src="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests on main"></a>
+  <a href="INSTALL.md"><img src="https://img.shields.io/badge/Compose-1769aa?logo=docker&amp;logoColor=white" alt="Docker Compose"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-586575" alt="MIT License"></a>
+</p>
+
+<p align="center">
   <strong>Self-hosted Codex reviews for GitHub and GitLab</strong><br>
   One Docker container on your Mac mini watches your repositories. No CI changes required.
 </p>
