@@ -1,60 +1,105 @@
-# Review Bot
+<h1 align="center">Review Bot</h1>
 
-[English](README.md) · **简体中文**　|　[审查示例](docs/review-example.md) · [安装指南](INSTALL.md) · [安全说明](SECURITY.md)
+<p align="center">
+  <a href="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml"><img src="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml/badge.svg?branch=main" alt="主分支测试"></a>
+  <a href="INSTALL.md"><img src="https://img.shields.io/badge/Compose-1769aa?logo=docker&amp;logoColor=white" alt="Docker Compose"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-586575" alt="MIT 许可证"></a>
+</p>
 
-Review Bot 是为 Mac mini 设计的个人自托管代码审查助手。把仓库链接交给你的编程 Agent，它负责安装和验收。之后，一个 Docker 容器就能持续监听多个 GitHub.com 和 GitLab 仓库，在 PR 或 MR 就绪、追加提交时调用 Codex 审查。
+<p align="center">
+  <strong>让 Codex 自动审查 GitHub PR 和 GitLab MR</strong><br>
+  在 Mac mini 上用一个 Docker 容器监听多个仓库，无需修改 CI。
+</p>
 
-**默认只保存本地报告**，不执行目标仓库的代码，也不发布评论。你可以保留原来的 CI，无需开放入站端口。
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+  &nbsp; | &nbsp;
+  <a href="#快速开始">快速开始</a> · <a href="docs/review-example.md">完整示例</a>
+</p>
 
-## 让你的 Agent 安装
+## 从发现问题到验证修复
 
-把下面这段话发给能操作这台 Mac 的 Agent，附上要监听的仓库链接。服务仅通过 Docker Compose 部署，需要可用的 Codex 登录。公开的 GitHub 仓库可匿名读取，私有 GitHub 仓库和 GitLab 项目需要[配置访问令牌](docs/configuration.md)。
+Codex 首次审查完整差异，后续推送时检查增量。在这个[示例 PR](docs/review-example.md) 中，作者推送新提交后，Codex 对照原问题验证了修复。
+
+> **P2 · 空列表会触发除零错误** · [`stats.py:3`](docs/review-example.md#首次提交)
+>
+> `average([])` 应当返回 `None`，实际却抛出 `ZeroDivisionError`。
+>
+> ```diff
+> +    if not values:
+> +        return None
+>      return sum(values) / len(values)
+> ```
+>
+> **已修复 · [`33333333`](docs/review-example.md#修复提交)**　遇到空列表时，函数会在执行除法前返回 `None`。
+
+默认只生成**本地 Markdown 报告**。开启[自动发布](docs/configuration.md#自动审查与发布)后，每个 PR 或 MR 保留一条汇总评论，具体问题标在对应代码行。确认修复后，Bot 在原行内评论中写明提交和依据，权限允许时自动解决讨论。
+
+## 快速开始
+
+准备好 **Docker Compose** 并登录 **Codex**，把下面这段话和仓库链接一起发给本机的编程 Agent。
 
 ```text
-请在这台 Mac 上安装 https://github.com/parallelarc/review-bot
-按仓库根目录的 INSTALL.md 完成配置、启动和验收。
-只接入我提供的仓库，缺少链接时问我。已有配置和数据请保留。
-新仓库跳过草稿，只做静态审查，报告保存在本地，不发布评论。
-需要登录或授权时提醒我，不要在聊天中索要密钥。
-完成后告诉我哪些仓库已就绪，以及到哪里查看报告。
+请在这台 Mac 上安装 Review Bot。
+https://github.com/parallelarc/review-bot
+
+按 INSTALL.md 操作。只接入我给的仓库。
+保留已有配置和数据。
+新仓库跳过草稿，只做静态审查。
+报告保存在本地，不发布评论。
+不要在聊天中索要密钥。
+逐个验证仓库，告诉我报告保存在哪里。
 ```
 
-**数据会发往哪里？** 监听器、Git 缓存和报告保存在你的 Mac 上。审查时，Codex 会收到差异、选中的代码和文档、历史问题摘要，以及已配置的测试结果。请只接入允许这样处理的仓库。
+**哪些数据会发给 Codex？** 代码差异、相关源码和文档、历史问题摘要，以及已配置的测试结果。请只接入允许这样处理的仓库。[数据与权限](SECURITY.md#使用时的权限与数据)
 
-安装完成后可以关闭 Agent。让 Mac 保持唤醒、联网并运行 Docker。首次同步会把已有请求记为基线。接入后，在同仓库分支上新建一个非草稿请求，或给已有的非草稿请求推送新提交。审查完成后，到安装目录的 `reports/` 下查看中文 Markdown 报告。
+**在哪里看第一份报告？** 首次同步会把已有请求记为基线。接入后，在同仓库分支上新建非草稿 PR 或 MR，或向已有的非草稿请求推送新提交。审查完成后，到安装目录的 `reports/` 下查看。报告和评论目前使用中文。安装细节见 [Agent 安装指南](INSTALL.md)。
 
-## 审查流程
+## 常见问题
 
-| 发生了什么 | Review Bot 如何处理 |
-| --- | --- |
-| 新建 PR 或 MR | 默认只审查同仓库分支。草稿转为就绪后审查最新版本。Fork 需要[按提交授权](docs/configuration.md#来源与排队)。 |
-| 首次审查 | 从合并基准开始，结合仓库的 `AGENTS.md`、相关代码和说明卡审查完整差异。 |
-| 追加提交 | 对照上次审查的提交和历史问题，只审查增量。合并基准改变时重新全量审查。排队时只保留最新提交。 |
-| 确认修复 | 启用评论后，在原行内评论中写入修复提交和依据，权限允许时自动解决讨论。 |
+<details>
+<summary><strong>哪些变更会触发审查？</strong></summary>
 
-GitLab 使用出站 WebSocket 订阅和定期同步。GitHub 默认每五分钟同步一次，也可配置 [Webhook](docs/configuration.md#可选的-github-webhook)。审查使用 [OpenAI Codex 的 review-agent 技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)和 `high` 推理档位。
+- **GitHub.com** 默认每五分钟同步一次，也可以启用 [Webhook](docs/configuration.md#可选的-github-webhook)。
+- **GitLab** 通过出站 WebSocket 订阅事件，并定期同步。
+- 草稿转为就绪后才审查。默认只审查同仓库分支，Fork 需要[按提交授权](docs/configuration.md#来源与排队)。
 
-## 审查意见长什么样
+</details>
 
-下面是虚构的行内评论节选。启用[自动发布](docs/configuration.md#自动审查与发布)后，每个请求保留一条汇总评论，能定位到差异行的问题会单独开讨论。
+<details>
+<summary><strong>追加提交后，Codex 会重新审查哪些代码？</strong></summary>
 
-> **[P2] 空列表会触发除零错误**
->
-> 传入空列表时，分母为零，调用方拿不到约定的 `None`。
->
-> **建议**　在计算平均值前先处理空列表。
+首次审查从合并基准开始，检查完整差异。后续与上次审查的提交比较，只检查增量。合并基准改变时，重新全量审查。同一个请求只保留最新的待审提交。
 
-[查看首次报告、汇总评论和修复后的原讨论](docs/review-example.md)
+Codex 使用 [review-agent 技能](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md)和 `high` 推理档位，参考 `AGENTS.md`、相关源码、项目文档和历史问题摘要。仅凭测试通过不能判定问题已修复。
 
-## 后续维护
+</details>
 
-可以直接告诉 Agent「再接入这个仓库，保留其他设置」或「等当前审查完成，更新到主分支并验证所有仓库」。自动发布和执行测试可以分别开启。开启评论时，请指定仓库和发布账号。
+<details>
+<summary><strong>接入仓库需要令牌吗？</strong></summary>
 
-- [仓库与权限](docs/configuration.md) · [升级与排查](docs/operations.md)
-- [可选的容器测试](docs/checks.md)会执行目标代码，测试调度进程需要 Docker 引擎权限。仅对可信仓库启用。
+公开 GitHub 仓库可以匿名读取。私有 GitHub 仓库和 GitLab 项目需要[访问令牌](docs/configuration.md)。如果希望发布评论，请告诉 Agent 要开启的仓库和使用的账号。
 
-## 参与开发
+</details>
 
-[贡献指南](CONTRIBUTING.md) · [源码导览](docs/architecture.md) · [配置示例](examples/) · [回归测试](docs/architecture.md#项目回归测试) · [报告安全问题](SECURITY.md)
+<details>
+<summary><strong>能否只运行测试，不发布评论？</strong></summary>
 
-Review Bot 采用 [MIT 许可证](LICENSE)。
+可以。默认只做静态审查。[容器测试](docs/checks.md)和评论发布可独立开启。测试会执行目标仓库的代码，测试调度进程需要 Docker 引擎权限。请只对可信仓库启用测试。
+
+</details>
+
+<details>
+<summary><strong>如何添加仓库或更新服务？</strong></summary>
+
+安装后可以关闭编程 Agent，让 Mac 保持唤醒、联网并运行 Docker。默认无需开放入站端口。Git 缓存和报告保存在本机。
+
+把新仓库链接发给 Agent，让它保留其他设置。升级时，让 Agent 等当前审查完成，再更新到 `main` 的最新提交并验证所有仓库。
+
+[配置示例](examples/) · [升级与排查](docs/operations.md)
+
+</details>
+
+---
+
+[贡献指南](CONTRIBUTING.md) · [源码导览](docs/architecture.md) · [回归测试](docs/architecture.md#项目回归测试) · [报告安全问题](SECURITY.md) · [MIT 许可证](LICENSE)
