@@ -7,18 +7,39 @@ receipt=$(mktemp "${TMPDIR:-/tmp}/review-bot-tests.XXXXXXXXXX")
 image="local/review-bot-tests:${receipt##*.}"
 cleanup() {
     result=$?
+    trap '' HUP INT TERM
     if ! docker image rm --no-prune "$image" >/dev/null 2>&1 && [ -s "$receipt" ]; then
         echo "Could not remove test image $image" >&2
     fi
     rm -f "$receipt" || :
     exit "$result"
 }
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
-docker build --quiet --load --target tests --tag "$image" --file docker/Bot.Dockerfile . >"$receipt"
+# A shell defers traps while a foreground command is running. An explicit
+# wait lets us stop the Docker client even when only this script gets TERM.
+client=
+run_docker() {
+    docker "$@" &
+    client=$!
+    wait "$client"
+    client=
+}
+interrupt() {
+    trap '' HUP INT TERM
+    if [ -n "$client" ]; then
+        # Docker may leave its Buildx plugin waiting on an active build.
+        pkill -TERM -x -P "$client" docker-buildx 2>/dev/null || :
+        kill -TERM "$client" 2>/dev/null || :
+        wait "$client" 2>/dev/null || :
+    fi
+    exit "$1"
+}
+trap cleanup EXIT
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
+
+run_docker build --quiet --load --target tests --tag "$image" --file docker/Bot.Dockerfile . >"$receipt"
 # Installer tests execute the copied launcher and a fake Docker CLI in /tmp.
-docker run --rm --pull never --network none --read-only --tmpfs /tmp:exec,nosuid,nodev,size=64m,mode=1777 \
+run_docker run --rm --init --pull never --network none --read-only --tmpfs /tmp:exec,nosuid,nodev,size=64m,mode=1777 \
     --cap-drop ALL --security-opt no-new-privileges "$image"
