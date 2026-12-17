@@ -1,63 +1,100 @@
-# Review Bot
+<h1 align="center">Review Bot</h1>
 
-**English** · [简体中文](README.zh-CN.md)　|　[Example review](docs/review-example.md) · [Installation guide](INSTALL.md) · [Security](SECURITY.md#english)
+<p align="center">
+  <strong>Self-hosted Codex reviews for GitHub and GitLab</strong><br>
+  One Docker container on your Mac mini watches your repositories. No CI changes required.
+</p>
 
-Review Bot is a personal, self-hosted code reviewer designed for a Mac mini. Give your coding agent a list of repository URLs. It sets up and verifies a single Docker container that watches GitHub.com and GitLab repositories. When a pull request or merge request is ready or a new commit arrives, Review Bot asks Codex to review the changes.
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  &nbsp; | &nbsp;
+  <a href="#quick-start">Install</a> · <a href="docs/review-example.md">Example</a>
+</p>
 
-**By default, reviews go to local reports only.** You can leave each repository’s CI unchanged. The default setup opens no inbound ports, runs no code from the repositories you watch and posts no comments.
+## One finding, two commits
 
-## Ask your agent to install it
+Codex reviews the full diff, then checks new commits against earlier findings. In this [translated example](docs/review-example.md), it verifies the author’s fix on the next push.
 
-Send this prompt and your repository URLs to a coding agent that can work on your Mac. You’ll need Docker Compose and a working Codex login. Public GitHub repositories allow anonymous reads. Private GitHub repositories and GitLab projects need [access tokens](docs/configuration.md).
+> **P2 · Division by zero** · [`stats.py:3`](docs/review-example.md#首次提交)
+>
+> `average([])` raises `ZeroDivisionError` instead of returning `None`.
+>
+> ```diff
+> +    if not values:
+> +        return None
+>      return sum(values) / len(values)
+> ```
+>
+> **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new guard returns `None` before division.
+
+By default, you get a **local Markdown report**. With [publishing enabled](docs/configuration.md#自动审查与发布), the bot updates one summary per PR or MR. It records verified fixes in the original inline comments and resolves threads when permitted.
+
+## Quick start
+
+Your Mac needs **Docker Compose** and a **Codex login**. Send your coding agent this prompt and your repo URLs.
 
 ```text
-Install https://github.com/parallelarc/review-bot on this Mac.
-Follow INSTALL.md in the repository root to configure, start and verify the service.
-Add only the repositories I provide. Ask for URLs if missing.
-Preserve existing settings and data. For new repositories, skip drafts,
-use static review and save reports locally without posting comments.
-Tell me when I need to sign in or approve access. Never ask for secrets in chat.
-When done, tell me which repositories are ready and where to find the reports.
+Install Review Bot on this Mac.
+https://github.com/parallelarc/review-bot
+
+Follow INSTALL.md. Only add repos I list.
+Keep existing data and settings.
+For new repos, skip drafts and use
+static review. Save reports locally
+without posting comments.
+Never ask for secrets in chat.
+Verify each repo and show report paths.
 ```
 
-**Where does my code go?** The listener, Git cache and reports live on your Mac. Each review sends Codex the diff, selected source files and documentation, a summary of prior findings and any configured test results. Only connect repositories whose policies allow this.
+**What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
 
-You can close the agent after setup. Keep the Mac awake, online and running Docker. The first sync records existing requests as a baseline. Open a non-draft request from a branch in the same repository or push a change to an eligible request. Once the review finishes, look under `reports/` in the installation directory for the Markdown report.
+**Where’s my first report?** The first sync records a baseline. Open a non-draft PR or MR from the same repository, or push to one. Look under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
 
-**Reports and comments are currently in Chinese.** The installation and operations guides are also in Chinese. Your agent can follow them and explain the results in your language.
+## Common questions
 
-## How reviews work
+<details>
+<summary><strong>Which changes trigger a review?</strong></summary>
 
-| Event | What Review Bot does |
-| --- | --- |
-| A PR or MR opens | Reviews same-repository branches by default. Drafts wait until ready. Forks need [approval for the exact commit](docs/configuration.md#来源与排队). |
-| First review | Reviews the full diff from the merge base alongside `AGENTS.md`, related source files and relevant project documentation. |
-| Another push | Reviews changes since the last reviewed commit, using previous findings for context. A new merge base triggers a full review. Only the latest pending commit stays in the queue. |
-| A fix is verified | With publishing enabled, edits the original inline comment with the fixing commit and evidence, then resolves the thread when permissions allow. |
+- For **GitHub.com**, the bot checks for changes every five minutes by default. You can also enable a [webhook](docs/configuration.md#可选的-github-webhook).
+- For **GitLab**, the bot subscribes to events over an outbound WebSocket and syncs periodically.
+- Drafts wait until ready. Same-repository branches are eligible by default. Forks need [approval for the exact commit](docs/configuration.md#来源与排队).
 
-GitLab uses outbound WebSocket subscriptions and periodic reconciliation. GitHub syncs every five minutes by default, with an optional [webhook](docs/configuration.md#可选的-github-webhook). Reviews use the [OpenAI Codex review-agent skill](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md) with `high` reasoning effort.
+</details>
 
-## What a review looks like
+<details>
+<summary><strong>How does Codex review a new push?</strong></summary>
 
-With [publishing enabled](docs/configuration.md#自动审查与发布), Review Bot updates one summary per request and opens inline discussions for findings it can locate in the diff. This fictional excerpt is translated into English.
+The first review covers the full diff from the merge base. Later reviews cover changes since the last reviewed commit. A new merge base triggers a full review. Only the latest pending commit stays in the queue for each request.
 
-> **[P2] An empty list causes division by zero**
->
-> For an empty list, the denominator is zero. The caller never receives the promised `None`.
->
-> **Suggestion**　Handle the empty list before calculating the average.
+Codex uses the [OpenAI review-agent skill](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md) with `high` reasoning effort. It considers `AGENTS.md`, related source files, project documentation and a summary of past findings. A passing test alone does not confirm a fix. When publishing is enabled, the bot records the fixing commit and explains why the change works.
 
-[See the local report, summary and original discussion after a fix](docs/review-example.md)
+</details>
 
-## Maintaining your installation
+<details>
+<summary><strong>Do I need a token to get started?</strong></summary>
 
-Ask your agent to “add this repository and keep my other settings” or “wait for the current review to finish, update to the latest commit on `main` and verify all repositories.” Publishing and test execution are independent options. To enable comments, specify the repository and the account to post from.
+Public GitHub repositories allow anonymous reads. Private GitHub repositories and GitLab projects require [access tokens](docs/configuration.md). To publish comments, tell your agent which repository and account to use.
 
-- [Repositories and permissions](docs/configuration.md) · [Updates and troubleshooting](docs/operations.md)
-- [Optional container tests](docs/checks.md) execute code from the reviewed repository. The test broker needs Docker engine access. Use this mode only for trusted repositories.
+</details>
 
-## Contributing
+<details>
+<summary><strong>Can I run tests without posting comments?</strong></summary>
 
-[Contribution guide](CONTRIBUTING.md#english) · [Architecture](docs/architecture.md) · [Configuration examples](examples/) · [Regression tests](docs/architecture.md#项目回归测试) · [Report a vulnerability](SECURITY.md#english)
+Yes. Reviews are static by default. [Container tests](docs/checks.md) and comment publishing are separate options. Tests run code from the reviewed repository and the test broker needs Docker engine access. Enable tests only for trusted repositories.
 
-Review Bot is available under the [MIT License](LICENSE).
+</details>
+
+<details>
+<summary><strong>How do I add repos or update the bot?</strong></summary>
+
+Once installed, the container runs without your coding agent. Keep the Mac awake, online and running Docker. The default setup opens no inbound ports. Git caches and reports live on your Mac.
+
+Give your agent the new URL and ask it to keep your other settings. For an update, ask it to wait for the current review to finish, update to the latest commit on `main` and verify every repository.
+
+[Configuration examples](examples/) · [Updates and troubleshooting](docs/operations.md)
+
+</details>
+
+---
+
+[Contributing](CONTRIBUTING.md#english) · [Architecture](docs/architecture.md) · [Regression tests](docs/architecture.md#项目回归测试) · [Report a vulnerability](SECURITY.md#english) · [MIT License](LICENSE)
