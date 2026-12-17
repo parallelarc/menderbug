@@ -1,6 +1,6 @@
 # 一条审查意见如何跟进修复
 
-[中文首页](../README.md) · [English home](../README.en.md) · [发布选项](configuration.md#自动审查与发布)
+[English home](../README.md) · [中文首页](../README.zh-CN.md) · [发布选项](configuration.md#自动审查与发布)
 
 虚构的 GitHub PR `#42` 新增一个计算平均值的函数。以下示例用模拟的审查结果生成，链接指向本页。默认只生成本地报告，启用发布后才会出现评论。
 

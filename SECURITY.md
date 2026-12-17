@@ -1,6 +1,6 @@
 # 安全说明
 
-[English](#english) · [返回首页](README.md)
+[English](#english) · [中文首页](README.zh-CN.md)
 
 ## 私下报告安全问题
 
@@ -19,6 +19,8 @@
 - **发布评论**　开启前核对[发布账号和范围](docs/configuration.md#自动审查与发布)，并检查本地待发意见。生效后，范围内仍有效的排队意见也可能发布。
 
 ## English
+
+[Home](README.md)
 
 ### Report a vulnerability privately
 

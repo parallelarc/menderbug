@@ -1,6 +1,6 @@
 # 源码导览
 
-[返回首页](../README.md) · [仓库配置](configuration.md) · [增强模式](checks.md) · [运行与维护](operations.md)
+[English home](../README.md) · [中文首页](../README.zh-CN.md) · [仓库配置](configuration.md) · [增强模式](checks.md) · [运行与维护](operations.md)
 
 ## 一次提交如何变成审查意见
 
