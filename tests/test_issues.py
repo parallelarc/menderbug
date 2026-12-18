@@ -270,6 +270,7 @@ class IssueFlow(unittest.TestCase):
         project.remote_branch_exists.return_value = False
         project.remote_branch_sha.return_value = None
         project.find_pull_request.return_value = None
+        project.find_any_pull_request.return_value = None
         project.post_issue_comment.return_value = ("900", "")
         project.verify_pull_request.side_effect = (
             lambda num, br, sha, base: (
@@ -404,6 +405,8 @@ class IssueFlow(unittest.TestCase):
             "state": "open",
             "title": "Greeting",
             "body": "Return hello",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
             "assignees": [BOT_GH],
         }
         edited = dict(initial, body="Return hola instead")
@@ -564,6 +567,8 @@ class IssueFlow(unittest.TestCase):
             "state": "open",
             "title": "Crash recovery",
             "body": "Body",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
             "assignees": [BOT_GH],
         }
         project.issue.return_value = issue
@@ -947,6 +952,8 @@ class IssueFlow(unittest.TestCase):
             "state": "open",
             "title": "Waiting issue",
             "body": "Body",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
             "assignees": [BOT_GH],
         }
         project.issue.return_value = issue
@@ -1314,7 +1321,7 @@ class IssueFlow(unittest.TestCase):
         )
         checks_file = self.root / "checks.toml"
         checks_file.write_text(
-            f'["{project.id}"]\nuse_uv_lock = true\ncommands = ["pytest"]\n',
+            f'enabled = true\n\n["{project.id}"]\nuse_uv_lock = true\ncommands = ["pytest"]\n',
             encoding="utf-8",
         )
         # 1. Missing uv.lock on base commit fails fast before calling Codex.
@@ -1365,3 +1372,233 @@ class IssueFlow(unittest.TestCase):
             self.assertRaisesRegex(Failure, "missing_locked_image"),
         ):
             agent.agent_image_for("github-7", "a" * 64)
+
+    def test_pr13_review_security_and_recovery_fixes(self):
+        # V1-1: legacy checks.toml without enabled=true is rejected; enabled=false disables cleanly.
+        legacy = self.root / "legacy-checks.toml"
+        legacy.write_text('[7]\nuse_uv_lock = false\ncommands = ["pytest"]\n', encoding="utf-8")
+        with patch.object(checks, "CONFIG", legacy):
+            with self.assertRaisesRegex(ValueError, "legacy_checks_require_enabled_flag"):
+                checks.load_config()
+        legacy.write_text('enabled = false\n[7]\nuse_uv_lock = false\ncommands = ["pytest"]\n', encoding="utf-8")
+        with patch.object(checks, "CONFIG", legacy):
+            self.assertEqual(checks.load_config(), {})
+        legacy.write_text('enabled = true\n[7]\nuse_uv_lock = false\ncommands = ["pytest"]\n', encoding="utf-8")
+        with patch.object(checks, "CONFIG", legacy):
+            self.assertIn("7", checks.load_config())
+
+        # V1-2: sensitive filenames and live auth.json secrets are blocked in candidate_commit.
+        with self.assertRaisesRegex(Failure, "sensitive_path_in_patch"):
+            agent.validate_changed_paths([".env"])
+        with self.assertRaisesRegex(Failure, "sensitive_path_in_patch"):
+            agent.validate_changed_paths(["secrets/auth.json"])
+        agent.validate_changed_paths([".env.example"])
+        fake_home = self.root / "codex-home"
+        (fake_home / ".codex").mkdir(parents=True)
+        (fake_home / ".codex" / "auth.json").write_text(
+            json.dumps({"access_token": "super-secret-live-codex-token-9999"}),
+            encoding="utf-8",
+        )
+        secret_patch = (
+            "diff --git a/leak.txt b/leak.txt\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/leak.txt\n"
+            "@@ -0,0 +1 @@\n"
+            "+super-secret-live-codex-token-9999\n"
+        )
+        with (
+            patch.object(Path, "home", return_value=fake_home),
+            self.assertRaisesRegex(Failure, "sensitive_content_in_patch"),
+        ):
+            with workspace.candidate_commit(
+                self.snapshot, self.base_sha, secret_patch, "feat: leak", BOT_GH
+            ):
+                pass
+
+        # V1-3: remote-recovered waiting_reply + trusted reply is NOT pre-consumed by scan().
+        p_rec = self.make_github_project()
+        rec_issue = {
+            "number": 101,
+            "state": "open",
+            "title": "Recover me",
+            "body": "Spec",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
+            "assignees": [BOT_GH],
+        }
+        rec_comments = [
+            {
+                "id": 10,
+                "user": BOT_GH,
+                "body": f"<!-- issue-bot:{p_rec.id}:101:clarify:r1 -->",
+            },
+            {
+                "id": 11,
+                "user": {"id": 77, "login": "owner"},
+                "author_association": "OWNER",
+                "body": "Use option A",
+            },
+        ]
+        p_rec.assigned_issues.return_value = [rec_issue]
+        p_rec.issue.return_value = rec_issue
+        p_rec.issue_comments.return_value = rec_comments
+        worker.scan(p_rec)
+        self.assertIn((p_rec.id, "101"), worker.jobs.waiting)
+        with patch.object(
+            agent,
+            "solve",
+            return_value={
+                "result": {"decision": "blocked", "summary": "ok", "blocked_reason": "done"},
+                "patch": "",
+                "files": [],
+            },
+        ) as solve_rec:
+            worker.process(p_rec, "101")
+        solve_rec.assert_called_once()
+
+        # V1-4: untrusted author editing issue body cannot re-trigger waiting_reply / blocked.
+        p_ext = self.make_github_project()
+        ext_issue = {
+            "number": 102,
+            "state": "open",
+            "title": "External issue",
+            "body": "Initial body",
+            "user": {"id": 500, "login": "stranger"},
+            "author_association": "NONE",
+            "assignees": [BOT_GH],
+        }
+        ext_fp = worker.conversation_fingerprint(ext_issue, [], include_issue_text=False)
+        worker._save_issue_record(
+            p_ext,
+            "102",
+            {"status": "blocked", "conv_fingerprint": ext_fp, "rounds": 1},
+        )
+        edited_ext = dict(ext_issue, body="Edited by stranger to retrigger!")
+        p_ext.assigned_issues.return_value = [edited_ext]
+        p_ext.issue.return_value = edited_ext
+        p_ext.issue_comments.return_value = []
+        worker.scan(p_ext)
+        self.assertNotIn((p_ext.id, "102"), worker.jobs.waiting)
+        with patch.object(agent, "solve") as ext_solve:
+            worker.process(p_ext, "102")
+        ext_solve.assert_not_called()
+
+        # V1-10: Feishu circuit-breaker alert still fires if platform comment write fails.
+        p_brk = self.make_github_project()
+        p_brk.issue.side_effect = Failure("github_http_403")
+        with patch.object(worker.feishu, "notify_issue") as feishu_alert:
+            for _ in range(worker.MAX_CONSECUTIVE_FAILURES):
+                worker.record_failure(p_brk, "103", "github_http_403")
+        feishu_alert.assert_called_once()
+
+        # V1-11 & V1-12: isolated python -I in container script & pack size cap in streaming tar.
+        self.assertIn("python -I -", agent.CONTAINER_SCRIPT)
+        with (
+            tempfile.TemporaryFile() as pack,
+            tempfile.TemporaryFile() as out_tar,
+            patch.object(agent, "MAX_PACK_BYTES", 4),
+            self.assertRaisesRegex(Failure, "repo_pack_too_large"),
+        ):
+            pack.write(b"12345")
+            pack.flush()
+            agent.build_input_tar(pack, {"title": "t"}, b"{}", out_tar)
+
+        # V1-5: chained symlink escape and symlink cycle are both rejected.
+        with tempfile.TemporaryDirectory() as sym_root:
+            sr = Path(sym_root)
+            (sr / "dir").mkdir()
+            (sr / "dir" / "sub").symlink_to("..")
+            (sr / "escape").symlink_to("dir/sub/../outside")
+            with self.assertRaisesRegex(Failure, "unsafe_symlink_in_workspace"):
+                workspace.validate_workspace_symlinks(sr)
+        with tempfile.TemporaryDirectory() as cyc_root:
+            cr = Path(cyc_root)
+            (cr / "a").symlink_to("b")
+            (cr / "b").symlink_to("a")
+            with self.assertRaisesRegex(Failure, "unsafe_symlink_in_workspace"):
+                workspace.validate_workspace_symlinks(cr)
+
+        # V1-6: delivering recovery respects already-closed PR and never creates a duplicate.
+        p_closed = self.make_github_project()
+        c_issue = {
+            "number": 104,
+            "state": "open",
+            "title": "Closed PR recovery",
+            "body": "Body",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
+            "assignees": [BOT_GH],
+        }
+        p_closed.issue.return_value = c_issue
+        p_closed.issue_comments.return_value = []
+        c_fp = worker.conversation_fingerprint(c_issue, [])
+        worker._save_issue_record(
+            p_closed,
+            "104",
+            {
+                "status": "delivering",
+                "conv_fingerprint": c_fp,
+                "branch": "bot/issue-104",
+                "commit_sha": self.base_sha,
+                "default_branch": "main",
+                "pr_title": "T",
+                "pr_body": "B",
+                "summary": "S",
+                "checks_status": "未配置测试",
+            },
+        )
+        p_closed.find_any_pull_request.return_value = (
+            "204",
+            "https://github.com/owner/repo/pull/204",
+            "closed",
+        )
+        worker.process(p_closed, "104")
+        p_closed.create_pull_request.assert_not_called()
+        self.assertEqual(worker.load_state(p_closed)["issues"]["104"]["status"], "blocked")
+
+        # V1-7: default branch change before push/PR aborts and reschedules.
+        p_def = self.make_github_project()
+        d_issue = dict(c_issue, number=105)
+        p_def.issue.return_value = d_issue
+        p_def.issue_comments.return_value = []
+        p_def.default_branch.side_effect = [("main", self.base_sha), ("trunk", self.base_sha)]
+        impl_out = {
+            "result": {
+                "decision": "implement",
+                "summary": "Done",
+                "commit_message": "feat: done",
+                "pr_title": "Done",
+                "pr_body": "Done",
+            },
+            "patch": make_patch(),
+            "files": ["app.py"],
+        }
+        with (
+            patch.object(agent, "solve", return_value=impl_out),
+            patch.object(workspace, "push_branch") as push_def,
+        ):
+            worker.process(p_def, "105")
+        push_def.assert_not_called()
+        p_def.create_pull_request.assert_not_called()
+        self.assertIn((p_def.id, "105"), worker.jobs.waiting)
+
+        # V1-9: partial scan failure does not evict unverified waiting tasks.
+        p_part = self.make_github_project()
+        q = worker.IssueQueue()
+        q.submit_batch(p_part, [("1", "new:1"), ("2", "new:2")])
+        q.submit_batch(p_part, [("1", "new:1")], partial=True)
+        self.assertIn((p_part.id, "2"), q.waiting)
+
+        # V2-1: Docker daemon error in check_test_image raises Failure instead of returning missing.
+        with (
+            patch.object(
+                agent.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["docker"], 1, stdout="", stderr="Cannot connect to the Docker daemon"
+                ),
+            ),
+            self.assertRaisesRegex(Failure, "docker_inspect_failed"),
+        ):
+            agent.check_test_image("github-7", "a" * 64)

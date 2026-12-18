@@ -297,13 +297,23 @@ def start():
     profiles = {}
     if checks.CONFIG.is_file():
         try:
+            all_checks = checks.load_config()
             profiles = {
-                p.key: profile
+                p.key: all_checks[str(p.key)]
                 for p in policies
-                if (p.auto_review or p.auto_issues)
-                and (profile := checks.local_checks(p.key))
+                if (p.auto_review or p.auto_issues) and str(p.key) in all_checks
             }
-        except (OSError, ValueError):
+        except ValueError as exc:
+            if str(exc) == "legacy_checks_require_enabled_flag":
+                raise SystemExit(
+                    "检测到旧版 checks.toml 未显式确认代码执行权限。"
+                    "如需启用容器测试，请在 checks.toml 顶部添加 enabled = true；"
+                    "如需保持停用，请添加 enabled = false 或清空 checks.toml。"
+                ) from None
+            raise SystemExit(
+                "请检查 checks.toml 的权限、TOML 语法和测试配置。"
+            ) from None
+        except OSError:
             raise SystemExit(
                 "请检查 checks.toml 的权限、TOML 语法和测试配置。"
             ) from None

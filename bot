@@ -184,8 +184,12 @@ prepare_deps() {
     fi
     [ -d trusted-deps ] && [ ! -L trusted-deps ] || fail "trusted-deps 应为普通目录，请运行 ./bot init。"
     if [ "$#" -eq 3 ]; then
-        [ -d "$3" ] && [ ! -L "$3" ] || fail "私有依赖目录应为普通目录：$3"
-        priv=$(CDPATH='' cd -P "$3" && pwd) || fail "无法解析私有依赖目录：$3"
+        priv_arg=$3
+        while [ "${#priv_arg}" -gt 1 ] && [ "${priv_arg%/}" != "$priv_arg" ]; do
+            priv_arg=${priv_arg%/}
+        done
+        [ -d "$priv_arg" ] && [ ! -L "$priv_arg" ] || fail "私有依赖目录应为普通目录：$3"
+        priv=$(CDPATH='' cd -P "$priv_arg" && pwd) || fail "无法解析私有依赖目录：$3"
         exec docker compose run --rm -v "${priv}:/private:ro" prepare "$pid" "$sha"
     fi
     exec docker compose run --rm prepare "$pid" "$sha"

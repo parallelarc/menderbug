@@ -20,22 +20,39 @@ BROKER_LOCK = threading.Lock()
 CONFIG = APP / "checks.toml"
 
 
-def local_checks(pid):
+def load_config():
     with CONFIG.open("rb") as file:
         config = tomllib.load(file)
-    item = config.get(str(pid))
-    if item is None:
-        return None
-    if (
-        not isinstance(item, dict)
-        or set(item) != {"use_uv_lock", "commands"}
-        or type(item["use_uv_lock"]) is not bool
-        or not isinstance(item["commands"], list)
-        or not item["commands"]
-        or not all(isinstance(c, str) and c.strip() for c in item["commands"])
-    ):
-        raise ValueError(f"Invalid checks for project {pid}")
-    return item
+    if not config:
+        return {}
+    enabled = config.get("enabled")
+    project_keys = [k for k in config if k != "enabled"]
+    if enabled is None:
+        if project_keys:
+            raise ValueError("legacy_checks_require_enabled_flag")
+        return {}
+    if type(enabled) is not bool:
+        raise ValueError("invalid_checks_enabled_flag")
+    if not enabled:
+        return {}
+    profiles = {}
+    for key in project_keys:
+        item = config[key]
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"use_uv_lock", "commands"}
+            or type(item["use_uv_lock"]) is not bool
+            or not isinstance(item["commands"], list)
+            or not item["commands"]
+            or not all(isinstance(c, str) and c.strip() for c in item["commands"])
+        ):
+            raise ValueError(f"Invalid checks for project {key}")
+        profiles[key] = item
+    return profiles
+
+
+def local_checks(pid):
+    return load_config().get(str(pid))
 
 
 def verify_inputs(source, digest):

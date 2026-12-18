@@ -22,7 +22,25 @@ BASE_IMAGE = "local/mr-test-base:1"
 EFFORT = "high"
 MAX_CHANGED_FILES = 100
 MAX_TOTAL_CONTENT_BYTES = 2 * 1024 * 1024
+MAX_PACK_BYTES = 256 * 1024 * 1024
 RESULT_MARKER = b"AGENT_RESULT_BEGIN\n"
+
+SENSITIVE_BASENAMES = frozenset(
+    {
+        ".env",
+        "auth.json",
+        "credentials.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
+)
+SAFE_ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
+SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks")
 
 SENSITIVE_PATTERNS = (
     re.compile(r"(?i)glpat-[A-Za-z0-9_-]{8,}"),
@@ -48,6 +66,21 @@ def redact_sensitive(text):
     return cleaned
 
 
+def is_sensitive_path(rel_path):
+    parts = rel_path.split("/")
+    for part in parts:
+        low = part.lower()
+        if low in SENSITIVE_BASENAMES:
+            return True
+        if low.startswith(".env.") and low not in SAFE_ENV_EXAMPLES:
+            return True
+        if low.endswith(SENSITIVE_SUFFIXES):
+            return True
+        if low.startswith(("id_rsa.", "id_ed25519.", "id_ecdsa.", "id_dsa.")):
+            return True
+    return False
+
+
 def validate_changed_paths(paths):
     if not paths:
         raise Failure("empty_implementation")
@@ -63,6 +96,8 @@ def validate_changed_paths(paths):
             or any(part in ("", ".", "..", ".git") for part in raw.split("/"))
         ):
             raise Failure("invalid_changed_path")
+        if is_sensitive_path(raw):
+            raise Failure("sensitive_path_in_patch")
         unique.add(raw)
     if len(unique) > MAX_CHANGED_FILES:
         raise Failure("too_many_changed_files")
@@ -147,8 +182,8 @@ if [ "$code" -ne 0 ] || [ ! -s /tmp/decision.json ]; then
     tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true
     exit "${code:-1}"
 fi
-python - "$1" <<'PY'
-import json, os, posixpath, subprocess, sys
+python -I - "$1" <<'PY'
+import json, os, subprocess, sys
 from pathlib import Path
 
 base_sha = sys.argv[1]
@@ -156,20 +191,43 @@ repo = Path("/work/repo").resolve()
 decision = json.loads(Path("/tmp/decision.json").read_text(encoding="utf-8"))
 patch = ""
 files = []
+
+def check_symlink(entry):
+    rel_parts = list(entry.relative_to(repo).parts)
+    stack = list(reversed(rel_parts))
+    cur = repo
+    hops = 0
+    while stack:
+        part = stack.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == repo:
+                raise SystemExit("unsafe_symlink")
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            hops += 1
+            if hops > 40:
+                raise SystemExit("unsafe_symlink")
+            target = os.readlink(nxt)
+            if os.path.isabs(target) or "\\" in target:
+                raise SystemExit("unsafe_symlink")
+            for seg in reversed(target.split("/")):
+                stack.append(seg)
+        else:
+            cur = nxt
+    if not cur.resolve(strict=False).is_relative_to(repo):
+        raise SystemExit("unsafe_symlink")
+
 if decision.get("decision") == "implement":
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d != ".git"]
         for name in (*dirnames, *filenames):
             entry = Path(dirpath) / name
             if entry.is_symlink():
-                target = os.readlink(entry)
-                if os.path.isabs(target):
-                    raise SystemExit("unsafe_symlink")
-                rel = posixpath.normpath(
-                    posixpath.join(str(entry.parent.relative_to(repo)), target)
-                )
-                if rel.startswith("..") or rel.startswith("/"):
-                    raise SystemExit("unsafe_symlink")
+                check_symlink(entry)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "GIT_TERMINAL_PROMPT": "0"}
     subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "add", "-A"], cwd=repo, env=env, check=True)
     names_out = subprocess.check_output(
@@ -191,15 +249,27 @@ PY
 """
 
 
-def _inspect_image_id(tag):
-    res = subprocess.run(
-        [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+def _inspect_image_id(tag, *, strict=False):
+    try:
+        res = subprocess.run(
+            [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise Failure("docker_inspect_failed") from exc
+        return None
     if res.returncode != 0:
+        if strict:
+            err = (res.stderr or "").lower()
+            if not any(
+                phrase in err
+                for phrase in ("no such image", "no such object", "not found")
+            ):
+                raise Failure("docker_inspect_failed")
         return None
     ident = res.stdout.strip()
     return ident if ident else None
@@ -311,12 +381,17 @@ def build_input_tar(pack_file, payload, auth_bytes, out_file):
     schema_bytes = json.dumps(AGENT_SCHEMA).encode("utf-8")
 
     pack_file.seek(0)
-    pack_bytes = pack_file.read()
+    pack_size = os.fstat(pack_file.fileno()).st_size
+    if pack_size > MAX_PACK_BYTES:
+        raise Failure("repo_pack_too_large")
     out_file.seek(0)
     out_file.truncate(0)
     with tarfile.open(fileobj=out_file, mode="w") as tar:
+        pack_info = tarfile.TarInfo(name="repo.pack")
+        pack_info.size = pack_size
+        pack_info.mode = 0o400
+        tar.addfile(pack_info, pack_file)
         entries = [
-            ("repo.pack", pack_bytes, 0o400),
             ("auth.json", auth_bytes, 0o600),
             ("prompt.txt", prompt_bytes, 0o400),
             ("schema.json", schema_bytes, 0o400),
@@ -353,7 +428,7 @@ command -v rg >/dev/null
 test -x "$(command -v codex-code-mode-host)"
 codex --version >/dev/null
 rg --version >/dev/null
-python --version >/dev/null
+python -I --version >/dev/null
 printf 'AGENT_SELF_CHECK_OK\n'
 """
 
@@ -413,7 +488,7 @@ def run_self_check():
 def check_test_image(pid, digest):
     """Broker-side read-only readiness check for a project's locked test image or staging dir."""
     tag = f"local/mr-test-{pid}:{digest[:16]}"
-    if _inspect_image_id(tag) is not None:
+    if _inspect_image_id(tag, strict=True) is not None:
         return {"ready": True, "tag": tag}
     manifest = checks.CONFIG.parent / "trusted-deps" / str(pid) / digest / "manifest.json"
     return {"ready": manifest.is_file(), "tag": tag}

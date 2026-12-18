@@ -141,17 +141,27 @@ class GitLabProject:
         return str(mr["iid"]), mr["web_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
+        found = self.find_any_pull_request(
+            branch, expected_sha=expected_sha, target_branch=target_branch, open_only=True
+        )
+        return (found[0], found[1]) if found is not None else None
+
+    def find_any_pull_request(
+        self, branch, *, expected_sha=None, target_branch=None, open_only=False
+    ):
+        state = "opened" if open_only else "all"
         rows = gitlab(
-            f"projects/{self.id}/merge_requests?state=opened&source_branch={quote(branch, safe='')}&per_page=5",
+            f"projects/{self.id}/merge_requests?state={state}&source_branch={quote(branch, safe='')}&per_page=10",
             bot_token(self.id),
         )
         if not isinstance(rows, list):
             raise Failure("unexpected GitLab response")
         for row in rows:
+            row_state = row.get("state")
+            if open_only and (row_state != "opened" or is_draft(row)):
+                continue
             if (
-                row.get("state") == "opened"
-                and not is_draft(row)
-                and row.get("source_branch") == branch
+                row.get("source_branch") == branch
                 and row.get("source_project_id") == self.id
                 and row.get("target_project_id") == self.id
                 and (expected_sha is None or row.get("sha") == expected_sha)
@@ -160,7 +170,7 @@ class GitLabProject:
                     or row.get("target_branch") == target_branch
                 )
             ):
-                return str(row["iid"]), row["web_url"]
+                return str(row["iid"]), row["web_url"], row_state
         return None
 
     def assigned_issues(self, bot):

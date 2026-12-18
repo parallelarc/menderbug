@@ -13,7 +13,7 @@
 docker build --target base -t local/mr-test-base:1 docker
 ```
 
-参照[示例](../examples/checks.toml)，在本机 `checks.toml` 中配置项目键、命令和依赖策略。GitLab 使用 `[12345]`，GitHub 使用 `[github-67890]`。每条命令在新容器内执行。未在 `checks.toml` 配置测试的仓库审查时不执行目标代码。令 `use_uv_lock = false` 使用基础镜像。需要锁定依赖时设为 `true`，并按下一节准备。
+参照[示例](../examples/checks.toml)，在本机 `checks.toml` 顶部设置 `enabled = true`（如需临时停用全部测试可改为 `enabled = false`），并配置项目键、命令和依赖策略。GitLab 使用 `[12345]`，GitHub 使用 `[github-67890]`。每条命令在新容器内执行。未在 `checks.toml` 配置测试的仓库审查时不执行目标代码。令 `use_uv_lock = false` 使用基础镜像。需要锁定依赖时设为 `true`，并按下一节准备。
 
 ```sh
 ./bot up
@@ -45,7 +45,7 @@ docker build --network none -f docker/BuildTools.Dockerfile -t local/mr-test-bui
 ./bot prepare "$PROJECT_ID" "$COMMIT_SHA" "$PRIVATE_SITE"
 ```
 
-含私有或 Git 依赖时，在 `prepare` 前加 `-v "$PRIVATE_SITE:/private:ro"`，将可信的已安装纯 Python 包目录挂载到 `/private`。目录需包含匹配版本的包和安装元数据，Git 依赖还需对应修订记录。工具按锁摘要校验公共 wheel，并将私有包文件复制到预备目录。不要分享这些缓存和镜像。
+含私有或 Git 依赖时，将可信的已安装纯 Python 包目录作为 `./bot prepare` 的第三个位置参数传入，脚本会将其只读挂载到准备容器的 `/private`。目录需包含匹配版本的包和安装元数据，Git 依赖还需对应修订记录。工具按锁摘要校验公共 wheel，并将私有包文件复制到预备目录。不要分享这些缓存和镜像。
 
 依赖材料保存在 `trusted-deps/<项目键>/<完整锁摘要>/`，常驻服务只读访问。测试时优先使用已有镜像。镜像缺失时会检查预备目录中的锁摘要和 `manifest.json`，使用服务自带的 [Deps.Dockerfile](../docker/Deps.Dockerfile) 离线构建并校验标签。已有目录不会被覆盖。清单缺失或损坏时，等检查结束后把原目录移出挂载范围，再从可信提交重新准备。
 

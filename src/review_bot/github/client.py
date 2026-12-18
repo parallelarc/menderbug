@@ -223,25 +223,35 @@ class GitHubProject:
         return str(pr["number"]), pr["html_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
+        found = self.find_any_pull_request(
+            branch, expected_sha=expected_sha, target_branch=target_branch, open_only=True
+        )
+        return (found[0], found[1]) if found is not None else None
+
+    def find_any_pull_request(
+        self, branch, *, expected_sha=None, target_branch=None, open_only=False
+    ):
         owner = self.policy.path.split("/", 1)[0]
+        state = "open" if open_only else "all"
         rows = self.api(
-            f"/pulls?state=open&head={quote(f'{owner}:{branch}', safe='')}&per_page=5"
+            f"/pulls?state={state}&head={quote(f'{owner}:{branch}', safe='')}&per_page=10"
         )
         if not isinstance(rows, list):
             raise Failure("invalid_github_page")
         for row in rows:
             head = row.get("head") or {}
             base = row.get("base") or {}
+            row_state = "merged" if row.get("merged_at") else row.get("state")
+            if open_only and (row_state != "open" or is_draft(row)):
+                continue
             if (
-                row.get("state") == "open"
-                and not is_draft(row)
-                and head.get("ref") == branch
+                head.get("ref") == branch
                 and (head.get("repo") or {}).get("id") == self.policy.project_id
                 and (base.get("repo") or {}).get("id") == self.policy.project_id
                 and (expected_sha is None or head.get("sha") == expected_sha)
                 and (target_branch is None or base.get("ref") == target_branch)
             ):
-                return str(row["number"]), row["html_url"]
+                return str(row["number"]), row["html_url"], row_state
         return None
 
     def assigned_issues(self, bot):

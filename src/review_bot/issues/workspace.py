@@ -1,15 +1,15 @@
 """Trusted Git workspace operations: pack base commit, apply verified patch, and push."""
 
 import base64
+import json
 import os
-import posixpath
 import re
 import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from review_bot.issues.agent import validate_changed_paths
+from review_bot.issues.agent import SENSITIVE_PATTERNS, validate_changed_paths
 from review_bot.projects import Failure, bot_token
 from review_bot.review.context import Snapshot
 
@@ -67,6 +67,41 @@ def pack_commit(repo_wrapper, sha, out_file):
     out_file.seek(0)
 
 
+def _resolve_within_root(root, rel_parts, max_hops=40):
+    """Resolve a path inside root step-by-step, rejecting escapes, absolute targets, and cycles."""
+    hops = 0
+    stack = list(reversed(rel_parts))
+    cur = root
+    while stack:
+        part = stack.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == root:
+                raise Failure("unsafe_symlink_in_workspace")
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            hops += 1
+            if hops > max_hops:
+                raise Failure("unsafe_symlink_in_workspace")
+            target = os.readlink(nxt)
+            if os.path.isabs(target) or "\\" in target:
+                raise Failure("unsafe_symlink_in_workspace")
+            for seg in reversed(target.split("/")):
+                stack.append(seg)
+        else:
+            cur = nxt
+    try:
+        resolved = cur.resolve(strict=False)
+    except OSError as exc:
+        raise Failure("unsafe_symlink_in_workspace") from exc
+    if not resolved.is_relative_to(root):
+        raise Failure("unsafe_symlink_in_workspace")
+    return resolved
+
+
 def validate_workspace_symlinks(repo):
     root = Path(repo).resolve()
     for dirpath, dirnames, filenames in os.walk(root):
@@ -74,14 +109,70 @@ def validate_workspace_symlinks(repo):
         for name in (*dirnames, *filenames):
             entry = Path(dirpath) / name
             if entry.is_symlink():
-                target = os.readlink(entry)
-                if os.path.isabs(target):
-                    raise Failure("unsafe_symlink_in_workspace")
-                resolved = posixpath.normpath(
-                    posixpath.join(str(entry.parent.relative_to(root)), target)
-                )
-                if resolved.startswith("..") or resolved.startswith("/"):
-                    raise Failure("unsafe_symlink_in_workspace")
+                _resolve_within_root(root, list(entry.relative_to(root).parts))
+
+
+def _collect_live_secrets():
+    """Collect known local secret strings (>= 16 chars) so they can never be committed."""
+    secrets = set()
+
+    def _walk(obj):
+        if isinstance(obj, str):
+            val = obj.strip()
+            if len(val) >= 16:
+                secrets.add(val)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                _walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _walk(v)
+
+    auth_path = Path.home() / ".codex" / "auth.json"
+    if auth_path.is_file():
+        try:
+            _walk(json.loads(auth_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+    for key, val in os.environ.items():
+        if any(
+            word in key.upper()
+            for word in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "AUTH")
+        ):
+            val = val.strip()
+            if len(val) >= 16:
+                secrets.add(val)
+    return secrets
+
+
+def validate_patch_and_files_safe(repo_root, patch_text, changed_names):
+    """Reject known credential patterns or live local secrets in added lines or changed files."""
+    live_secrets = _collect_live_secrets()
+    added_lines = [
+        line[1:]
+        for line in patch_text.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    samples = ["\n".join(added_lines)]
+    root = Path(repo_root).resolve()
+    for rel in changed_names:
+        target = root / rel
+        if target.is_file() and not target.is_symlink():
+            try:
+                raw = target.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" not in raw[:4096]:
+                samples.append(raw.decode("utf-8", "replace"))
+    for text in samples:
+        if not text:
+            continue
+        for pat in SENSITIVE_PATTERNS:
+            if pat.search(text):
+                raise Failure("sensitive_content_in_patch")
+        for secret in live_secrets:
+            if secret in text:
+                raise Failure("sensitive_content_in_patch")
 
 
 class CandidateRepo:
@@ -150,6 +241,7 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
             if p
         ]
         validate_changed_paths(names)
+        validate_patch_and_files_safe(tmp_dir, patch_text, names)
         commit_env = {
             "GIT_AUTHOR_NAME": str(author_name),
             "GIT_AUTHOR_EMAIL": str(author_email),

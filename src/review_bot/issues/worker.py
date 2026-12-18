@@ -52,8 +52,13 @@ class IssueQueue:
                 cleaned.append(key)
         self.order = cleaned
 
-    def submit_batch(self, project, items):
-        """Enqueue up to queue_limit items per project without rotating on idle scans."""
+    def submit_batch(self, project, items, *, partial=False):
+        """Enqueue up to queue_limit items per project without rotating on idle scans.
+
+        When partial=True (e.g. a scan hit a rate limit or item error), update/add
+        discovered candidates without evicting unverified waiting tasks or dropping
+        existing rotation entries.
+        """
         pid = project.id
         limit = project.policy.queue_limit
         with self.cond:
@@ -75,6 +80,30 @@ class IssueQueue:
                         self.requeue[key] = (project, iid, trigger)
                     continue
                 eligible.append((iid, trigger))
+            if partial:
+                existing_count = sum(1 for k in self.waiting if k[0] == pid)
+                enqueued = 0
+                added_ids = []
+                for iid, trigger in eligible:
+                    key = (pid, iid)
+                    if key in self.waiting:
+                        self.waiting[key] = (project, iid, trigger)
+                        continue
+                    if existing_count >= limit:
+                        continue
+                    self.waiting[key] = (project, iid, trigger)
+                    self.order.append(key)
+                    existing_count += 1
+                    enqueued += 1
+                    added_ids.append(iid)
+                if added_ids:
+                    self.rotation[pid] = [
+                        *prev,
+                        *[iid for iid in added_ids if iid not in prev],
+                    ]
+                if enqueued:
+                    self.cond.notify()
+                return enqueued
             selected = eligible[:limit]
             selected_ids = {iid for iid, _ in selected}
             evicted = False
@@ -247,10 +276,26 @@ def issue_fingerprint(issue):
     return hashlib.sha256(f"{title}\0{body}".encode("utf-8")).hexdigest()
 
 
-def conversation_fingerprint(issue, replies):
-    """Fingerprint issue title, body, and all trusted reply IDs + contents."""
-    title, body = issue_text(issue)
-    parts = [title, body]
+def is_trusted_issue_author(project, issue, bot_id, *, member_cache=None):
+    """Verify whether the issue author is a trusted collaborator/member."""
+    uid = comment_author_id(project, issue)
+    if uid is None:
+        return False
+    if uid == bot_id:
+        return True
+    member_cache = {} if member_cache is None else member_cache
+    if uid not in member_cache:
+        member_cache[uid] = project.is_trusted_commenter(issue, bot_id)
+    return bool(member_cache[uid])
+
+
+def conversation_fingerprint(issue, replies, *, include_issue_text=True):
+    """Fingerprint trusted issue inputs: title/body (only if author is trusted) and trusted replies."""
+    if include_issue_text:
+        title, body = issue_text(issue)
+        parts = [title, body]
+    else:
+        parts = ["untrusted-issue-body"]
     for c in sorted(replies, key=lambda row: _cid_int(row.get("id"))):
         parts.append(f"{c.get('id')}\x1f{comment_body(c)}")
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
@@ -404,6 +449,7 @@ def scan(project):
     seen = set()
     member_cache = {}
     snapshots = {}
+    complete_scan = True
     for issue in assigned:
         iid = str(int(issue["number" if project.policy.provider == "github" else "iid"]))
         if not is_open_and_assigned(project, issue, bot_id):
@@ -415,8 +461,14 @@ def scan(project):
             replies = trusted_comments(
                 project, comments, bot_id, member_cache=member_cache
             )
-            conv_fp = conversation_fingerprint(issue, replies)
+            trusted_author = is_trusted_issue_author(
+                project, issue, bot_id, member_cache=member_cache
+            )
+            conv_fp = conversation_fingerprint(
+                issue, replies, include_issue_text=trusted_author
+            )
         except Failure as exc:
+            complete_scan = False
             if _is_provider_wide_error(exc):
                 log.warning(
                     "ISSUE_SCAN_ABORT project=%s #%s reason=%s",
@@ -433,6 +485,7 @@ def scan(project):
             )
             continue
         except (OSError, ValueError, KeyError, TypeError) as exc:
+            complete_scan = False
             log.warning(
                 "ISSUE_SCAN_ITEM_ERROR project=%s #%s error=%s",
                 project.id,
@@ -468,12 +521,12 @@ def scan(project):
                     rec.pop("retry_after", None)
                     rec.pop("paused", None)
                     rec["failures"] = 0
-                    rec["seen_comment_id"] = latest_cid
                     rec["retry_conv_fingerprint"] = conv_fp
-                    # Consume the change watermark; keep conv_fingerprint intact on delivering
-                    # records so process() still knows the tested commit's requirements changed.
+                    # Keep conv_fingerprint and seen_comment_id intact on delivering records so
+                    # process() sees the requirement change until it actually handles the update.
                     if status == "pr_pending_comment":
                         rec["conv_fingerprint"] = conv_fp
+                        rec["seen_comment_id"] = latest_cid
                 candidates.append((iid, f"resume:{status}:{conv_fp[:12]}"))
                 continue
             if status == "retrying":
@@ -494,15 +547,16 @@ def scan(project):
                 rec.pop("retry_after", None)
                 rec.pop("paused", None)
                 rec["failures"] = 0
-                rec["seen_comment_id"] = latest_cid
+                # Do NOT advance seen_comment_id here; process() advances watermarks once handled.
                 candidates.append((iid, f"update:{conv_fp[:12]}"))
         return candidates, list(records.keys())
 
     candidates, known_ids = update_state(project, _merge)
-    for old_iid in known_ids:
-        if old_iid not in seen:
-            jobs.discard(project, old_iid)
-    queued = jobs.submit_batch(project, candidates)
+    if complete_scan:
+        for old_iid in known_ids:
+            if old_iid not in seen:
+                jobs.discard(project, old_iid)
+    queued = jobs.submit_batch(project, candidates, partial=not complete_scan)
     if queued:
         log.info(
             "ISSUE_SCAN project=%s assigned=%d enqueued=%d",
@@ -672,8 +726,15 @@ def _check_live_unchanged(project, iid, bot_id, expected_conv_fp):
     if not is_open_and_assigned(project, live, bot_id):
         return "unassigned_or_closed"
     comments = project.issue_comments(iid)
-    replies = trusted_comments(project, comments, bot_id)
-    if conversation_fingerprint(live, replies) != expected_conv_fp:
+    member_cache = {}
+    replies = trusted_comments(project, comments, bot_id, member_cache=member_cache)
+    trusted_author = is_trusted_issue_author(
+        project, live, bot_id, member_cache=member_cache
+    )
+    if (
+        conversation_fingerprint(live, replies, include_issue_text=trusted_author)
+        != expected_conv_fp
+    ):
         return "requirements_changed"
     return "ok"
 
@@ -872,6 +933,74 @@ def _finish_pending_comment(project, iid, bot_id, rec):
     )
 
 
+def _find_existing_pr(project, branch, commit_sha, default_branch):
+    """Return (number, url, state) for any matching open/closed/merged PR or MR."""
+    finder = getattr(project, "find_any_pull_request", None)
+    if callable(finder):
+        res = finder(branch, expected_sha=commit_sha, target_branch=default_branch)
+        if isinstance(res, tuple) and len(res) == 3:
+            return res
+    found = project.find_pull_request(
+        branch, expected_sha=commit_sha, target_branch=default_branch
+    )
+    if found is not None:
+        return found[0], found[1], "open"
+    return None
+
+
+def _reconcile_closed_pr(project, iid, rec, pr_num, pr_url, pr_state, conv_fp, seen_cid):
+    """Respect an already-merged or maintainer-closed PR/MR instead of creating a duplicate."""
+    if pr_state == "merged":
+        _save_issue_record(
+            project,
+            iid,
+            {
+                "status": "pr_opened",
+                "rounds": rec.get("rounds", 0),
+                "seen_comment_id": seen_cid,
+                "conv_fingerprint": conv_fp,
+                "pr_number": str(pr_num),
+                "pr_url": pr_url,
+                "branch": rec["branch"],
+                "commit_sha": rec.get("commit_sha", ""),
+                "default_branch": rec.get("default_branch", ""),
+                "files": rec.get("files", []),
+                "failures": 0,
+            },
+        )
+        log.info(
+            "ISSUE_DELIVERED_ALREADY_MERGED project=%s #%s pr=%s",
+            project.id,
+            iid,
+            pr_num,
+        )
+        return
+    _save_issue_record(
+        project,
+        iid,
+        {
+            "status": "blocked",
+            "rounds": rec.get("rounds", 0),
+            "seen_comment_id": seen_cid,
+            "conv_fingerprint": conv_fp,
+            "pr_number": str(pr_num),
+            "pr_url": pr_url,
+            "branch": rec["branch"],
+            "commit_sha": rec.get("commit_sha", ""),
+            "default_branch": rec.get("default_branch", ""),
+            "last_error": "pull_request_closed_by_maintainer",
+            "failures": 0,
+        },
+    )
+    log.info(
+        "ISSUE_DELIVERED_PR_CLOSED project=%s #%s pr=%s state=%s",
+        project.id,
+        iid,
+        pr_num,
+        pr_state,
+    )
+
+
 def _deliver_commit(
     project,
     iid,
@@ -889,16 +1018,56 @@ def _deliver_commit(
     conv_fp,
     seen_cid,
 ):
-    """Push (if needed), verify remote head & requirements, create & verify PR/MR, then comment."""
+    """Push (if needed), verify remote head, default branch & requirements, create & verify PR/MR, then comment."""
     host_prefix = f"https://{project.policy.host}/"
-    existing = project.find_pull_request(
-        branch, expected_sha=commit_sha, target_branch=default_branch
-    )
+    existing = _find_existing_pr(project, branch, commit_sha, default_branch)
     if existing is not None:
+        ex_num, ex_url, ex_state = existing
+        if ex_state not in ("open", "opened"):
+            _reconcile_closed_pr(
+                project,
+                iid,
+                {
+                    "rounds": rounds,
+                    "branch": branch,
+                    "commit_sha": commit_sha,
+                    "default_branch": default_branch,
+                    "files": changed_files,
+                },
+                ex_num,
+                ex_url,
+                ex_state,
+                conv_fp,
+                seen_cid,
+            )
+            return
         pr_num, pr_url = project.verify_pull_request(
-            existing[0], branch, commit_sha, default_branch
+            ex_num, branch, commit_sha, default_branch
         )
     else:
+        live_default, _ = project.default_branch()
+        if live_default != default_branch:
+            log.info(
+                "ISSUE_DEFAULT_BRANCH_CHANGED project=%s #%s old=%s new=%s",
+                project.id,
+                iid,
+                default_branch,
+                live_default,
+            )
+            _save_issue_record(
+                project,
+                iid,
+                {
+                    "status": "retrying",
+                    "rounds": rounds,
+                    "seen_comment_id": seen_cid,
+                    "conv_fingerprint": conv_fp,
+                    "retry_after": 0,
+                    "failures": 0,
+                },
+            )
+            jobs.submit(project, iid, f"base_changed:{live_default}:{time.time_ns()}")
+            return
         remote_sha = project.remote_branch_sha(branch)
         if remote_sha is None:
             if candidate is None:
@@ -924,6 +1093,29 @@ def _deliver_commit(
                 iid,
                 status,
             )
+            return
+        live_default, _ = project.default_branch()
+        if live_default != default_branch:
+            log.info(
+                "ISSUE_DEFAULT_BRANCH_CHANGED project=%s #%s old=%s new=%s",
+                project.id,
+                iid,
+                default_branch,
+                live_default,
+            )
+            _save_issue_record(
+                project,
+                iid,
+                {
+                    "status": "retrying",
+                    "rounds": rounds,
+                    "seen_comment_id": seen_cid,
+                    "conv_fingerprint": conv_fp,
+                    "retry_after": 0,
+                    "failures": 0,
+                },
+            )
+            jobs.submit(project, iid, f"base_changed:{live_default}:{time.time_ns()}")
             return
         _verify_repo_and_bot(project, bot_id)
         pr_num, pr_url = project.create_pull_request(
@@ -1007,8 +1199,14 @@ def process(project, iid):
             )
             return
         comments = project.issue_comments(iid)
-        replies = trusted_comments(project, comments, bot_id)
-        conv_fp = conversation_fingerprint(issue, replies)
+        member_cache = {}
+        replies = trusted_comments(project, comments, bot_id, member_cache=member_cache)
+        trusted_author = is_trusted_issue_author(
+            project, issue, bot_id, member_cache=member_cache
+        )
+        conv_fp = conversation_fingerprint(
+            issue, replies, include_issue_text=trusted_author
+        )
         seen_cid = _latest_trusted_cid(replies)
         state = load_state(project)
         rec = merge_record(
@@ -1025,13 +1223,18 @@ def process(project, iid):
         prior_failures = int((rec or {}).get("failures", 0))
         if rec and rec.get("status") == "delivering":
             req_changed = _has_requirement_change(rec, conv_fp, replies)
-            # Always reconcile an already-created remote PR/MR first so we never open a duplicate.
-            existing = project.find_pull_request(
-                rec["branch"],
-                expected_sha=rec["commit_sha"],
-                target_branch=rec["default_branch"],
+            # Always reconcile an already-created remote PR/MR (including closed/merged) first
+            # so we never duplicate a PR or override a maintainer's close decision.
+            existing = _find_existing_pr(
+                project, rec["branch"], rec["commit_sha"], rec["default_branch"]
             )
             if existing is not None:
+                ex_num, ex_url, ex_state = existing
+                if ex_state not in ("open", "opened"):
+                    _reconcile_closed_pr(
+                        project, iid, rec, ex_num, ex_url, ex_state, conv_fp, seen_cid
+                    )
+                    return
                 _deliver_commit(
                     project,
                     iid,
@@ -1214,6 +1417,17 @@ def process(project, iid):
 
         patch_text = outcome["patch"]
         for fix_round in range(MAX_FIX_ROUNDS + 1):
+            live_status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+            if live_status != "ok":
+                if live_status == "requirements_changed":
+                    jobs.submit(project, iid, f"changed:{time.time_ns()}")
+                log.info(
+                    "ISSUE_SKIPPED project=%s #%s %s_before_verify",
+                    project.id,
+                    iid,
+                    live_status,
+                )
+                return
             commit_msg = checked(result["commit_message"], project.policy.host)
             with workspace.candidate_commit(
                 snapshot, base_sha, patch_text, commit_msg, bot
@@ -1222,6 +1436,17 @@ def process(project, iid):
                 proof_status = proof.get("status")
                 if proof_status == "失败":
                     if fix_round < MAX_FIX_ROUNDS:
+                        live_status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+                        if live_status != "ok":
+                            if live_status == "requirements_changed":
+                                jobs.submit(project, iid, f"changed:{time.time_ns()}")
+                            log.info(
+                                "ISSUE_SKIPPED project=%s #%s %s_before_fix",
+                                project.id,
+                                iid,
+                                live_status,
+                            )
+                            return
                         log.info(
                             "ISSUE_TEST_RETRY project=%s #%s fix_round=%d",
                             project.id,
@@ -1404,16 +1629,29 @@ def record_failure(project, iid, reason):
         f"连续处理失败 {MAX_CONSECUTIVE_FAILURES} 次（最近错误：{safe_reason}），"
         "已暂停自动重试以防止重复消耗额度。请在修复问题或补充信息后回复本 Issue 以恢复。"
     )
+    comment_cid = None
+    can_notify_feishu = True
     try:
         bot = project.identity()
         live = project.issue(iid)
-        if is_open_and_assigned(project, live, bot["id"]):
+        if not is_open_and_assigned(project, live, bot["id"]):
+            can_notify_feishu = False
+        else:
             comments = project.issue_comments(iid)
-            replies = trusted_comments(project, comments, bot["id"])
-            conv_fp = conversation_fingerprint(live, replies)
+            member_cache = {}
+            replies = trusted_comments(
+                project, comments, bot["id"], member_cache=member_cache
+            )
+            trusted_author = is_trusted_issue_author(
+                project, live, bot["id"], member_cache=member_cache
+            )
+            conv_fp = conversation_fingerprint(
+                live, replies, include_issue_text=trusted_author
+            )
             seen_cid = _latest_trusted_cid(replies)
             body = format_blocked_comment(project, iid, notice)
             cid, _ = _post_comment(project, iid, body, bot["id"])
+            comment_cid = cid
 
             def _mark(state):
                 cur = dict(state["issues"].get(iid) or rec)
@@ -1423,15 +1661,36 @@ def record_failure(project, iid, reason):
                 state["issues"][iid] = cur
 
             update_state(project, _mark)
+    except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning(
+            "ISSUE_BREAKER_COMMENT_FAILED project=%s #%s reason=%s",
+            project.id,
+            iid,
+            exc if isinstance(exc, Failure) else type(exc).__name__,
+        )
+
+    if can_notify_feishu:
+        fp_hint = (rec.get("conv_fingerprint") or "init")[:12]
+        dedupe = (
+            f"fail-{comment_cid}"
+            if comment_cid
+            else f"breaker-{fp_hint}-{failures}-{safe_reason[:24]}"
+        )
+        try:
             feishu.notify_issue(
                 project,
                 iid,
                 "blocked",
-                dedupe_suffix=f"fail-{cid}",
+                dedupe_suffix=dedupe,
                 summary=notice,
             )
-    except (Failure, OSError, ValueError, KeyError, TypeError):
-        pass
+        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+            log.warning(
+                "ISSUE_BREAKER_FEISHU_FAILED project=%s #%s reason=%s",
+                project.id,
+                iid,
+                exc if isinstance(exc, Failure) else type(exc).__name__,
+            )
 
 
 def run_worker():

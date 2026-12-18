@@ -160,6 +160,8 @@ esac
         link = self.root / "priv-link"
         link.symlink_to(priv)
         self.run_bot("prepare", "669", sha, str(link), success=False)
+        self.run_bot("prepare", "669", sha, f"{link}/", success=False)
+        self.run_bot("prepare", "669", sha, f"{link}///", success=False)
 
     def test_examples_review_same_repository_without_publishing(self):
         for filename, provider in (
