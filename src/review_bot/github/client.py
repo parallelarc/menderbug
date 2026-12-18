@@ -3,12 +3,15 @@
 import fcntl
 import hashlib
 import http.client
+import base64
+import hashlib
 import json
 import logging
 import math
 import re
 import ssl
 import time
+from urllib.parse import quote
 
 from review_bot import paths
 from review_bot.projects import Failure, is_draft, secret
@@ -158,8 +161,178 @@ class GitHubProject:
 
     def check(self):
         self.api("/pulls?state=open&per_page=1")
+        if self.policy.auto_issues:
+            self.identity()
+            self.api("/issues?state=open&per_page=1")
         if self.policy.webhook:
             secret(f"GITHUB_WEBHOOK_SECRET_{self.policy.project_id}")
+
+    def default_branch(self):
+        info = self.api("")
+        if (
+            info.get("id") != self.policy.project_id
+            or str(info.get("full_name", "")).casefold()
+            != self.policy.path.casefold()
+        ):
+            raise Failure("github_repository_mismatch")
+        branch = info.get("default_branch")
+        if not isinstance(branch, str) or not branch:
+            raise Failure("github_default_branch_missing")
+        ref = self.api(f"/git/ref/heads/{quote(branch, safe='/')}")
+        return branch, sha((ref.get("object") or {}).get("sha"))
+
+    def default_lock_digest(self):
+        branch, head = self.default_branch()
+        try:
+            blob = self.api(f"/contents/uv.lock?ref={head}")
+        except Failure as exc:
+            if str(exc) == "github_http_404":
+                return branch, head, None
+            raise
+        if not isinstance(blob, dict) or blob.get("encoding") != "base64":
+            return branch, head, None
+        raw = base64.b64decode(blob.get("content") or "")
+        return branch, head, hashlib.sha256(raw).hexdigest()
+
+    def remote_branch_sha(self, branch):
+        try:
+            ref = self.api(f"/git/ref/heads/{quote(branch, safe='/')}")
+            return sha((ref.get("object") or {}).get("sha"))
+        except Failure as exc:
+            if str(exc) == "github_http_404":
+                return None
+            raise
+
+    def remote_branch_exists(self, branch):
+        return self.remote_branch_sha(branch) is not None
+
+    def verify_pull_request(self, number, branch, expected_sha, target_branch):
+        pr = self.pull(number)
+        head = pr.get("head") or {}
+        base = pr.get("base") or {}
+        if (
+            pr.get("state") != "open"
+            or is_draft(pr)
+            or head.get("ref") != branch
+            or head.get("sha") != expected_sha
+            or (head.get("repo") or {}).get("id") != self.policy.project_id
+            or base.get("ref") != target_branch
+            or (base.get("repo") or {}).get("id") != self.policy.project_id
+        ):
+            raise Failure("pull_request_verification_failed")
+        return str(pr["number"]), pr["html_url"]
+
+    def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
+        owner = self.policy.path.split("/", 1)[0]
+        rows = self.api(
+            f"/pulls?state=open&head={quote(f'{owner}:{branch}', safe='')}&per_page=5"
+        )
+        if not isinstance(rows, list):
+            raise Failure("invalid_github_page")
+        for row in rows:
+            head = row.get("head") or {}
+            base = row.get("base") or {}
+            if (
+                row.get("state") == "open"
+                and not is_draft(row)
+                and head.get("ref") == branch
+                and (head.get("repo") or {}).get("id") == self.policy.project_id
+                and (base.get("repo") or {}).get("id") == self.policy.project_id
+                and (expected_sha is None or head.get("sha") == expected_sha)
+                and (target_branch is None or base.get("ref") == target_branch)
+            ):
+                return str(row["number"]), row["html_url"]
+        return None
+
+    def assigned_issues(self, bot):
+        login = bot["login"]
+        bot_id = bot["id"]
+        result = []
+        for row in self.pages(
+            f"/issues?state=open&assignee={quote(login, safe='')}"
+        ):
+            if "pull_request" in row:
+                continue
+            assignees = row.get("assignees") or []
+            if any(a.get("id") == bot_id for a in assignees if isinstance(a, dict)):
+                result.append(row)
+        return result
+
+    def issue(self, iid):
+        row = self.api(f"/issues/{int(iid)}")
+        if "pull_request" in row or row.get("number") != int(iid):
+            raise Failure("github_issue_mismatch")
+        return row
+
+    def issue_comments(self, iid):
+        return list(self.pages(f"/issues/{int(iid)}/comments"))
+
+    def is_trusted_commenter(self, comment, bot_id):
+        user = comment.get("user") or {}
+        if user.get("id") == bot_id:
+            return False
+        assoc = comment.get("author_association")
+        if assoc in ("OWNER", "COLLABORATOR"):
+            return True
+        if assoc == "MEMBER" and isinstance(user.get("login"), str) and user["login"]:
+            # Organization membership alone does not prove repository access.
+            try:
+                perm = self.api(
+                    f"/collaborators/{quote(user['login'], safe='')}/permission"
+                )
+            except Failure as exc:
+                if str(exc) in ("github_http_403", "github_http_404"):
+                    return False
+                raise
+            return isinstance(perm, dict) and (
+                perm.get("permission") in ("admin", "maintain", "write", "triage")
+                or perm.get("role_name") in ("admin", "maintain", "write", "triage")
+            )
+        return False
+
+    def post_issue_comment(self, iid, body, *, bot_id=None):
+        self.verify()
+        res = self.api(f"/issues/{int(iid)}/comments", {"body": body}, "POST")
+        cid = str(res["id"])
+        saved = self.api(f"/issues/comments/{cid}")
+        if (
+            saved.get("body", "").strip() != body.strip()
+            or (bot_id is not None and (saved.get("user") or {}).get("id") != bot_id)
+        ):
+            raise Failure("issue_comment_mismatch")
+        return cid, saved.get("html_url", "")
+
+    def react_issue(self, iid, emoji="eyes", *, comment_id=None):
+        self.verify()
+        path = (
+            f"/issues/comments/{int(comment_id)}/reactions"
+            if comment_id is not None
+            else f"/issues/{int(iid)}/reactions"
+        )
+        self.api(path, {"content": emoji}, "POST")
+        return True
+
+    def create_pull_request(
+        self, title, head_branch, base_branch, body, *, expected_sha=None
+    ):
+        self.verify()
+        res = self.api(
+            "/pulls",
+            {
+                "title": title,
+                "head": head_branch,
+                "base": base_branch,
+                "body": body,
+                "draft": False,
+            },
+            "POST",
+        )
+        number = str(res["number"])
+        if expected_sha is not None:
+            return self.verify_pull_request(
+                number, head_branch, expected_sha, base_branch
+            )
+        return number, res["html_url"]
 
     def pull(self, iid):
         pr = self.api(f"/pulls/{int(iid)}")
@@ -271,6 +444,14 @@ class GitHubProject:
         for iid, head in state["pending"]:
             review.enqueue(self, iid, head)
         review.resume_notes(self, skipped)
+        if self.policy.auto_issues:
+            from review_bot.issues import worker as issue_worker
+
+            try:
+                issue_worker.scan(self)
+            except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+                reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+                log.warning("ISSUE_SCAN_FAILED project=%s reason=%s", self.id, reason)
         return len(opened)
 
     def listen(self, review, ready, wake):

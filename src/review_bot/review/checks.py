@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
@@ -15,6 +16,7 @@ from review_bot.projects import Failure
 
 DOCKER = "docker"
 BROKER = None
+BROKER_LOCK = threading.Lock()
 CONFIG = APP / "checks.toml"
 
 
@@ -192,7 +194,7 @@ def execute(image, archive, command, sha):
     }
 
 
-def verify(repo, pid, sha):
+def verify(repo, pid, sha, *, before_send=None):
     profile = local_checks(pid) if BROKER is not None else None
     if profile is None:
         return {"status": "未配置测试", "sha": sha}
@@ -204,8 +206,15 @@ def verify(repo, pid, sha):
             return {"status": "环境不可用", "sha": sha, "reason": "缺少有效的 uv.lock"}
         digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
     with tempfile.TemporaryFile() as archive:
-        # Include only this commit and its tree. Tests can inspect the actual Git HEAD.
-        objects = repo.git("ls-tree", "-r", "-t", "--format=%(objectname)", sha)
+        # Include only this commit and its superproject trees/blobs (skip mode 160000 submodule gitlinks).
+        tree_entries = repo.git(
+            "ls-tree", "-r", "-t", "--format=%(objectmode) %(objectname)", sha
+        )
+        objects = "".join(
+            line.split(" ", 1)[1] + "\n"
+            for line in tree_entries.splitlines()
+            if " " in line and not line.startswith("160000 ")
+        )
         root = repo.git("rev-parse", sha + "^{tree}")
         subprocess.run(
             ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
@@ -217,10 +226,15 @@ def verify(repo, pid, sha):
             timeout=90,
         )
         request = json.dumps([pid, sha, digest]).encode()
-        socket.send_fds(BROKER, [request], [archive.fileno()])
-        result = json.loads(BROKER.recv(256 * 1024))
+        with BROKER_LOCK:
+            if before_send is not None:
+                before_send()
+            socket.send_fds(BROKER, [request], [archive.fileno()])
+            result = json.loads(BROKER.recv(256 * 1024))
         if "failure" in result:
             raise Failure(result["failure"])
+        if result.get("sha") != sha:
+            raise Failure("broker_response_mismatch")
         return result
 
 
@@ -239,11 +253,11 @@ def run_checks(pid, sha, digest, profile, archive):
     }
 
 
-def evidence(repo, pid, sha, base):
-    head = verify(repo, pid, sha)
+def evidence(repo, pid, sha, base, *, before_send=None):
+    head = verify(repo, pid, sha, before_send=before_send)
     if head["status"] == "失败" and sha != base:
         try:
-            head["comparison"] = verify(repo, pid, base)
+            head["comparison"] = verify(repo, pid, base, before_send=before_send)
         except (Failure, subprocess.SubprocessError, OSError):
             head["comparison"] = {"status": "基线验证不可用", "sha": base}
     return head

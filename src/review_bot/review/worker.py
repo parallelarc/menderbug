@@ -9,7 +9,7 @@ from datetime import datetime
 
 from review_bot.paths import REPORTS
 from review_bot.projects import Failure, is_draft
-from review_bot.publication import delivery
+from review_bot.publication import delivery, feishu
 from review_bot.publication.notes import preferred
 from review_bot.review import admission, checks
 from review_bot.review.codex import EFFORT, SKILL_REV, ReviewError, run_codex
@@ -174,7 +174,13 @@ def review(project, iid, sha, path):
     # A fork grant covers one head. Never execute an earlier fork revision
     # when a failed check needs a comparison against a known baseline.
     comparison = base if project.policy.fork_approvals.get(iid) == sha else start
-    proof = checks.evidence(repo, project.id, sha, comparison)
+    proof = checks.evidence(
+        repo,
+        project.id,
+        sha,
+        comparison,
+        before_send=lambda: project.require_head(iid, sha),
+    )
     log.info("DOCKER_CHECKS %s sha=%s status=%s", label, sha, proof["status"])
     verification = proof.copy()
     if "comparison" in proof:
@@ -232,6 +238,13 @@ def needs_work(project, iid, sha, *, current=True):
     """Retain scan retries until the report and any note are durable."""
     path = report_path(project, iid, sha)
     policy = project.policy
+    if (
+        current
+        and policy.notifies_feishu(iid)
+        and path.with_suffix(".feishu.deferred").is_file()
+        and not path.with_suffix(".feishu.json").is_file()
+    ):
+        return True
     if path.with_suffix(".sent.md").is_file():
         return False
     if not preferred(path).is_file():
@@ -352,9 +365,19 @@ def worker():
                 # The author can switch back to draft while a job is waiting or retrying.
                 project.require_head(iid, sha)
                 review(project, iid, sha, path)
+                comment_url = None
+                can_notify = True
                 if project.policy.publish == "queue" or project.policy.publishes(iid):
                     step = "NOTE"
-                    delivery.publish(project, iid, sha, path)
+                    comment_url = delivery.publish(project, iid, sha, path)
+                    if (
+                        project.policy.publishes(iid)
+                        and not path.with_suffix(".sent.md").is_file()
+                    ):
+                        can_notify = False
+                if can_notify and project.policy.notifies_feishu(iid):
+                    step = "FEISHU"
+                    feishu.notify(project, iid, sha, path, comment_url=comment_url)
                 break
             except (
                 Failure,
@@ -398,6 +421,15 @@ def worker():
                         "PENDING"
                         if path.with_suffix(".pending.md").exists()
                         else "FAILED",
+                        project.id,
+                        iid,
+                        sha,
+                        reason,
+                    )
+                    break
+                if step == "FEISHU":
+                    log.error(
+                        "FEISHU_FAILED project=%s mr=%s sha=%s reason=%s",
                         project.id,
                         iid,
                         sha,

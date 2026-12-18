@@ -1,4 +1,4 @@
-# Only used with compose.checks.yaml. Each command runs in a fresh test container.
+# Optional per-repository test commands. Each command runs in a fresh network-disabled container.
 # Use trusted commands and enable only for repositories you trust.
 [12345]
 use_uv_lock = false
