@@ -237,11 +237,11 @@ def check_projects(policies, profiles):
                             == 0
                         )
                         if cached:
-                            hint = f"请运行: docker compose run --rm prepare {project.id} {head}"
+                            hint = f"请运行: ./bot prepare {project.id} {head} [私有依赖目录]"
                         else:
                             hint = (
                                 "本地 Git 缓存尚未包含该提交，请先运行服务同步缓存后再执行: "
-                                f"docker compose run --rm prepare {project.id} {head}"
+                                f"./bot prepare {project.id} {head} [私有依赖目录]"
                             )
                         print(
                             f"⚠️  {policy.path} 默认分支 {branch} ({head[:12]}) 的 uv.lock 依赖镜像未就绪 "

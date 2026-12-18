@@ -962,6 +962,7 @@ def _deliver_commit(
 def _agent_context(project, snapshot, base_sha):
     digest = None
     commands = []
+    use_uv_lock = False
     try:
         profile = checks.local_checks(project.id) if checks.CONFIG.is_file() else None
     except (OSError, ValueError):
@@ -970,17 +971,19 @@ def _agent_context(project, snapshot, base_sha):
         commands = [
             agent.redact_sensitive(c)[:200] for c in profile.get("commands") or []
         ]
-        if profile.get("use_uv_lock"):
+        use_uv_lock = bool(profile.get("use_uv_lock"))
+        if use_uv_lock:
             if snapshot.git("ls-tree", base_sha, "--", "uv.lock").startswith(
                 ("100644 ", "100755 ")
             ):
                 lock_bytes = snapshot.git("show", f"{base_sha}:uv.lock").encode("utf-8")
                 digest = hashlib.sha256(lock_bytes).hexdigest()
-    return digest, commands
+    return digest, commands, use_uv_lock
 
 
-def _run_agent(project, snapshot, base_sha, payload):
-    digest, commands = _agent_context(project, snapshot, base_sha)
+def _run_agent(project, snapshot, base_sha, payload, *, digest=None, commands=None):
+    if digest is None and commands is None:
+        digest, commands, _ = _agent_context(project, snapshot, base_sha)
     agent_payload = dict(payload)
     if commands:
         agent_payload["check_commands"] = commands
@@ -1116,6 +1119,56 @@ def process(project, iid):
         rounds = int((rec or {}).get("rounds", 0))
         default_branch, base_sha = project.default_branch()
         snapshot = workspace.fetch_snapshot(project, base_sha)
+        digest, commands, use_uv_lock = _agent_context(project, snapshot, base_sha)
+        if use_uv_lock:
+            if not digest:
+                reason = (
+                    "项目已启用锁定依赖测试，但基线分支缺少有效的 uv.lock，"
+                    "已跳过本次自动编码以避免无效消耗额度。请补齐锁定依赖后在本 Issue 回复继续。"
+                )
+                _handle_blocked(
+                    project,
+                    iid,
+                    bot_id,
+                    rounds,
+                    conv_fp,
+                    seen_cid,
+                    reason,
+                    archive_prefix="lock-missing",
+                )
+                log.warning(
+                    "ISSUE_LOCK_MISSING project=%s #%s base=%s",
+                    project.id,
+                    iid,
+                    base_sha,
+                )
+                return
+            ready, tag = agent.has_test_image(project.id, digest)
+            if not ready:
+                reason = (
+                    f"项目已启用锁定依赖测试，但本机尚未准备基线分支当前 uv.lock 对应的依赖镜像（{tag}），"
+                    "已跳过本次自动编码以避免在缺依赖环境中无效消耗额度。"
+                    "请在本机维护目录准备好该提交的可信依赖后，在本 Issue 回复继续。"
+                )
+                _handle_blocked(
+                    project,
+                    iid,
+                    bot_id,
+                    rounds,
+                    conv_fp,
+                    seen_cid,
+                    reason,
+                    archive_prefix="lock-image-missing",
+                )
+                log.warning(
+                    "ISSUE_LOCK_IMAGE_MISSING project=%s #%s tag=%s cmd='./bot prepare %s %s'",
+                    project.id,
+                    iid,
+                    tag,
+                    project.id,
+                    base_sha,
+                )
+                return
         payload = _conversation_payload(
             project,
             iid,
@@ -1137,7 +1190,9 @@ def process(project, iid):
         )
         _acknowledge_start(project, iid, rec, conv_fp, seen_cid)
 
-        outcome = _run_agent(project, snapshot, base_sha, payload)
+        outcome = _run_agent(
+            project, snapshot, base_sha, payload, digest=digest, commands=commands
+        )
         result = outcome["result"]
         decision = result["decision"]
 
@@ -1178,7 +1233,14 @@ def process(project, iid):
                             "previous_patch": patch_text,
                             "previous_test_failure": _redact_proof(proof),
                         }
-                        outcome = _run_agent(project, snapshot, base_sha, retry_payload)
+                        outcome = _run_agent(
+                            project,
+                            snapshot,
+                            base_sha,
+                            retry_payload,
+                            digest=digest,
+                            commands=commands,
+                        )
                         result = outcome["result"]
                         if result["decision"] == "clarify":
                             _handle_clarify(

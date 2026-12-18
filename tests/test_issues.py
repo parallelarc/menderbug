@@ -1296,3 +1296,72 @@ class IssueFlow(unittest.TestCase):
             workspace.push_branch(project, repo_mock, self.base_sha, "bot/issue-81")
         push_args = repo_mock.git.call_args.args
         self.assertIn("--force-with-lease=refs/heads/bot/issue-81:", push_args)
+
+    def test_missing_locked_image_blocks_before_invoking_codex(self):
+        project = self.make_github_project()
+        issue = {
+            "number": 91,
+            "state": "open",
+            "title": "Need locked deps",
+            "body": "Fix logic",
+            "assignees": [BOT_GH],
+        }
+        posted = []
+        project.issue.return_value = issue
+        project.issue_comments.return_value = []
+        project.post_issue_comment.side_effect = lambda iid, b, **kw: (
+            posted.append(b) or (str(910 + len(posted)), "")
+        )
+        checks_file = self.root / "checks.toml"
+        checks_file.write_text(
+            f'["{project.id}"]\nuse_uv_lock = true\ncommands = ["pytest"]\n',
+            encoding="utf-8",
+        )
+        # 1. Missing uv.lock on base commit fails fast before calling Codex.
+        with (
+            patch.object(checks, "CONFIG", checks_file),
+            patch.object(agent, "solve") as solve_mock,
+        ):
+            worker.process(project, "91")
+        solve_mock.assert_not_called()
+        project.react_issue.assert_not_called()
+        self.assertEqual(len(posted), 1)
+        self.assertIn("缺少有效的 uv.lock", posted[0])
+
+        # 2. Present uv.lock without prepared image fails fast before calling Codex.
+        project2 = self.make_github_project()
+        posted2 = []
+        issue2 = dict(issue, number=92)
+        project2.issue.return_value = issue2
+        project2.issue_comments.return_value = []
+        project2.post_issue_comment.side_effect = lambda iid, b, **kw: (
+            posted2.append(b) or (str(920 + len(posted2)), "")
+        )
+        with (
+            patch.object(checks, "CONFIG", checks_file),
+            patch.object(
+                self.snapshot,
+                "git",
+                side_effect=lambda *args, **kw: (
+                    "100644 blob abc uv.lock\n" if args[0] == "ls-tree" else "version = 1\n"
+                ),
+            ),
+            patch.object(
+                agent,
+                "has_test_image",
+                return_value=(False, f"local/mr-test-{project2.id}:deadbeef12345678"),
+            ),
+            patch.object(agent, "solve") as solve_mock2,
+        ):
+            worker.process(project2, "92")
+        solve_mock2.assert_not_called()
+        project2.react_issue.assert_not_called()
+        self.assertEqual(len(posted2), 1)
+        self.assertIn("local/mr-test-github-7:deadbeef12345678", posted2[0])
+
+        # 3. agent_image_for never silently falls back to bare BASE_IMAGE when digest is given.
+        with (
+            patch.object(checks, "image_for", side_effect=Failure("missing")),
+            self.assertRaisesRegex(Failure, "missing_locked_image"),
+        ):
+            agent.agent_image_for("github-7", "a" * 64)

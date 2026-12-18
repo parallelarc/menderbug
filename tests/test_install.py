@@ -136,6 +136,31 @@ esac
         self.assertTrue(trusted_dir.is_dir())
         self.assertEqual(trusted_dir.stat().st_mode & 0o777, 0o700)
 
+    def test_prepare_validates_arguments_and_mounts_optional_private_site(self):
+        sha = "a" * 40
+        docker = self.root / "docker"
+        docker.write_text("""#!/bin/sh
+echo "$*" >> prepare_calls
+case "$*" in
+    "compose run --help") echo '  --pull string' ;;
+    "compose up --help") printf '  --pull string\\n  --wait\\n  --wait-timeout int\\n' ;;
+esac
+""")
+        docker.chmod(0o700)
+        priv = self.root / "site-packages"
+        priv.mkdir()
+        self.run_bot("prepare", "669", sha, str(priv), success=True)
+        calls = (self.root / "prepare_calls").read_text()
+        self.assertIn(f"compose run --rm -v {priv.resolve()}:/private:ro prepare 669 {sha}", calls)
+        self.run_bot("prepare", "github-7", sha, success=True)
+        calls2 = (self.root / "prepare_calls").read_text()
+        self.assertIn(f"compose run --rm prepare github-7 {sha}", calls2)
+        self.run_bot("prepare", "0", sha, success=False)
+        self.run_bot("prepare", "669", "shortsha", success=False)
+        link = self.root / "priv-link"
+        link.symlink_to(priv)
+        self.run_bot("prepare", "669", sha, str(link), success=False)
+
     def test_examples_review_same_repository_without_publishing(self):
         for filename, provider in (
             ("projects.toml", "gitlab"),

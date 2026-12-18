@@ -214,11 +214,11 @@ def agent_image_for(pid, digest):
     base_ref = None
     base_id = None
     if digest:
+        base_ref = f"local/mr-test-{pid}:{digest[:16]}"
         try:
             base_id = checks.image_for(pid, digest)
-            base_ref = f"local/mr-test-{pid}:{digest[:16]}"
-        except (Failure, OSError, subprocess.SubprocessError):
-            base_id = None
+        except (Failure, OSError, subprocess.SubprocessError) as exc:
+            raise Failure(f"missing_locked_image:{base_ref}") from exc
     if base_id is None:
         base_id = _inspect_image_id(BASE_IMAGE)
         if base_id is not None:

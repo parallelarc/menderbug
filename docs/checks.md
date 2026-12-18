@@ -40,7 +40,9 @@ docker build --network none -f docker/BuildTools.Dockerfile -t local/mr-test-bui
 监听进程和调度进程使用不同的权限组。仓库令牌和 Codex 登录文件位于监听进程的私有目录，只有监听进程获得目录访问组。即使原生卷上两个进程需要相同的文件所有者 UID，调度进程也无法直接打开凭证文件。只有调度进程获得 Docker 套接字所属组。引擎权限本身仍具有前述风险。
 
 ```sh
-docker compose run --rm prepare "$PROJECT_ID" "$COMMIT_SHA"
+./bot prepare "$PROJECT_ID" "$COMMIT_SHA"
+# 含私有或 Git 依赖时附带私有 site-packages 目录：
+./bot prepare "$PROJECT_ID" "$COMMIT_SHA" "$PRIVATE_SITE"
 ```
 
 含私有或 Git 依赖时，在 `prepare` 前加 `-v "$PRIVATE_SITE:/private:ro"`，将可信的已安装纯 Python 包目录挂载到 `/private`。目录需包含匹配版本的包和安装元数据，Git 依赖还需对应修订记录。工具按锁摘要校验公共 wheel，并将私有包文件复制到预备目录。不要分享这些缓存和镜像。

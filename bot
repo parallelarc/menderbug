@@ -17,6 +17,8 @@ usage() {
 ./bot token github|gitlab ID  从标准输入添加单个仓库令牌
 ./bot feishu app-id|app-secret|receive-id github|gitlab ID
                               从标准输入添加单个仓库的飞书配置
+./bot prepare ID SHA [PRIVATE_SITE]
+                              为指定提交准备可信锁定依赖（trusted-deps/）
 ./bot check                   构建镜像并检查登录、配置和仓库连接
 ./bot up                      通过检查后启动或更新服务
 ./bot status                  检查容器健康状态
@@ -160,6 +162,35 @@ status() {
         fail "容器尚未健康，请按 INSTALL.md 排查。"
 }
 
+prepare_deps() {
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || fail "用法：./bot prepare ID SHA [PRIVATE_SITE]"
+    pid=$1
+    sha=$2
+    case "$pid" in
+        github-*) num=${pid#github-} ;;
+        *) num=$pid ;;
+    esac
+    case "$num" in
+        ''|*[!0-9]*|0*) fail "项目编号应为正整数或 github-<正整数>。" ;;
+    esac
+    case "$sha" in
+        *[!0-9a-f]*) fail "提交 SHA 应为 40 位小写十六进制哈希。" ;;
+    esac
+    [ "${#sha}" -eq 40 ] || fail "提交 SHA 应为 40 位小写十六进制哈希。"
+    if [ -e .env ] || [ -L .env ]; then private_file .env; fi
+    check_compose prepare
+    if [ ! -e trusted-deps ] && [ ! -L trusted-deps ]; then
+        initialize_dir trusted-deps >/dev/null
+    fi
+    [ -d trusted-deps ] && [ ! -L trusted-deps ] || fail "trusted-deps 应为普通目录，请运行 ./bot init。"
+    if [ "$#" -eq 3 ]; then
+        [ -d "$3" ] && [ ! -L "$3" ] || fail "私有依赖目录应为普通目录：$3"
+        priv=$(CDPATH='' cd -P "$3" && pwd) || fail "无法解析私有依赖目录：$3"
+        exec docker compose run --rm -v "${priv}:/private:ro" prepare "$pid" "$sha"
+    fi
+    exec docker compose run --rm prepare "$pid" "$sha"
+}
+
 case "${1:-help}" in
     init)
         [ "$#" -eq 1 ] || fail "请使用 ./bot init。"
@@ -170,6 +201,7 @@ case "${1:-help}" in
         exit 0 ;;
     token) shift; add_token "$@"; exit 0 ;;
     feishu) shift; add_feishu "$@"; exit 0 ;;
+    prepare) shift; prepare_deps "$@"; exit 0 ;;
     help|-h|--help) usage; exit 0 ;;
     doctor|check|up|status) [ "$#" -eq 1 ] || fail "请运行 ./bot help 查看用法。" ;;
     *) usage >&2; exit 1 ;;
