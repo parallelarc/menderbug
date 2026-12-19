@@ -90,7 +90,7 @@ def format_clarify_comment(
         lines.append(f"{idx}. {safe_outbound_text(q, host)}")
     lines += [
         "",
-        "请直接在本 Issue 回复补充说明（项目成员也可编辑 Issue 正文并回复确认），确认后我将继续实现。",
+        "请由项目成员直接在本 Issue 评论中回复补充说明，确认后我将继续实现。",
         "",
         f"<!-- issue-bot:{project.id}:{int(iid)}:{_fp_segment(conv_fp)}clarify:r{round_num} -->",
     ]

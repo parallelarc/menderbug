@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -116,22 +117,22 @@ def _live_secret_byte_needles(live_secrets):
 
 
 def _added_lines_from_diff(diff_text):
-    """Extract added lines inside unified diff hunks without dropping '++...' content lines."""
+    """Extract added lines inside unified diff hunks splitting strictly on LF ('\\n')."""
     added = []
     in_hunk = False
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
+    for raw_line in diff_text.split("\n"):
+        if raw_line.startswith("diff --git "):
             in_hunk = False
             continue
-        if line.startswith("@@ "):
+        if raw_line.startswith("@@ "):
             in_hunk = True
             continue
         if not in_hunk:
-            if line.startswith("+") and not line.startswith("+++ "):
-                added.append(line[1:])
+            if raw_line.startswith("+") and not raw_line.startswith("+++ "):
+                added.append(raw_line[1:])
             continue
-        if line.startswith("+"):
-            added.append(line[1:])
+        if raw_line.startswith("+"):
+            added.append(raw_line[1:])
     return "\n".join(added)
 
 
@@ -164,6 +165,107 @@ def _scan_file_bounded(target, secret_needles, *, check_credential_patterns=Fals
     return size
 
 
+def _stream_staged_added_diff(
+    repo,
+    base_sha,
+    max_bytes=MAX_TOTAL_SCANNED_BYTES,
+    timeout=180,
+):
+    """Stream added '+' lines from staged git diff with strict byte and wall-clock bounds."""
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": "https",
+    }
+    proc = subprocess.Popen(
+        [
+            "/usr/bin/git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--cached",
+            "-M",
+            "--diff-filter=d",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-U0",
+            base_sha,
+        ],
+        cwd=repo.repo,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    timed_out = False
+
+    def _kill_on_timeout():
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    kept = []
+    kept_bytes = 0
+    in_hunk = False
+    buf = b""
+    try:
+        while True:
+            chunk = proc.stdout.read(SCAN_CHUNK_BYTES)
+            if timed_out:
+                raise Failure("git_diff_timeout")
+            if not chunk:
+                lines = [buf] if buf else []
+                buf = b""
+            else:
+                buf += chunk
+                if b"\n" not in buf:
+                    if len(buf) > MAX_SINGLE_FILE_BYTES:
+                        raise Failure("patch_file_too_large")
+                    continue
+                parts = buf.split(b"\n")
+                buf = parts.pop()
+                lines = parts
+            for raw in lines:
+                if raw.startswith(b"diff --git "):
+                    in_hunk = False
+                elif raw.startswith(b"@@ "):
+                    in_hunk = True
+                elif raw.startswith(b"+") and (in_hunk or not raw.startswith(b"+++ ")):
+                    kept_bytes += len(raw) + 1
+                    if kept_bytes > max_bytes:
+                        raise Failure("patch_file_too_large")
+                    kept.append(raw.decode("utf-8", "replace"))
+            if not chunk:
+                break
+        rc = proc.wait(timeout=10)
+        if timed_out:
+            raise Failure("git_diff_timeout")
+        if rc != 0:
+            raise Failure("git_diff_failed")
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.wait(timeout=10)
+    if not kept:
+        return ""
+    return "@@ -0,0 +1 @@\n" + "\n".join(kept)
+
+
 def _parse_binary_numstat(numstat_z):
     """Return paths Git classifies as binary (including NUL-delimited rename records)."""
     binary = set()
@@ -193,7 +295,7 @@ def validate_patch_and_files_safe(
     patch_bytes,
     changed_names,
     *,
-    staged_diff_text="",
+    staged_diff_text=None,
     binary_names=frozenset(),
 ):
     """Reject credential patterns in added hunks/binary blobs and live secrets anywhere in changed files.
@@ -213,7 +315,7 @@ def validate_patch_and_files_safe(
         part
         for part in (
             _added_lines_from_diff(patch_preview),
-            _added_lines_from_diff(staged_diff_text),
+            _added_lines_from_diff(staged_diff_text or ""),
         )
         if part
     )
@@ -226,7 +328,7 @@ def validate_patch_and_files_safe(
                 raise Failure("sensitive_content_in_patch")
 
     # If callers did not pass staged_diff_text (e.g. direct unit test call), scan all files for credential patterns too.
-    force_all_patterns = not staged_diff_text and not added_sample
+    force_all_patterns = (staged_diff_text is None) and not added_sample
     root = Path(repo_root).resolve()
     total_scanned = 0
     for rel in changed_names:
@@ -316,7 +418,7 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
                 "diff",
                 "--cached",
                 "--no-renames",
-                "--diff-filter=ACMR",
+                "--diff-filter=d",
                 "--name-only",
                 "-z",
                 base_sha,
@@ -324,7 +426,7 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
             raw_numstat = repo.git_bytes(
                 "diff",
                 "--cached",
-                "--no-renames",
+                "-M",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -336,19 +438,19 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
         names = [p for p in raw_names.split("\0") if p]
         validate_changed_paths(names)
         root_resolved = Path(tmp_dir).resolve()
+        total_present_bytes = 0
         for present_rel in (p for p in raw_present.split("\0") if p):
             target = root_resolved / present_rel
             if not target.exists() and not target.is_symlink():
                 raise Failure("invalid_changed_path")
-        staged_diff = repo.git(
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-U0",
-            base_sha,
-        )
+            if target.is_file() and not target.is_symlink():
+                fsize = target.stat().st_size
+                if fsize > MAX_SINGLE_FILE_BYTES:
+                    raise Failure("patch_file_too_large")
+                total_present_bytes += fsize
+                if total_present_bytes > MAX_TOTAL_SCANNED_BYTES:
+                    raise Failure("patch_file_too_large")
+        staged_diff = _stream_staged_added_diff(repo, base_sha)
         binary_names = _parse_binary_numstat(raw_numstat)
         validate_patch_and_files_safe(
             tmp_dir,

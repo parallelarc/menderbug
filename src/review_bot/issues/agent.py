@@ -382,7 +382,7 @@ if decision.get("decision") == "implement":
         raise SystemExit("non_utf8_changed_path")
     files = [p for p in names_out.split("\0") if p]
     patch_bytes = subprocess.check_output(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "diff", "--cached", "--no-renames", "--binary", base_sha],
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "diff", "--cached", "-M", "--binary", base_sha],
         cwd=repo, env=env,
     )
     if len(patch_bytes) > 2 * 1024 * 1024:

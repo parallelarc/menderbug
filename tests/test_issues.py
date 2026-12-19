@@ -2262,3 +2262,229 @@ class IssueFlow(unittest.TestCase):
         worker.scan(p10b)
         self.assertNotIn((p10b.id, "211"), worker.jobs.waiting)
         self.assertEqual(worker.load_state(p10b)["issues"]["211"]["status"], "blocked")
+
+    def test_v4_review_findings_crlf_overlapping_reply_rename_and_bounded_diff(self):
+        # V4-1: CR (\r) and FF (\x0c) inside added diff lines cannot hide credentials from _added_lines_from_diff.
+        for ctrl in ("\r", "\x0c", "\x0b", "\u2028"):
+            sneaky_diff = (
+                "diff --git a/app.py b/app.py\n"
+                "--- a/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -1 +1 @@\n"
+                f"+safe_prefix{ctrl}ghp_" + "R" * 36 + "\n"
+            )
+            with self.subTest(ctrl=repr(ctrl)), self.assertRaisesRegex(
+                Failure, "sensitive_content_in_patch"
+            ):
+                workspace.validate_patch_and_files_safe(
+                    self.root, b"", [], staged_diff_text=sneaky_diff
+                )
+
+        # V4-2: If scan() discovers a newer reply fp_B while fp_A is mid-flight, fp_A's failure
+        # must NOT charge a failure count or retry_after backoff against fp_B.
+        project = self.make_github_project()
+        iss = {
+            "number": 301,
+            "state": "open",
+            "title": "Overlapping reply",
+            "body": "Initial spec",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
+            "assignees": [BOT_GH],
+        }
+        live_comments = [
+            {"id": 10, "user": BOT_GH, "body": f"<!-- issue-bot:{project.id}:301:clarify:r1 -->"},
+            {"id": 11, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Reply A"},
+        ]
+        project.assigned_issues.return_value = [iss]
+        project.issue.return_value = iss
+        project.issue_comments.side_effect = lambda iid: list(live_comments)
+        worker.scan(project)
+        _, active_iid, _ = worker.jobs.get()
+        self.assertEqual(active_iid, "301")
+
+        def mid_flight_fail(*args, **kwargs):
+            # Simulate maintainer posting Reply B and background scan() running before Reply A fails.
+            live_comments.append(
+                {"id": 12, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Reply B"}
+            )
+            worker.scan(project)
+            raise Failure("transient_agent_error")
+
+        attempt_ctx = {}
+        try:
+            with (
+                patch.object(agent, "solve", side_effect=mid_flight_fail),
+                self.assertRaisesRegex(Failure, "transient_agent_error"),
+            ):
+                worker.process(project, "301", _attempt=attempt_ctx)
+            worker.record_failure(
+                project, "301", "transient_agent_error", attempted_fp=attempt_ctx.get("conv_fp")
+            )
+        finally:
+            worker.jobs.task_done()
+
+        rec = worker.load_state(project)["issues"]["301"]
+        self.assertEqual(rec.get("failures", 0), 0)
+        self.assertNotIn("retry_after", rec)
+        self.assertIn((project.id, "301"), worker.jobs.waiting)
+
+        # V4-3 & V4-4: Oversized expanded file is rejected BEFORE git diff -U0 runs;
+        # and >1 MiB pure file rename uses compact Git rename patch and commits cleanly.
+        big_rename_work = self.root / "rename-work"
+        big_rename_work.mkdir()
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Seed",
+            "GIT_AUTHOR_EMAIL": "seed@example.local",
+            "GIT_COMMITTER_NAME": "Seed",
+            "GIT_COMMITTER_EMAIL": "seed@example.local",
+        }
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=big_rename_work, env=env, check=True)
+        payload_1_2mb = ("line = 'safe data'\n" * 65000)
+        (big_rename_work / "old_large.py").write_text(payload_1_2mb, encoding="utf-8")
+        subprocess.run(["git", "add", "old_large.py"], cwd=big_rename_work, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add large"], cwd=big_rename_work, env=env, check=True)
+        large_base = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=big_rename_work, text=True
+        ).strip()
+        subprocess.run(["git", "mv", "old_large.py", "new_large.py"], cwd=big_rename_work, env=env, check=True)
+        compact_rename_patch = subprocess.check_output(
+            ["git", "diff", "--cached", "-M", "--binary", large_base],
+            cwd=big_rename_work,
+        ).decode("utf-8")
+        self.assertLess(len(compact_rename_patch), 4096)
+        large_snap = workspace.CandidateRepo(big_rename_work)
+        with workspace.candidate_commit(
+            large_snap, large_base, compact_rename_patch, "refactor: rename large", BOT_GH
+        ) as (_, ren_sha, ren_names):
+            self.assertEqual(len(ren_sha), 40)
+            self.assertEqual(set(ren_names), {"old_large.py", "new_large.py"})
+
+        # With MAX_SINGLE_FILE_BYTES lowered below 1.2 MiB, candidate_commit rejects BEFORE _stream_staged_added_diff.
+        with (
+            patch.object(workspace, "MAX_SINGLE_FILE_BYTES", 512 * 1024),
+            patch.object(workspace, "_stream_staged_added_diff") as diff_stream_mock,
+            self.assertRaisesRegex(Failure, "patch_file_too_large"),
+        ):
+            with workspace.candidate_commit(
+                large_snap, large_base, compact_rename_patch, "refactor: too big", BOT_GH
+            ):
+                pass
+        diff_stream_mock.assert_not_called()
+
+        # V4-5 & V4-7: Clarify comment directs replies to comments; issue-only GitHub listen logs issues=N.
+        clarify_txt = worker.format_clarify_comment(project, "301", 1, "Summary", ["Question?"])
+        self.assertNotIn("编辑 Issue 正文", clarify_txt)
+        gh_issue_pol = Policy(
+            "owner/repo",
+            7,
+            provider="github",
+            github_bot_login="my-bot",
+            features=("issues",),
+        )
+        with patch.object(github_client, "secret", return_value="tok"):
+            gh_issue_proj = github_client.GitHubProject(gh_issue_pol)
+        wake_evt = Mock()
+        wake_evt.wait.side_effect = StopIteration
+        with (
+            patch.object(gh_issue_proj, "scan", return_value=3),
+            self.assertLogs("review.github", level="INFO") as gh_logs,
+            self.assertRaises(StopIteration),
+        ):
+            gh_issue_proj.listen(Mock(), {}, wake_evt)
+        self.assertIn("issues=3", gh_logs.output[0])
+        self.assertNotIn("pulls=3", gh_logs.output[0])
+
+        # Subsequent early failures on Reply B (e.g. inside project.issue()) still count toward B's circuit breaker;
+        # and a reply posted AFTER scan() but BEFORE process() starts does not leave stale pending_conv_fingerprint.
+        _, next_iid, _ = worker.jobs.get()
+        self.assertEqual(next_iid, "301")
+        for expected_fail in (1, 2, 3):
+            attempt_ctx_b = {}
+            try:
+                with (
+                    patch.object(project, "issue", side_effect=Failure("github_502")),
+                    self.assertRaisesRegex(Failure, "github_502"),
+                ):
+                    worker.process(project, "301", _attempt=attempt_ctx_b)
+            except AssertionError:
+                raise
+            finally:
+                worker.record_failure(
+                    project, "301", "github_502", attempted_fp=attempt_ctx_b.get("conv_fp")
+                )
+            rec_b = worker.load_state(project)["issues"]["301"]
+            self.assertEqual(rec_b["failures"], expected_fail)
+        worker.jobs.task_done()
+        self.assertEqual(worker.load_state(project)["issues"]["301"]["status"], "blocked")
+
+        # Reply C arrives, scan() queues C, then Reply D arrives BEFORE process() runs; failing D counts failure=1.
+        live_comments.append(
+            {"id": 13, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Reply C"}
+        )
+        worker.scan(project)
+        _, cid_iid, _ = worker.jobs.get()
+        self.assertEqual(cid_iid, "301")
+        live_comments.append(
+            {"id": 14, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Reply D"}
+        )
+        attempt_ctx_d = {}
+        try:
+            with (
+                patch.object(agent, "solve", side_effect=Failure("agent_fail_d")),
+                self.assertRaisesRegex(Failure, "agent_fail_d"),
+            ):
+                worker.process(project, "301", _attempt=attempt_ctx_d)
+            worker.record_failure(
+                project, "301", "agent_fail_d", attempted_fp=attempt_ctx_d.get("conv_fp")
+            )
+        finally:
+            worker.jobs.task_done()
+        rec_d = worker.load_state(project)["issues"]["301"]
+        self.assertEqual(rec_d["failures"], 1)
+        self.assertGreater(rec_d.get("retry_after", 0), 0)
+
+        # Deletion-only edit on a file containing an unchanged fake test token fixture passes;
+        # and symlink -> regular file typechange ('T') with a binary patch adding a token is caught!
+        del_work = self.root / "del-and-typechange"
+        del_work.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=del_work, env=env, check=True)
+        existing_fixture = "FIXTURE = 'ghp_" + "F" * 36 + "'\nOBSOLETE = 1\n"
+        (del_work / "test_fixture.py").write_text(existing_fixture, encoding="utf-8")
+        (del_work / "target.txt").write_text("safe\n", encoding="utf-8")
+        (del_work / "mode_change.py").symlink_to("target.txt")
+        subprocess.run(["git", "add", "."], cwd=del_work, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=del_work, env=env, check=True)
+        dt_base = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=del_work, text=True
+        ).strip()
+
+        (del_work / "test_fixture.py").write_text("FIXTURE = 'ghp_" + "F" * 36 + "'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "test_fixture.py"], cwd=del_work, env=env, check=True)
+        del_only_patch = subprocess.check_output(
+            ["git", "diff", "--cached", "-M", "--binary", dt_base], cwd=del_work
+        ).decode("utf-8")
+        dt_snap = workspace.CandidateRepo(del_work)
+        with workspace.candidate_commit(
+            dt_snap, dt_base, del_only_patch, "chore: remove obsolete line", BOT_GH
+        ) as (_, del_sha, _):
+            self.assertEqual(len(del_sha), 40)
+
+        subprocess.run(["git", "reset", "-q", "--hard", dt_base], cwd=del_work, env=env, check=True)
+        (del_work / "mode_change.py").unlink()
+        (del_work / "mode_change.py").write_text("LEAK = 'ghp_" + "T" * 36 + "'\n", encoding="utf-8")
+        (del_work / "note.txt").write_text("ordinary text addition\n", encoding="utf-8")
+        (del_work / ".gitattributes").write_text("mode_change.py binary\n", encoding="utf-8")
+        subprocess.run(["git", "add", "mode_change.py", "note.txt"], cwd=del_work, env=env, check=True)
+        typechange_binary_patch = subprocess.check_output(
+            ["git", "diff", "--cached", "-M", "--binary", dt_base], cwd=del_work
+        ).decode("utf-8")
+        (del_work / ".gitattributes").unlink()
+        self.assertIn("GIT binary patch", typechange_binary_patch)
+        self.assertNotIn("ghp_" + "T" * 36, typechange_binary_patch)
+        with self.assertRaisesRegex(Failure, "sensitive_content_in_patch"):
+            with workspace.candidate_commit(
+                dt_snap, dt_base, typechange_binary_patch, "fix: replace symlink", BOT_GH
+            ):
+                pass

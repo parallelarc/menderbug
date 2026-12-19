@@ -467,14 +467,20 @@ class GitHubProject:
 
     def listen(self, review, ready, wake):
         initial = True
+        noun = (
+            "issues"
+            if (self.policy.auto_issues and not self.policy.auto_review)
+            else "pulls"
+        )
         while True:
             wake.clear()
             count = self.scan(review)
             ready[self.policy.label] = time.monotonic()
             log.info(
-                "%s project=%s pulls=%d",
+                "%s project=%s %s=%d",
                 "READY" if initial else "RECONCILED",
                 self.id,
+                noun,
                 count,
             )
             initial = False

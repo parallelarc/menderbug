@@ -360,8 +360,9 @@ def worker():
     while True:
         project, iid, sha, path = jobs.get()
         try:
-            with admission.EXECUTION_LOCK:
-                for attempt in range(1, 4):
+            for attempt in range(1, 4):
+                retry_delay = 0
+                with admission.EXECUTION_LOCK:
                     step = "REVIEW"
                     try:
                         # The author can switch back to draft while a job is waiting or retrying.
@@ -456,7 +457,9 @@ def worker():
                             reason,
                         )
                         if attempt < 3:
-                            time.sleep(10 * attempt)
+                            retry_delay = 10 * attempt
+                if retry_delay:
+                    time.sleep(retry_delay)
         finally:
             jobs.task_done()
 
