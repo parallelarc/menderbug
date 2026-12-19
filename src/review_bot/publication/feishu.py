@@ -9,11 +9,17 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
+from review_bot.issues.agent import assert_no_live_credentials
 from review_bot.projects import FEISHU_HOSTS, FEISHU_RECEIVE_ID_TYPES, Failure, secret
 from review_bot.publication import delivery, notes
-from review_bot.publication.notes import checked, plain, translate
-from review_bot.review.context import Snapshot
+from review_bot.publication.notes import (
+    checked,
+    plain,
+    resolve_locations,
+    summarize_findings,
+)
 
 log = logging.getLogger("review.feishu")
 MAX_CARD_ITEMS = 8
@@ -21,6 +27,14 @@ TOKEN_REFRESH_BUFFER = 300
 TOKEN_EXPIRED_CODES = frozenset({99991661, 99991663, 99991668})
 TOKENS = {}
 TOKENS_LOCK = threading.Lock()
+
+
+class FeishuCredentials(NamedTuple):
+    host: str
+    app_id: str
+    app_secret: str
+    receive_id: str
+    receive_id_type: str
 
 
 def env_keys(policy):
@@ -61,7 +75,9 @@ def credentials(policy):
     )
     if receive_type == "email" and len(receive_id) > 254:
         raise Failure("feishu_receive_id_missing_or_invalid")
-    return policy.feishu_host, app_id, app_secret, receive_id, receive_type
+    return FeishuCredentials(
+        policy.feishu_host, app_id, app_secret, receive_id, receive_type
+    )
 
 
 def request(host, endpoint, payload, *, token=None):
@@ -172,38 +188,34 @@ def load_summary(project, iid, sha, path):
         raise Failure("wrong_report_path")
     series = notes.reports(project, iid, sha, path)
     report = series[-1]
-    github = project.policy.provider == "github"
-    root = f"https://{project.policy.host}/{project.policy.path}" + (
-        "" if github else "/-"
-    )
-    resource = "pull" if github else "merge_requests"
-    url = f"{root}/{resource}/{iid}"
+    policy = project.policy
+    github = policy.provider == "github"
     latest = {f.key: f for r in series for f in r.changes}
     items = sorted(latest.values(), key=lambda f: (f.fixed, f.priority, f.key))
-    locations = {}
-    for f in items[:MAX_CARD_ITEMS]:
-        pos = None if f.fixed and f.sha != sha else f.line
-        if not f.deleted and f.sha != sha and not f.fixed:
-            pos = translate(Snapshot(project, f.sha, sha), f.file, f.line, f.sha, sha)
-        locations[f.key] = (
-            (sha if pos else f.sha, pos or f.line)
-            if not f.deleted
-            else (f.start, f.line)
-        )
-    return Summary(project, iid, sha, github, root, url, report, items, locations)
+    locations = resolve_locations(project, items[:MAX_CARD_ITEMS], sha)
+    return Summary(
+        project,
+        iid,
+        sha,
+        github,
+        policy.web_root,
+        policy.request_url(iid),
+        report,
+        items,
+        locations,
+    )
 
 
 def verify_live_request(project, iid, sha):
     """Revalidate open state, head SHA, draft flag and trusted origin before sending."""
     policy = project.policy
-    if policy.provider == "github":
-        row = project.pull(iid)
-        state_ok = isinstance(row, dict) and row.get("state") == "open"
-        head = ((row.get("head") or {}).get("sha")) if isinstance(row, dict) else None
-    else:
-        row = project.get(f"/{int(iid)}")
-        state_ok = isinstance(row, dict) and row.get("state") == "opened"
-        head = row.get("sha") if isinstance(row, dict) else None
+    row = (
+        project.pull(iid)
+        if policy.provider == "github"
+        else project.get(f"/{int(iid)}")
+    )
+    state_ok = isinstance(row, dict) and row.get("state") == policy.open_state
+    head = policy.request_head(row)
     if not state_ok or head != sha:
         raise Failure("stale_or_closed_mr")
     policy.require_head(iid, sha, row)
@@ -225,6 +237,7 @@ def should_notify(policy, summary):
 
 def _check_raw(value, host, app_secret=None):
     checked(value, host)
+    assert_no_live_credentials(value, error="feishu_card_requires_manual_check")
     if app_secret and app_secret in value:
         raise Failure("feishu_card_requires_manual_check")
 
@@ -243,29 +256,13 @@ def _finalize_card(card, host, app_secret=None):
 
 
 def _headline(summary):
-    active = [f for f in summary.items if not f.fixed]
-    high = [f for f in active if f.priority in ("P0", "P1")]
-    if high:
-        counts = "、".join(
-            f"{sum(f.priority == p for f in high)} 项 {p}"
-            for p in ("P0", "P1")
-            if any(f.priority == p for f in high)
-        )
-        headline = f"仍有 {counts}，建议修复后再合并"
-    elif active:
-        headline = f"尚有 {len(active)} 项建议待处理"
-    else:
-        headline = "未发现待处理的审查问题"
     r = summary.report
+    active, high, headline, delta, mode = summarize_findings(
+        summary.items, r, summary.sha
+    )
     if "检查失败" in r.tests:
-        headline = "Docker 检查失败 · " + headline
         template = "red"
     elif "环境不可用" in r.tests:
-        headline = (
-            ("未执行测试" if not r.count else "仅静态审查，未执行测试")
-            + " · "
-            + headline
-        )
         template = "red" if high else "orange"
     elif high:
         template = "red"
@@ -273,29 +270,18 @@ def _headline(summary):
         template = "orange"
     else:
         template = "green"
-    return headline, template
+    return headline, template, active, delta, mode
 
 
 def build_card(summary, *, comment_url=None, app_secret=None):
     policy = summary.project.policy
     host = policy.host
     r = summary.report
-    headline, template = _headline(summary)
+    headline, template, active, delta, mode = _headline(summary)
     _check_raw(headline, host, app_secret)
     _check_raw(r.tests, host, app_secret)
     _check_raw(policy.title(summary.iid), host, app_secret)
 
-    active = [f for f in summary.items if not f.fixed]
-    changes = [
-        f"{kind} {sum(f.kind == kind for f in r.changes)} 项"
-        for kind in ("新增", "已修复", "复发", "风险加重")
-        if any(f.kind == kind for f in r.changes)
-    ]
-    carried = sum(f.sha != summary.sha for f in active)
-    if carried:
-        changes.append(f"沿用 {carried} 项")
-    delta = "，".join(changes) or "无新增问题"
-    mode = r.mode + "审查" if r.mode in ("首次全量", "增量") else r.mode
     if comment_url:
         pub_state = "评论已发布"
     elif policy.publish == "queue":
@@ -360,12 +346,8 @@ def build_card(summary, *, comment_url=None, app_secret=None):
         if isinstance(comment_url, str) and comment_url.startswith(root_prefix)
         else summary.url
     )
-    compare_url = (
-        f"{summary.root}/compare/{r.start}..{summary.sha}"
-        if summary.github
-        else f"{summary.root}/compare/{r.start}...{summary.sha}?straight=true"
-    )
-    kind = "PR" if summary.github else "MR"
+    compare_url = policy.compare_url(r.start, summary.sha)
+    kind = policy.mr_kind
     elements.append(
         {
             "tag": "action",
@@ -401,10 +383,7 @@ def build_card(summary, *, comment_url=None, app_secret=None):
 
 
 def issue_url(policy, iid):
-    root = f"https://{policy.host}/{policy.path}" + (
-        "" if policy.provider == "github" else "/-"
-    )
-    return f"{root}/issues/{int(iid)}"
+    return policy.issue_url(iid)
 
 
 def build_issue_card(
@@ -534,7 +513,8 @@ def send_card(
     endpoint = f"/open-apis/im/v1/messages?receive_id_type={receive_id_type}"
     did_refresh = False
     need_refresh = False
-    for attempt in range(1, 4):
+    attempt = 1
+    while attempt <= 3:
         try:
             token = tenant_token(host, app_id, app_secret, refresh=need_refresh)
             need_refresh = False
@@ -543,6 +523,7 @@ def send_card(
             if attempt == 3:
                 raise Failure("feishu_network_error") from None
             time.sleep(attempt)
+            attempt += 1
             continue
         code = data.get("code") if isinstance(data, dict) else None
         if (status == 401 or code in TOKEN_EXPIRED_CODES) and not did_refresh:
@@ -551,6 +532,7 @@ def send_card(
             continue
         if (status == 429 or 500 <= status < 600) and attempt < 3:
             time.sleep(attempt)
+            attempt += 1
             continue
         if not 200 <= status < 300:
             if isinstance(code, int) and code != 0:

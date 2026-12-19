@@ -76,6 +76,7 @@ for required in (
     "bin/codex",
     "bin/codex-code-mode-host",
     "codex-path/rg",
+    "codex-resources/bwrap",
     "codex-package.json",
 ):
     if not (DEST_ROOT / required).is_file():

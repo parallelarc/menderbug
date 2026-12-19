@@ -159,9 +159,13 @@ esac
         self.run_bot("prepare", "669", "shortsha", success=False)
         link = self.root / "priv-link"
         link.symlink_to(priv)
+        (priv / "sub").mkdir()
         self.run_bot("prepare", "669", sha, str(link), success=False)
         self.run_bot("prepare", "669", sha, f"{link}/", success=False)
         self.run_bot("prepare", "669", sha, f"{link}///", success=False)
+        self.run_bot("prepare", "669", sha, f"{link}/.", success=False)
+        self.run_bot("prepare", "669", sha, f"{link}/sub", success=False)
+        self.run_bot("prepare", "669", sha, f"{priv}/../priv-link", success=False)
 
     def test_examples_review_same_repository_without_publishing(self):
         for filename, provider in (

@@ -10,189 +10,73 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from review_bot.issues import agent, workspace
+from review_bot.issues.messages import (
+    MAX_CLARIFY_ROUNDS,
+    check_outbound_field,
+    format_blocked_comment,
+    format_clarify_comment,
+    format_done_comment,
+    format_pr_body,
+    marker_pattern,
+    recover_from_comments,
+)
+from review_bot.issues.queue import IssueQueue
 from review_bot.paths import DATA, REPORTS
 from review_bot.projects import Failure
 from review_bot.publication import feishu
-from review_bot.publication.notes import checked, plain
-from review_bot.review import checks
+from review_bot.review import admission, checks
 
 log = logging.getLogger("review.issues")
-MAX_CLARIFY_ROUNDS = 3
 MAX_FIX_ROUNDS = 2
 MAX_CONSECUTIVE_FAILURES = 3
 RETRY_BACKOFF_SECONDS = (300, 900, 2700)
 MAX_CONTEXT_COMMENTS = 20
 MAX_COMMENT_CHARS = 4000
 ACK_EMOJI = "eyes"
+FINGERPRINT_PREFIX = "v2:"
 STATE_LOCK = threading.Lock()
+jobs = IssueQueue(data_dir=lambda: DATA)
 
 
-class IssueQueue:
-    """Bounded per-project queue with deduplicated order, active requeue, and fair rotation."""
+@dataclass(frozen=True)
+class IssueTurn:
+    """Cohesive per-attempt issue context replacing long positional parameter lists."""
 
-    def __init__(self):
-        self.cond = threading.Condition()
-        self.order = deque()
-        self.waiting = {}
-        self.active = None
-        self.active_trigger = None
-        self.requeue = {}
-        self.rotation = {}
-
-    def _prune_order(self):
-        seen = set()
-        cleaned = deque()
-        for key in self.order:
-            if key in self.waiting and key not in seen:
-                seen.add(key)
-                cleaned.append(key)
-        self.order = cleaned
-
-    def submit_batch(self, project, items, *, partial=False):
-        """Enqueue up to queue_limit items per project without rotating on idle scans.
-
-        When partial=True (e.g. a scan hit a rate limit or item error), update/add
-        discovered candidates without evicting unverified waiting tasks or dropping
-        existing rotation entries.
-        """
-        pid = project.id
-        limit = project.policy.queue_limit
-        with self.cond:
-            prev = self.rotation.get(pid, [])
-            rank = {iid: idx for idx, iid in enumerate(prev)}
-            ordered = sorted(
-                items,
-                key=lambda pair: (
-                    pair[0] not in rank,
-                    rank.get(pair[0], 0),
-                    int(pair[0]),
-                ),
-            )
-            eligible = []
-            for iid, trigger in ordered:
-                key = (pid, iid)
-                if self.active == key:
-                    if trigger != self.active_trigger:
-                        self.requeue[key] = (project, iid, trigger)
-                    continue
-                eligible.append((iid, trigger))
-            if partial:
-                existing_count = sum(1 for k in self.waiting if k[0] == pid)
-                enqueued = 0
-                added_ids = []
-                for iid, trigger in eligible:
-                    key = (pid, iid)
-                    if key in self.waiting:
-                        self.waiting[key] = (project, iid, trigger)
-                        continue
-                    if existing_count >= limit:
-                        continue
-                    self.waiting[key] = (project, iid, trigger)
-                    self.order.append(key)
-                    existing_count += 1
-                    enqueued += 1
-                    added_ids.append(iid)
-                if added_ids:
-                    self.rotation[pid] = [
-                        *prev,
-                        *[iid for iid in added_ids if iid not in prev],
-                    ]
-                if enqueued:
-                    self.cond.notify()
-                return enqueued
-            selected = eligible[:limit]
-            selected_ids = {iid for iid, _ in selected}
-            evicted = False
-            for key in [
-                k for k in self.waiting if k[0] == pid and k[1] not in selected_ids
-            ]:
-                self.waiting.pop(key, None)
-                evicted = True
-            if evicted:
-                self._prune_order()
-            enqueued = 0
-            for iid, trigger in selected:
-                key = (pid, iid)
-                if key in self.waiting:
-                    self.waiting[key] = (project, iid, trigger)
-                    continue
-                self.waiting[key] = (project, iid, trigger)
-                self.order.append(key)
-                enqueued += 1
-            # Keep existing relative rotation order; rotation advances only on dequeue in get().
-            all_ids = [iid for iid, _ in ordered]
-            self.rotation[pid] = [
-                *[iid for iid in prev if iid in all_ids],
-                *[iid for iid in all_ids if iid not in prev],
-            ]
-            if enqueued:
-                self.cond.notify()
-            return len(selected)
-
-    def submit(self, project, iid, trigger_key):
-        iid = str(int(iid))
-        key = (project.id, iid)
-        with self.cond:
-            if self.active == key:
-                if trigger_key != self.active_trigger:
-                    self.requeue[key] = (project, iid, trigger_key)
-                return
-            if key in self.waiting:
-                self.waiting[key] = (project, iid, trigger_key)
-                return
-            queued = sum(1 for pid, _ in self.waiting if pid == project.id)
-            if queued >= project.policy.queue_limit:
-                return
-            self.waiting[key] = (project, iid, trigger_key)
-            self.order.append(key)
-            self.cond.notify()
-
-    def discard(self, project, iid):
-        iid = str(int(iid))
-        key = (project.id, iid)
-        with self.cond:
-            self.waiting.pop(key, None)
-            self.requeue.pop(key, None)
-            self._prune_order()
-
-    def get(self):
-        with self.cond:
-            while True:
-                while self.order:
-                    key = self.order.popleft()
-                    item = self.waiting.pop(key, None)
-                    if item is not None:
-                        self.active = key
-                        self.active_trigger = item[2]
-                        pid, iid = key
-                        rot = [x for x in self.rotation.get(pid, []) if x != iid]
-                        rot.append(iid)
-                        self.rotation[pid] = rot
-                        return item
-                self.cond.wait()
-
-    def task_done(self):
-        with self.cond:
-            finished = self.active
-            self.active = None
-            self.active_trigger = None
-            follow = self.requeue.pop(finished, None) if finished is not None else None
-            if follow is not None:
-                project, iid, trigger = follow
-                key = (project.id, iid)
-                if key not in self.waiting:
-                    queued = sum(1 for pid, _ in self.waiting if pid == project.id)
-                    if queued < project.policy.queue_limit:
-                        self.waiting[key] = follow
-                        self.order.append(key)
-                        self.cond.notify()
+    project: object
+    iid: str
+    bot_id: object
+    rounds: int
+    conv_fp: str
+    seen_cid: int
+    issue_fp: str | None = None
 
 
-jobs = IssueQueue()
+@dataclass(frozen=True)
+class DeliverySpec:
+    """Verified candidate commit and PR/MR metadata ready for delivery or crash recovery."""
+
+    turn: IssueTurn
+    candidate: object
+    commit_sha: str
+    default_branch: str
+    branch: str
+    pr_title: str
+    pr_body: str
+    summary: str
+    checks_status: str
+    changed_files: list
+
+
+class _LiveChangedAbort(Exception):
+    """Internal control-flow signal when an issue changes while waiting on a lock."""
+
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
 
 
 @contextmanager
@@ -276,6 +160,25 @@ def issue_fingerprint(issue):
     return hashlib.sha256(f"{title}\0{body}".encode("utf-8")).hexdigest()
 
 
+def comment_author_id(project, comment):
+    return project.policy.author_id(comment)
+
+
+def comment_author_name(project, comment):
+    return project.policy.author_name(comment)
+
+
+def comment_body(comment):
+    return str(comment.get("body") or "")
+
+
+def _cid_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def is_trusted_issue_author(project, issue, bot_id, *, member_cache=None):
     """Verify whether the issue author is a trusted collaborator/member."""
     uid = comment_author_id(project, issue)
@@ -289,8 +192,17 @@ def is_trusted_issue_author(project, issue, bot_id, *, member_cache=None):
     return bool(member_cache[uid])
 
 
+def legacy_conversation_fingerprint(issue, replies):
+    """Pre-v2 unversioned fingerprint (always included raw title and body)."""
+    title, body = issue_text(issue)
+    parts = [title, body]
+    for c in sorted(replies, key=lambda row: _cid_int(row.get("id"))):
+        parts.append(f"{c.get('id')}\x1f{comment_body(c)}")
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+
+
 def conversation_fingerprint(issue, replies, *, include_issue_text=True):
-    """Fingerprint trusted issue inputs: title/body (only if author is trusted) and trusted replies."""
+    """Versioned fingerprint over trusted issue inputs: title/body (if trusted) + trusted replies."""
     if include_issue_text:
         title, body = issue_text(issue)
         parts = [title, body]
@@ -298,80 +210,17 @@ def conversation_fingerprint(issue, replies, *, include_issue_text=True):
         parts = ["untrusted-issue-body"]
     for c in sorted(replies, key=lambda row: _cid_int(row.get("id"))):
         parts.append(f"{c.get('id')}\x1f{comment_body(c)}")
-    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()
+    return FINGERPRINT_PREFIX + digest
 
 
 def is_open_and_assigned(project, issue, bot_id):
-    expected_state = "open" if project.policy.provider == "github" else "opened"
-    if issue.get("state") != expected_state:
+    if issue.get("state") != project.policy.open_state:
         return False
     if issue.get("confidential"):
         return False
     assignees = issue.get("assignees") or []
     return any(isinstance(a, dict) and a.get("id") == bot_id for a in assignees)
-
-
-def comment_author_id(project, comment):
-    key = "user" if project.policy.provider == "github" else "author"
-    author = comment.get(key) or {}
-    return author.get("id") if isinstance(author, dict) else None
-
-
-def comment_author_name(project, comment):
-    if project.policy.provider == "github":
-        return str((comment.get("user") or {}).get("login") or "member")
-    return str((comment.get("author") or {}).get("username") or "member")
-
-
-def comment_body(comment):
-    return str(comment.get("body") or "")
-
-
-def marker_pattern(project, iid):
-    return re.compile(
-        rf"<!-- issue-bot:{re.escape(str(project.id))}:{int(iid)}:(clarify:r(\d+)|done:([^ \n]+)|blocked) -->"
-    )
-
-
-def recover_from_comments(project, iid, comments, bot_id):
-    """Recover the latest durable bot state from existing issue comments."""
-    pat = marker_pattern(project, iid)
-    recovered = None
-    for c in comments:
-        if comment_author_id(project, c) != bot_id:
-            continue
-        match = pat.search(comment_body(c))
-        if not match:
-            continue
-        cid = str(c["id"])
-        kind = match.group(1)
-        if kind.startswith("done:"):
-            recovered = {
-                "status": "pr_opened",
-                "branch": match.group(3),
-                "last_comment_id": cid,
-                "rounds": (recovered or {}).get("rounds", 0),
-            }
-        elif kind.startswith("clarify:r"):
-            recovered = {
-                "status": "waiting_reply",
-                "rounds": int(match.group(2)),
-                "last_comment_id": cid,
-            }
-        elif kind == "blocked":
-            recovered = {
-                "status": "blocked",
-                "rounds": (recovered or {}).get("rounds", 0),
-                "last_comment_id": cid,
-            }
-    return recovered
-
-
-def _cid_int(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
 
 
 def trusted_comments(project, comments, bot_id, *, member_cache=None):
@@ -391,25 +240,65 @@ def trusted_comments(project, comments, bot_id, *, member_cache=None):
 
 def merge_record(saved, recovered):
     if not saved:
-        return recovered
+        return dict(recovered) if recovered else None
     if not recovered:
-        return saved
+        return dict(saved)
     if recovered.get("status") == "pr_opened":
         return {**saved, **recovered}
     if saved.get("status") in ("delivering", "pr_pending_comment", "pr_opened"):
-        return saved
+        return dict(saved)
     if _cid_int(recovered.get("last_comment_id")) > _cid_int(
         saved.get("last_comment_id")
     ):
-        return {**saved, **recovered}
-    return saved
+        merged = {**saved, **recovered}
+        # If an older remote marker carried no fingerprint, drop stale pre-crash fingerprints
+        # so the already-answered reply is not re-executed in a loop.
+        if "conv_fingerprint" not in recovered:
+            merged.pop("conv_fingerprint", None)
+            merged.pop("retry_conv_fingerprint", None)
+            merged.pop("attempted_conv_fingerprint", None)
+        return merged
+    return dict(saved)
 
 
 def _latest_trusted_cid(replies):
     return max((_cid_int(c.get("id")) for c in replies), default=0)
 
 
-def _has_requirement_change(rec, conv_fp, replies):
+def _is_legacy_v1_fp(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
+
+
+def _migrate_legacy_fingerprint_if_unchanged(
+    rec, conv_fp, replies, *, legacy_fp=None
+):
+    """Migrate pre-v2 64-hex fingerprints in-place using exact prior-format digests."""
+    if not rec:
+        return False
+    saved = rec.get("conv_fingerprint")
+    if not _is_legacy_v1_fp(saved):
+        return False
+    valid_prior = {conv_fp.removeprefix(FINGERPRINT_PREFIX)}
+    if legacy_fp is not None:
+        valid_prior.add(legacy_fp)
+    if "approved_title" in rec and "approved_body" in rec:
+        valid_prior.add(
+            legacy_conversation_fingerprint(
+                {"title": rec["approved_title"], "body": rec["approved_body"]},
+                replies,
+            )
+        )
+    if saved in valid_prior:
+        rec["conv_fingerprint"] = conv_fp
+        return True
+    return False
+
+
+def _has_requirement_change(rec, conv_fp, replies, *, legacy_fp=None):
+    if _migrate_legacy_fingerprint_if_unchanged(
+        rec, conv_fp, replies, legacy_fp=legacy_fp
+    ):
+        return False
     saved_conv = rec.get("conv_fingerprint")
     if saved_conv:
         return saved_conv != conv_fp
@@ -418,6 +307,29 @@ def _has_requirement_change(rec, conv_fp, replies):
         _cid_int(rec.get("seen_comment_id")),
     )
     return any(_cid_int(c.get("id")) > watermark for c in replies)
+
+
+def _pin_approved_issue_text(rec, issue, trusted_author):
+    """Snapshot the initially assigned issue title/body for untrusted authors."""
+    cur = dict(rec or {})
+    if trusted_author:
+        return cur
+    if "approved_title" not in cur or "approved_body" not in cur:
+        title, body = issue_text(issue)
+        cur["approved_title"] = title
+        cur["approved_body"] = body
+        cur["approved_issue_fp"] = issue_fingerprint(issue)
+    elif "approved_issue_fp" not in cur:
+        cur["approved_issue_fp"] = hashlib.sha256(
+            f"{cur['approved_title']}\0{cur['approved_body']}".encode("utf-8")
+        ).hexdigest()
+    return cur
+
+
+def _effective_issue_text(issue, rec, trusted_author):
+    if not trusted_author and rec and "approved_title" in rec and "approved_body" in rec:
+        return str(rec["approved_title"]), str(rec["approved_body"])
+    return issue_text(issue)
 
 
 def _is_provider_wide_error(exc):
@@ -451,7 +363,7 @@ def scan(project):
     snapshots = {}
     complete_scan = True
     for issue in assigned:
-        iid = str(int(issue["number" if project.policy.provider == "github" else "iid"]))
+        iid = project.policy.issue_id(issue)
         if not is_open_and_assigned(project, issue, bot_id):
             continue
         seen.add(iid)
@@ -467,6 +379,7 @@ def scan(project):
             conv_fp = conversation_fingerprint(
                 issue, replies, include_issue_text=trusted_author
             )
+            legacy_fp = legacy_conversation_fingerprint(issue, replies)
         except Failure as exc:
             complete_scan = False
             if _is_provider_wide_error(exc):
@@ -493,22 +406,35 @@ def scan(project):
                 type(exc).__name__,
             )
             continue
-        snapshots[iid] = (conv_fp, recovered, replies)
+        snapshots[iid] = (issue, conv_fp, legacy_fp, trusted_author, recovered, replies)
 
     def _merge(state):
         records = state["issues"]
         candidates = []
         now = time.time()
-        for iid, (conv_fp, recovered, replies) in snapshots.items():
+        for iid, (
+            issue,
+            conv_fp,
+            legacy_fp,
+            trusted_author,
+            recovered,
+            replies,
+        ) in snapshots.items():
             rec = merge_record(records.get(iid), recovered)
             if rec:
+                rec = _pin_approved_issue_text(rec, issue, trusted_author)
                 records[iid] = rec
             if rec and rec.get("status") == "pr_opened":
                 continue
             if rec is None or not rec.get("status"):
-                candidates.append((iid, f"new:{conv_fp[:12]}"))
+                pinned = _pin_approved_issue_text(rec, issue, trusted_author)
+                pinned.setdefault("retry_conv_fingerprint", conv_fp)
+                records[iid] = pinned
+                candidates.append((iid, f"new:{conv_fp[-12:]}"))
                 continue
-            changed = _has_requirement_change(rec, conv_fp, replies)
+            changed = _has_requirement_change(
+                rec, conv_fp, replies, legacy_fp=legacy_fp
+            )
             latest_cid = _latest_trusted_cid(replies)
             status = rec.get("status")
             if status in ("delivering", "pr_pending_comment"):
@@ -520,35 +446,52 @@ def scan(project):
                 if fresh_change:
                     rec.pop("retry_after", None)
                     rec.pop("paused", None)
+                    rec.pop("attempted_conv_fingerprint", None)
                     rec["failures"] = 0
                     rec["retry_conv_fingerprint"] = conv_fp
-                    # Keep conv_fingerprint and seen_comment_id intact on delivering records so
-                    # process() sees the requirement change until it actually handles the update.
                     if status == "pr_pending_comment":
                         rec["conv_fingerprint"] = conv_fp
                         rec["seen_comment_id"] = latest_cid
-                candidates.append((iid, f"resume:{status}:{conv_fp[:12]}"))
+                candidates.append((iid, f"resume:{status}:{conv_fp[-12:]}"))
                 continue
             if status == "retrying":
-                if "conv_fingerprint" not in rec:
-                    rec["conv_fingerprint"] = conv_fp
-                    rec["seen_comment_id"] = latest_cid
-                    changed = False
-                if not changed and rec.get("retry_after", 0) > now:
+                baseline_fp = (
+                    rec.get("retry_conv_fingerprint")
+                    or rec.get("attempted_conv_fingerprint")
+                    or rec.get("ack_conv_fingerprint")
+                    or rec.get("conv_fingerprint")
+                )
+                if baseline_fp and _is_legacy_v1_fp(baseline_fp):
+                    if baseline_fp in (
+                        conv_fp.removeprefix(FINGERPRINT_PREFIX),
+                        legacy_fp,
+                    ):
+                        baseline_fp = conv_fp
+                        rec["retry_conv_fingerprint"] = conv_fp
+                if baseline_fp is None:
+                    rec["retry_conv_fingerprint"] = conv_fp
+                    retry_changed = False
+                else:
+                    retry_changed = baseline_fp != conv_fp
+                if not retry_changed and rec.get("retry_after", 0) > now:
                     continue
-                if changed:
+                if retry_changed:
                     rec.pop("retry_after", None)
+                    rec.pop("attempted_conv_fingerprint", None)
                     rec["failures"] = 0
-                    rec["conv_fingerprint"] = conv_fp
-                    rec["seen_comment_id"] = latest_cid
-                candidates.append((iid, f"retry:{conv_fp[:12]}"))
+                    rec["retry_conv_fingerprint"] = conv_fp
+                candidates.append((iid, f"retry:{conv_fp[-12:]}"))
                 continue
             if changed:
-                rec.pop("retry_after", None)
-                rec.pop("paused", None)
-                rec["failures"] = 0
-                # Do NOT advance seen_comment_id here; process() advances watermarks once handled.
-                candidates.append((iid, f"update:{conv_fp[:12]}"))
+                fresh_change = rec.get("retry_conv_fingerprint") != conv_fp
+                if fresh_change:
+                    rec.pop("retry_after", None)
+                    rec.pop("paused", None)
+                    rec.pop("attempted_conv_fingerprint", None)
+                    rec["failures"] = 0
+                    rec["retry_conv_fingerprint"] = conv_fp
+                # Do NOT advance conv_fingerprint or seen_comment_id here; process() advances watermarks once handled.
+                candidates.append((iid, f"update:{conv_fp[-12:]}"))
         return candidates, list(records.keys())
 
     candidates, known_ids = update_state(project, _merge)
@@ -567,87 +510,26 @@ def scan(project):
     return len(seen)
 
 
-def _safe_text(value, host):
-    checked(value, host)
-    escaped = plain(value)
-    return re.sub(r"(?m)^([ \t]*)/", r"\1／", escaped)
-
-
-def format_clarify_comment(project, iid, round_num, summary, questions):
-    host = project.policy.host
-    lines = [
-        f"### 需要确认以下需求细节（第 {round_num}/{MAX_CLARIFY_ROUNDS} 轮）",
-        "",
-        _safe_text(summary, host),
-        "",
-    ]
-    for idx, q in enumerate(questions, 1):
-        lines.append(f"{idx}. {_safe_text(q, host)}")
-    lines += [
-        "",
-        "请直接在本 Issue 回复补充说明（或更新 Issue 正文），确认后我将继续实现。",
-        "",
-        f"<!-- issue-bot:{project.id}:{int(iid)}:clarify:r{round_num} -->",
-    ]
-    return checked("\n".join(lines), host)
-
-
-def format_blocked_comment(project, iid, reason):
-    host = project.policy.host
-    lines = [
-        "### 暂无法自动完成该 Issue",
-        "",
-        _safe_text(reason, host),
-        "",
-        "如补充信息或调整需求后希望继续，请直接在本 Issue 回复。",
-        "",
-        f"<!-- issue-bot:{project.id}:{int(iid)}:blocked -->",
-    ]
-    return checked("\n".join(lines), host)
-
-
-def format_done_comment(project, iid, pr_title, pr_url, branch, summary, checks_status):
-    host = project.policy.host
-    kind = "PR" if project.policy.provider == "github" else "MR"
-    lines = [
-        f"### 已提交实现并创建 {kind}",
-        "",
-        f"- {kind}：[{_safe_text(pr_title, host)}]({pr_url})",
-        f"- 分支：`{branch}`",
-        f"- 测试验证：{_safe_text(checks_status, host)}",
-        "",
-        _safe_text(summary, host),
-        "",
-        f"<!-- issue-bot:{project.id}:{int(iid)}:done:{branch} -->",
-    ]
-    return checked("\n".join(lines), host)
-
-
-def format_pr_body(project, iid, pr_body, checks_status):
-    host = project.policy.host
-    lines = [
-        f"Closes #{int(iid)}",
-        "",
-        _safe_text(pr_body, host),
-        "",
-        f"---\n测试验证：{_safe_text(checks_status, host)}",
-    ]
-    return checked("\n".join(lines), host)
-
-
 def _conversation_payload(
-    project, iid, issue, comments, trusted, bot_id, base_branch, base_sha, rounds
+    project,
+    iid,
+    issue,
+    rec,
+    trusted_author,
+    comments,
+    trusted,
+    bot_id,
+    base_branch,
+    base_sha,
+    rounds,
 ):
-    title, body = issue_text(issue)
+    title, body = _effective_issue_text(issue, rec, trusted_author)
     trusted_ids = {str(c["id"]) for c in trusted}
-    working_prefix = f"<!-- issue-bot:{project.id}:{int(iid)}:working:"
     eligible = []
     for c in comments:
         cid = str(c["id"])
         uid = comment_author_id(project, c)
         if uid == bot_id:
-            if working_prefix in comment_body(c):
-                continue
             role = "bot"
         elif cid in trusted_ids:
             role = "maintainer"
@@ -694,7 +576,41 @@ def _redact_proof(proof):
 
 def _save_issue_record(project, iid, record):
     key = str(int(iid))
-    update_state(project, lambda s: s["issues"].__setitem__(key, record))
+
+    def _put(state):
+        prev = state["issues"].get(key) or {}
+        merged = dict(record)
+        for pinned in ("approved_title", "approved_body", "approved_issue_fp"):
+            if pinned in prev and pinned not in merged:
+                merged[pinned] = prev[pinned]
+        if "last_comment_id" in prev and _cid_int(prev["last_comment_id"]) > _cid_int(
+            merged.get("last_comment_id")
+        ):
+            merged["last_comment_id"] = prev["last_comment_id"]
+        state["issues"][key] = merged
+
+    update_state(project, _put)
+
+
+def _pause_on_issue_text_change(turn):
+    """Persist a durable paused state when untrusted issue text changes mid-run."""
+    key = str(int(turn.iid))
+
+    def _pause(state):
+        cur = dict(state["issues"].get(key) or {})
+        if cur.get("status") == "pr_opened":
+            return
+        if cur.get("status") == "delivering":
+            cur["paused"] = True
+        elif cur.get("status") not in ("waiting_reply", "blocked", "pr_pending_comment"):
+            cur["status"] = "blocked"
+        cur["conv_fingerprint"] = turn.conv_fp
+        cur["retry_conv_fingerprint"] = turn.conv_fp
+        cur["seen_comment_id"] = turn.seen_cid
+        cur["last_error"] = "issue_text_changed_awaiting_trusted_reply"
+        state["issues"][key] = cur
+
+    update_state(turn.project, _pause)
 
 
 def _archive(project, iid, name, text):
@@ -720,8 +636,8 @@ def _verify_repo_and_bot(project, bot_id):
         raise Failure("bot_identity_changed")
 
 
-def _check_live_unchanged(project, iid, bot_id, expected_conv_fp):
-    """Verify issue is open, non-confidential, assigned, and conversation fingerprint is unchanged."""
+def _check_live_unchanged(project, iid, bot_id, expected_conv_fp, *, expected_issue_fp=None):
+    """Verify issue is open, non-confidential, assigned, and neither trusted conv nor raw body changed mid-run."""
     live = project.issue(iid)
     if not is_open_and_assigned(project, live, bot_id):
         return "unassigned_or_closed"
@@ -736,18 +652,58 @@ def _check_live_unchanged(project, iid, bot_id, expected_conv_fp):
         != expected_conv_fp
     ):
         return "requirements_changed"
+    if expected_issue_fp is not None and issue_fingerprint(live) != expected_issue_fp:
+        return "issue_text_changed"
     return "ok"
+
+
+def _handle_live_change(turn, status):
+    if status == "requirements_changed":
+        jobs.submit(turn.project, turn.iid, f"changed:{time.time_ns()}")
+    elif status == "issue_text_changed":
+        _pause_on_issue_text_change(turn)
+
+
+def _abort_if_live_changed(turn):
+    status = _check_live_unchanged(
+        turn.project,
+        turn.iid,
+        turn.bot_id,
+        turn.conv_fp,
+        expected_issue_fp=turn.issue_fp,
+    )
+    if status != "ok":
+        _handle_live_change(turn, status)
+        raise _LiveChangedAbort(status)
 
 
 def _post_comment(project, iid, body, bot_id):
     return project.post_issue_comment(iid, body, bot_id=bot_id)
 
 
+def _record_attempt_start(project, iid, base_rec, issue, trusted_author, conv_fp):
+    def _mark(state):
+        merged = {**(base_rec or {}), **(state["issues"].get(iid) or {})}
+        if base_rec and "last_comment_id" in base_rec:
+            if _cid_int(base_rec["last_comment_id"]) > _cid_int(
+                merged.get("last_comment_id")
+            ):
+                merged.update(base_rec)
+        cur = _pin_approved_issue_text(merged, issue, trusted_author)
+        cur["attempted_conv_fingerprint"] = conv_fp
+        cur["retry_conv_fingerprint"] = conv_fp
+        state["issues"][iid] = cur
+        return cur
+
+    return update_state(project, _mark)
+
+
 def _acknowledge_start(project, iid, rec, conv_fp, seen_cid):
-    """Add an idempotent emoji reaction on the issue (or latest trusted reply) when starting work."""
+    """Add an idempotent emoji reaction on the issue (or new trusted reply) when starting work."""
     if rec and rec.get("ack_conv_fingerprint") == conv_fp:
         return
-    comment_id = seen_cid if seen_cid else None
+    last_bot_cid = _cid_int((rec or {}).get("last_comment_id"))
+    comment_id = seen_cid if seen_cid and seen_cid > last_bot_cid else None
     try:
         project.react_issue(iid, ACK_EMOJI, comment_id=comment_id)
     except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
@@ -774,41 +730,56 @@ def _acknowledge_start(project, iid, rec, conv_fp, seen_cid):
     )
 
 
-def _handle_clarify(project, iid, bot_id, rounds, conv_fp, seen_cid, result):
-    status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+def _handle_clarify(turn, result):
+    status = _check_live_unchanged(
+        turn.project,
+        turn.iid,
+        turn.bot_id,
+        turn.conv_fp,
+        expected_issue_fp=turn.issue_fp,
+    )
     if status != "ok":
-        if status == "requirements_changed":
-            jobs.submit(project, iid, f"changed:{time.time_ns()}")
-        log.info("ISSUE_SKIPPED project=%s #%s %s_before_reply", project.id, iid, status)
+        _handle_live_change(turn, status)
+        log.info(
+            "ISSUE_SKIPPED project=%s #%s %s_before_reply",
+            turn.project.id,
+            turn.iid,
+            status,
+        )
         return
-    if rounds >= MAX_CLARIFY_ROUNDS:
+    if turn.rounds >= MAX_CLARIFY_ROUNDS:
         reason = (
             f"已完成 {MAX_CLARIFY_ROUNDS} 轮需求澄清，仍有未确认的细节："
             + "；".join(result["questions"])
         )
-        _handle_blocked(project, iid, bot_id, rounds, conv_fp, seen_cid, reason)
+        _handle_blocked(turn, reason)
         return
-    next_round = rounds + 1
+    next_round = turn.rounds + 1
     body = format_clarify_comment(
-        project, iid, next_round, result["summary"], result["questions"]
+        turn.project,
+        turn.iid,
+        next_round,
+        result["summary"],
+        result["questions"],
+        conv_fp=turn.conv_fp,
     )
-    cid, _ = _post_comment(project, iid, body, bot_id)
+    cid, _ = _post_comment(turn.project, turn.iid, body, turn.bot_id)
     _save_issue_record(
-        project,
-        iid,
+        turn.project,
+        turn.iid,
         {
             "status": "waiting_reply",
             "rounds": next_round,
             "last_comment_id": cid,
-            "seen_comment_id": seen_cid,
-            "conv_fingerprint": conv_fp,
+            "seen_comment_id": turn.seen_cid,
+            "conv_fingerprint": turn.conv_fp,
             "failures": 0,
         },
     )
-    _archive(project, iid, f"clarify-r{next_round}.md", body + "\n")
+    _archive(turn.project, turn.iid, f"clarify-r{next_round}.md", body + "\n")
     feishu.notify_issue(
-        project,
-        iid,
+        turn.project,
+        turn.iid,
         "clarify",
         dedupe_suffix=f"r{next_round}-{cid}",
         summary=result["summary"],
@@ -818,44 +789,51 @@ def _handle_clarify(project, iid, bot_id, rounds, conv_fp, seen_cid, result):
     )
     log.info(
         "ISSUE_CLARIFY project=%s #%s round=%d comment=%s",
-        project.id,
-        iid,
+        turn.project.id,
+        turn.iid,
         next_round,
         cid,
     )
 
 
-def _handle_blocked(
-    project, iid, bot_id, rounds, conv_fp, seen_cid, reason, *, archive_prefix="blocked"
-):
-    status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+def _handle_blocked(turn, reason, *, archive_prefix="blocked"):
+    status = _check_live_unchanged(
+        turn.project,
+        turn.iid,
+        turn.bot_id,
+        turn.conv_fp,
+        expected_issue_fp=turn.issue_fp,
+    )
     if status != "ok":
-        if status == "requirements_changed":
-            jobs.submit(project, iid, f"changed:{time.time_ns()}")
+        _handle_live_change(turn, status)
         return
-    body = format_blocked_comment(project, iid, reason)
-    cid, _ = _post_comment(project, iid, body, bot_id)
+    body = format_blocked_comment(
+        turn.project, turn.iid, reason, conv_fp=turn.conv_fp
+    )
+    cid, _ = _post_comment(turn.project, turn.iid, body, turn.bot_id)
     _save_issue_record(
-        project,
-        iid,
+        turn.project,
+        turn.iid,
         {
             "status": "blocked",
-            "rounds": rounds,
+            "rounds": turn.rounds,
             "last_comment_id": cid,
-            "seen_comment_id": seen_cid,
-            "conv_fingerprint": conv_fp,
+            "seen_comment_id": turn.seen_cid,
+            "conv_fingerprint": turn.conv_fp,
             "failures": 0,
         },
     )
-    _archive(project, iid, f"{archive_prefix}-{cid}.md", body + "\n")
+    _archive(turn.project, turn.iid, f"{archive_prefix}-{cid}.md", body + "\n")
     feishu.notify_issue(
-        project,
-        iid,
+        turn.project,
+        turn.iid,
         "blocked",
         dedupe_suffix=cid,
         summary=reason,
     )
-    log.info("ISSUE_BLOCKED project=%s #%s comment=%s", project.id, iid, cid)
+    log.info(
+        "ISSUE_BLOCKED project=%s #%s comment=%s", turn.project.id, turn.iid, cid
+    )
 
 
 def _finish_pending_comment(project, iid, bot_id, rec):
@@ -864,9 +842,8 @@ def _finish_pending_comment(project, iid, bot_id, rec):
     recovered = recover_from_comments(project, iid, comments, bot_id)
     if recovered and recovered.get("status") == "pr_opened":
         updated = {**rec, **recovered, "failures": 0}
-        updated.pop("done_body", None)
-        updated.pop("paused", None)
-        updated.pop("retry_after", None)
+        for stale_key in ("done_body", "paused", "retry_after", "retry_conv_fingerprint"):
+            updated.pop(stale_key, None)
         _save_issue_record(project, iid, updated)
         return
     live = project.issue(iid)
@@ -935,11 +912,14 @@ def _finish_pending_comment(project, iid, bot_id, rec):
 
 def _find_existing_pr(project, branch, commit_sha, default_branch):
     """Return (number, url, state) for any matching open/closed/merged PR or MR."""
+    has_class_finder = callable(getattr(type(project), "find_any_pull_request", None))
     finder = getattr(project, "find_any_pull_request", None)
     if callable(finder):
         res = finder(branch, expected_sha=commit_sha, target_branch=default_branch)
         if isinstance(res, tuple) and len(res) == 3:
             return res
+        if has_class_finder:
+            return None
     found = project.find_pull_request(
         branch, expected_sha=commit_sha, target_branch=default_branch
     )
@@ -1001,26 +981,44 @@ def _reconcile_closed_pr(project, iid, rec, pr_num, pr_url, pr_state, conv_fp, s
     )
 
 
-def _deliver_commit(
-    project,
-    iid,
-    bot_id,
-    candidate,
-    commit_sha,
-    default_branch,
-    branch,
-    pr_title,
-    pr_body,
-    summary,
-    checks_status,
-    changed_files,
-    rounds,
-    conv_fp,
-    seen_cid,
-):
+def _reschedule_if_default_branch_changed(turn, expected_default_branch):
+    live_default, _ = turn.project.default_branch()
+    if live_default == expected_default_branch:
+        return False
+    log.info(
+        "ISSUE_DEFAULT_BRANCH_CHANGED project=%s #%s old=%s new=%s",
+        turn.project.id,
+        turn.iid,
+        expected_default_branch,
+        live_default,
+    )
+    _save_issue_record(
+        turn.project,
+        turn.iid,
+        {
+            "status": "retrying",
+            "rounds": turn.rounds,
+            "seen_comment_id": turn.seen_cid,
+            "conv_fingerprint": turn.conv_fp,
+            "retry_conv_fingerprint": turn.conv_fp,
+            "retry_after": 0,
+            "failures": 0,
+        },
+    )
+    jobs.submit(turn.project, turn.iid, f"base_changed:{live_default}:{time.time_ns()}")
+    return True
+
+
+def _deliver_commit(spec: DeliverySpec):
     """Push (if needed), verify remote head, default branch & requirements, create & verify PR/MR, then comment."""
+    turn = spec.turn
+    project = turn.project
+    iid = turn.iid
+    bot_id = turn.bot_id
     host_prefix = f"https://{project.policy.host}/"
-    existing = _find_existing_pr(project, branch, commit_sha, default_branch)
+    existing = _find_existing_pr(
+        project, spec.branch, spec.commit_sha, spec.default_branch
+    )
     if existing is not None:
         ex_num, ex_url, ex_state = existing
         if ex_state not in ("open", "opened"):
@@ -1028,65 +1026,46 @@ def _deliver_commit(
                 project,
                 iid,
                 {
-                    "rounds": rounds,
-                    "branch": branch,
-                    "commit_sha": commit_sha,
-                    "default_branch": default_branch,
-                    "files": changed_files,
+                    "rounds": turn.rounds,
+                    "branch": spec.branch,
+                    "commit_sha": spec.commit_sha,
+                    "default_branch": spec.default_branch,
+                    "files": spec.changed_files,
                 },
                 ex_num,
                 ex_url,
                 ex_state,
-                conv_fp,
-                seen_cid,
+                turn.conv_fp,
+                turn.seen_cid,
             )
             return
         pr_num, pr_url = project.verify_pull_request(
-            ex_num, branch, commit_sha, default_branch
+            ex_num, spec.branch, spec.commit_sha, spec.default_branch
         )
     else:
-        live_default, _ = project.default_branch()
-        if live_default != default_branch:
-            log.info(
-                "ISSUE_DEFAULT_BRANCH_CHANGED project=%s #%s old=%s new=%s",
-                project.id,
-                iid,
-                default_branch,
-                live_default,
-            )
-            _save_issue_record(
-                project,
-                iid,
-                {
-                    "status": "retrying",
-                    "rounds": rounds,
-                    "seen_comment_id": seen_cid,
-                    "conv_fingerprint": conv_fp,
-                    "retry_after": 0,
-                    "failures": 0,
-                },
-            )
-            jobs.submit(project, iid, f"base_changed:{live_default}:{time.time_ns()}")
+        if _reschedule_if_default_branch_changed(turn, spec.default_branch):
             return
-        remote_sha = project.remote_branch_sha(branch)
+        remote_sha = project.remote_branch_sha(spec.branch)
         if remote_sha is None:
-            if candidate is None:
+            if spec.candidate is None:
                 raise Failure("missing_delivery_candidate")
-            status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+            status = _check_live_unchanged(
+                project, iid, bot_id, turn.conv_fp, expected_issue_fp=turn.issue_fp
+            )
             if status != "ok":
-                if status == "requirements_changed":
-                    jobs.submit(project, iid, f"changed:{time.time_ns()}")
+                _handle_live_change(turn, status)
                 log.info("ISSUE_SKIPPED project=%s #%s %s", project.id, iid, status)
                 return
             _verify_repo_and_bot(project, bot_id)
-            workspace.push_branch(project, candidate, commit_sha, branch)
-            remote_sha = project.remote_branch_sha(branch)
-        if remote_sha != commit_sha:
+            workspace.push_branch(project, spec.candidate, spec.commit_sha, spec.branch)
+            remote_sha = project.remote_branch_sha(spec.branch)
+        if remote_sha != spec.commit_sha:
             raise Failure("remote_branch_changed")
-        status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+        status = _check_live_unchanged(
+            project, iid, bot_id, turn.conv_fp, expected_issue_fp=turn.issue_fp
+        )
         if status != "ok":
-            if status == "requirements_changed":
-                jobs.submit(project, iid, f"changed:{time.time_ns()}")
+            _handle_live_change(turn, status)
             log.info(
                 "ISSUE_SKIPPED project=%s #%s %s_before_pr",
                 project.id,
@@ -1094,56 +1073,41 @@ def _deliver_commit(
                 status,
             )
             return
-        live_default, _ = project.default_branch()
-        if live_default != default_branch:
-            log.info(
-                "ISSUE_DEFAULT_BRANCH_CHANGED project=%s #%s old=%s new=%s",
-                project.id,
-                iid,
-                default_branch,
-                live_default,
-            )
-            _save_issue_record(
-                project,
-                iid,
-                {
-                    "status": "retrying",
-                    "rounds": rounds,
-                    "seen_comment_id": seen_cid,
-                    "conv_fingerprint": conv_fp,
-                    "retry_after": 0,
-                    "failures": 0,
-                },
-            )
-            jobs.submit(project, iid, f"base_changed:{live_default}:{time.time_ns()}")
+        if _reschedule_if_default_branch_changed(turn, spec.default_branch):
             return
         _verify_repo_and_bot(project, bot_id)
         pr_num, pr_url = project.create_pull_request(
-            pr_title,
-            branch,
-            default_branch,
-            pr_body,
-            expected_sha=commit_sha,
+            spec.pr_title,
+            spec.branch,
+            spec.default_branch,
+            spec.pr_body,
+            expected_sha=spec.commit_sha,
         )
     if not isinstance(pr_url, str) or not pr_url.startswith(host_prefix):
         raise Failure("invalid_pull_request_url")
     done_body = format_done_comment(
-        project, iid, pr_title, pr_url, branch, summary, checks_status
+        project,
+        iid,
+        spec.pr_title,
+        pr_url,
+        spec.branch,
+        spec.summary,
+        spec.checks_status,
     )
     pending = {
         "status": "pr_pending_comment",
-        "rounds": rounds,
-        "seen_comment_id": seen_cid,
-        "conv_fingerprint": conv_fp,
+        "rounds": turn.rounds,
+        "seen_comment_id": turn.seen_cid,
+        "conv_fingerprint": turn.conv_fp,
         "pr_number": str(pr_num),
         "pr_url": pr_url,
-        "pr_title": pr_title,
-        "branch": branch,
-        "commit_sha": commit_sha,
-        "default_branch": default_branch,
-        "summary": summary,
-        "checks_status": checks_status,
-        "files": changed_files,
+        "pr_title": spec.pr_title,
+        "branch": spec.branch,
+        "commit_sha": spec.commit_sha,
+        "default_branch": spec.default_branch,
+        "summary": spec.summary,
+        "checks_status": spec.checks_status,
+        "files": spec.changed_files,
         "done_body": done_body,
         "failures": 0,
     }
@@ -1173,7 +1137,9 @@ def _agent_context(project, snapshot, base_sha):
     return digest, commands, use_uv_lock
 
 
-def _run_agent(project, snapshot, base_sha, payload, *, digest=None, commands=None):
+def _run_agent(
+    project, snapshot, base_sha, payload, *, digest=None, commands=None, before_send=None
+):
     if digest is None and commands is None:
         digest, commands, _ = _agent_context(project, snapshot, base_sha)
     agent_payload = dict(payload)
@@ -1181,7 +1147,37 @@ def _run_agent(project, snapshot, base_sha, payload, *, digest=None, commands=No
         agent_payload["check_commands"] = commands
     with tempfile.TemporaryFile() as pack:
         workspace.pack_commit(snapshot, base_sha, pack)
-        return agent.solve(project.id, base_sha, digest, pack, agent_payload)
+        try:
+            return agent.solve(
+                project.id,
+                base_sha,
+                digest,
+                pack,
+                agent_payload,
+                before_send=before_send,
+            )
+        except TypeError as exc:
+            # Keep compatibility with unit-test mocks using 5 positional arguments.
+            if "before_send" not in str(exc):
+                raise
+            if before_send is not None:
+                before_send()
+            return agent.solve(project.id, base_sha, digest, pack, agent_payload)
+
+
+def _spec_from_saved_delivery(turn, rec):
+    return DeliverySpec(
+        turn=turn,
+        candidate=None,
+        commit_sha=rec["commit_sha"],
+        default_branch=rec["default_branch"],
+        branch=rec["branch"],
+        pr_title=rec["pr_title"],
+        pr_body=rec["pr_body"],
+        summary=rec["summary"],
+        checks_status=rec["checks_status"],
+        changed_files=rec.get("files", []),
+    )
 
 
 def process(project, iid):
@@ -1207,6 +1203,7 @@ def process(project, iid):
         conv_fp = conversation_fingerprint(
             issue, replies, include_issue_text=trusted_author
         )
+        legacy_fp = legacy_conversation_fingerprint(issue, replies)
         seen_cid = _latest_trusted_cid(replies)
         state = load_state(project)
         rec = merge_record(
@@ -1222,36 +1219,51 @@ def process(project, iid):
         now = time.time()
         prior_failures = int((rec or {}).get("failures", 0))
         if rec and rec.get("status") == "delivering":
-            req_changed = _has_requirement_change(rec, conv_fp, replies)
-            # Always reconcile an already-created remote PR/MR (including closed/merged) first
-            # so we never duplicate a PR or override a maintainer's close decision.
+            was_legacy = _is_legacy_v1_fp(rec.get("conv_fingerprint"))
+            req_changed = _has_requirement_change(
+                rec, conv_fp, replies, legacy_fp=legacy_fp
+            )
+            if was_legacy and not req_changed:
+                _save_issue_record(project, iid, rec)
             existing = _find_existing_pr(
                 project, rec["branch"], rec["commit_sha"], rec["default_branch"]
+            )
+            saved_issue_fp = (
+                rec.get("attempt_issue_fp")
+                or (
+                    rec.get("approved_issue_fp")
+                    if not trusted_author and rec.get("approved_issue_fp")
+                    else None
+                )
+                or issue_fingerprint(issue)
+            )
+            saved_turn = IssueTurn(
+                project=project,
+                iid=iid,
+                bot_id=bot_id,
+                rounds=rec.get("rounds", 0),
+                conv_fp=rec.get("conv_fingerprint", conv_fp),
+                seen_cid=rec.get("seen_comment_id", seen_cid),
+                issue_fp=saved_issue_fp,
             )
             if existing is not None:
                 ex_num, ex_url, ex_state = existing
                 if ex_state not in ("open", "opened"):
+                    # Preserve the delivery record's watermark so a post-close maintainer reply is never swallowed.
                     _reconcile_closed_pr(
-                        project, iid, rec, ex_num, ex_url, ex_state, conv_fp, seen_cid
+                        project,
+                        iid,
+                        rec,
+                        ex_num,
+                        ex_url,
+                        ex_state,
+                        rec.get("conv_fingerprint", ""),
+                        rec.get("seen_comment_id", 0),
                     )
+                    if req_changed and ex_state != "merged":
+                        jobs.submit(project, iid, f"reopen:{conv_fp[-12:]}")
                     return
-                _deliver_commit(
-                    project,
-                    iid,
-                    bot_id,
-                    None,
-                    rec["commit_sha"],
-                    rec["default_branch"],
-                    rec["branch"],
-                    rec["pr_title"],
-                    rec["pr_body"],
-                    rec["summary"],
-                    rec["checks_status"],
-                    rec.get("files", []),
-                    rec.get("rounds", 0),
-                    rec.get("conv_fingerprint", conv_fp),
-                    rec.get("seen_comment_id", seen_cid),
-                )
+                _deliver_commit(_spec_from_saved_delivery(saved_turn, rec))
                 return
             if not req_changed:
                 if rec.get("paused") or rec.get("retry_after", 0) > now:
@@ -1263,23 +1275,7 @@ def process(project, iid):
                     return
                 remote_sha = project.remote_branch_sha(rec["branch"])
                 if remote_sha is not None:
-                    _deliver_commit(
-                        project,
-                        iid,
-                        bot_id,
-                        None,
-                        rec["commit_sha"],
-                        rec["default_branch"],
-                        rec["branch"],
-                        rec["pr_title"],
-                        rec["pr_body"],
-                        rec["summary"],
-                        rec["checks_status"],
-                        rec.get("files", []),
-                        rec.get("rounds", 0),
-                        rec.get("conv_fingerprint", conv_fp),
-                        rec.get("seen_comment_id", seen_cid),
-                    )
+                    _deliver_commit(_spec_from_saved_delivery(saved_turn, rec))
                     return
             else:
                 fresh_change = rec.get("retry_conv_fingerprint") != conv_fp
@@ -1296,11 +1292,27 @@ def process(project, iid):
                     prior_failures = 0
         elif rec:
             rec_status = rec.get("status")
-            changed = (
-                False
-                if rec_status == "retrying" and "conv_fingerprint" not in rec
-                else _has_requirement_change(rec, conv_fp, replies)
-            )
+            was_legacy = _is_legacy_v1_fp(rec.get("conv_fingerprint"))
+            if rec_status == "retrying":
+                baseline_fp = (
+                    rec.get("retry_conv_fingerprint")
+                    or rec.get("attempted_conv_fingerprint")
+                    or rec.get("ack_conv_fingerprint")
+                    or rec.get("conv_fingerprint")
+                )
+                if baseline_fp and _is_legacy_v1_fp(baseline_fp):
+                    if baseline_fp in (
+                        conv_fp.removeprefix(FINGERPRINT_PREFIX),
+                        legacy_fp,
+                    ):
+                        baseline_fp = conv_fp
+                changed = False if baseline_fp is None else baseline_fp != conv_fp
+            else:
+                changed = _has_requirement_change(
+                    rec, conv_fp, replies, legacy_fp=legacy_fp
+                )
+                if was_legacy and not changed:
+                    _save_issue_record(project, iid, rec)
             if rec_status in ("waiting_reply", "blocked") and not changed:
                 log.info(
                     "ISSUE_SKIPPED project=%s #%s unchanged_%s",
@@ -1318,8 +1330,19 @@ def process(project, iid):
                     "ISSUE_SKIPPED project=%s #%s backoff_active", project.id, iid
                 )
                 return
+            if changed:
+                prior_failures = 0
 
         rounds = int((rec or {}).get("rounds", 0))
+        turn = IssueTurn(
+            project=project,
+            iid=iid,
+            bot_id=bot_id,
+            rounds=rounds,
+            conv_fp=conv_fp,
+            seen_cid=seen_cid,
+            issue_fp=issue_fingerprint(issue),
+        )
         default_branch, base_sha = project.default_branch()
         snapshot = workspace.fetch_snapshot(project, base_sha)
         digest, commands, use_uv_lock = _agent_context(project, snapshot, base_sha)
@@ -1329,16 +1352,7 @@ def process(project, iid):
                     "项目已启用锁定依赖测试，但基线分支缺少有效的 uv.lock，"
                     "已跳过本次自动编码以避免无效消耗额度。请补齐锁定依赖后在本 Issue 回复继续。"
                 )
-                _handle_blocked(
-                    project,
-                    iid,
-                    bot_id,
-                    rounds,
-                    conv_fp,
-                    seen_cid,
-                    reason,
-                    archive_prefix="lock-missing",
-                )
+                _handle_blocked(turn, reason, archive_prefix="lock-missing")
                 log.warning(
                     "ISSUE_LOCK_MISSING project=%s #%s base=%s",
                     project.id,
@@ -1353,16 +1367,7 @@ def process(project, iid):
                     "已跳过本次自动编码以避免在缺依赖环境中无效消耗额度。"
                     "请在本机维护目录准备好该提交的可信依赖后，在本 Issue 回复继续。"
                 )
-                _handle_blocked(
-                    project,
-                    iid,
-                    bot_id,
-                    rounds,
-                    conv_fp,
-                    seen_cid,
-                    reason,
-                    archive_prefix="lock-image-missing",
-                )
+                _handle_blocked(turn, reason, archive_prefix="lock-image-missing")
                 log.warning(
                     "ISSUE_LOCK_IMAGE_MISSING project=%s #%s tag=%s cmd='./bot prepare %s %s'",
                     project.id,
@@ -1372,10 +1377,14 @@ def process(project, iid):
                     base_sha,
                 )
                 return
+
+        rec = _record_attempt_start(project, iid, rec, issue, trusted_author, conv_fp)
         payload = _conversation_payload(
             project,
             iid,
             issue,
+            rec,
+            trusted_author,
             comments,
             replies,
             bot_id,
@@ -1393,34 +1402,43 @@ def process(project, iid):
         )
         _acknowledge_start(project, iid, rec, conv_fp, seen_cid)
 
-        outcome = _run_agent(
-            project, snapshot, base_sha, payload, digest=digest, commands=commands
-        )
+        try:
+            outcome = _run_agent(
+                project,
+                snapshot,
+                base_sha,
+                payload,
+                digest=digest,
+                commands=commands,
+                before_send=lambda: _abort_if_live_changed(turn),
+            )
+        except _LiveChangedAbort as abort:
+            log.info(
+                "ISSUE_SKIPPED project=%s #%s %s_before_agent_send",
+                project.id,
+                iid,
+                abort.status,
+            )
+            return
+
         result = outcome["result"]
         decision = result["decision"]
 
         if decision == "clarify":
-            _handle_clarify(project, iid, bot_id, rounds, conv_fp, seen_cid, result)
+            _handle_clarify(turn, result)
             return
 
         if decision == "blocked":
-            _handle_blocked(
-                project,
-                iid,
-                bot_id,
-                rounds,
-                conv_fp,
-                seen_cid,
-                result["blocked_reason"],
-            )
+            _handle_blocked(turn, result["blocked_reason"])
             return
 
         patch_text = outcome["patch"]
         for fix_round in range(MAX_FIX_ROUNDS + 1):
-            live_status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+            live_status = _check_live_unchanged(
+                project, iid, bot_id, conv_fp, expected_issue_fp=turn.issue_fp
+            )
             if live_status != "ok":
-                if live_status == "requirements_changed":
-                    jobs.submit(project, iid, f"changed:{time.time_ns()}")
+                _handle_live_change(turn, live_status)
                 log.info(
                     "ISSUE_SKIPPED project=%s #%s %s_before_verify",
                     project.id,
@@ -1428,18 +1446,44 @@ def process(project, iid):
                     live_status,
                 )
                 return
-            commit_msg = checked(result["commit_message"], project.policy.host)
+            commit_msg = check_outbound_field(
+                result["commit_message"], project.policy.host
+            )
             with workspace.candidate_commit(
                 snapshot, base_sha, patch_text, commit_msg, bot
             ) as (candidate, commit_sha, changed_files):
-                proof = checks.verify(candidate, project.id, commit_sha)
+                try:
+                    proof = checks.verify(
+                        candidate,
+                        project.id,
+                        commit_sha,
+                        before_send=lambda: _abort_if_live_changed(turn),
+                    )
+                except TypeError as exc:
+                    if "before_send" not in str(exc):
+                        raise
+                    proof = checks.verify(candidate, project.id, commit_sha)
+                except _LiveChangedAbort as abort:
+                    log.info(
+                        "ISSUE_SKIPPED project=%s #%s %s_before_checks_send",
+                        project.id,
+                        iid,
+                        abort.status,
+                    )
+                    return
+
                 proof_status = proof.get("status")
                 if proof_status == "失败":
                     if fix_round < MAX_FIX_ROUNDS:
-                        live_status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+                        live_status = _check_live_unchanged(
+                            project,
+                            iid,
+                            bot_id,
+                            conv_fp,
+                            expected_issue_fp=turn.issue_fp,
+                        )
                         if live_status != "ok":
-                            if live_status == "requirements_changed":
-                                jobs.submit(project, iid, f"changed:{time.time_ns()}")
+                            _handle_live_change(turn, live_status)
                             log.info(
                                 "ISSUE_SKIPPED project=%s #%s %s_before_fix",
                                 project.id,
@@ -1458,29 +1502,31 @@ def process(project, iid):
                             "previous_patch": patch_text,
                             "previous_test_failure": _redact_proof(proof),
                         }
-                        outcome = _run_agent(
-                            project,
-                            snapshot,
-                            base_sha,
-                            retry_payload,
-                            digest=digest,
-                            commands=commands,
-                        )
+                        try:
+                            outcome = _run_agent(
+                                project,
+                                snapshot,
+                                base_sha,
+                                retry_payload,
+                                digest=digest,
+                                commands=commands,
+                                before_send=lambda: _abort_if_live_changed(turn),
+                            )
+                        except _LiveChangedAbort as abort:
+                            log.info(
+                                "ISSUE_SKIPPED project=%s #%s %s_before_fix_send",
+                                project.id,
+                                iid,
+                                abort.status,
+                            )
+                            return
                         result = outcome["result"]
                         if result["decision"] == "clarify":
-                            _handle_clarify(
-                                project, iid, bot_id, rounds, conv_fp, seen_cid, result
-                            )
+                            _handle_clarify(turn, result)
                             return
                         if result["decision"] != "implement":
                             _handle_blocked(
-                                project,
-                                iid,
-                                bot_id,
-                                rounds,
-                                conv_fp,
-                                seen_cid,
-                                result.get("blocked_reason") or result["summary"],
+                                turn, result.get("blocked_reason") or result["summary"]
                             )
                             return
                         patch_text = outcome["patch"]
@@ -1489,16 +1535,7 @@ def process(project, iid):
                         f"已完成代码修改并尝试修复 {MAX_FIX_ROUNDS} 轮，"
                         "但隔离测试仍未通过，已取消推送分支与创建变更请求。"
                     )
-                    _handle_blocked(
-                        project,
-                        iid,
-                        bot_id,
-                        rounds,
-                        conv_fp,
-                        seen_cid,
-                        reason,
-                        archive_prefix="test-failed",
-                    )
+                    _handle_blocked(turn, reason, archive_prefix="test-failed")
                     log.warning("ISSUE_CHECKS_FAILED project=%s #%s", project.id, iid)
                     return
 
@@ -1507,16 +1544,7 @@ def process(project, iid):
                         "项目配置了隔离测试，但当前测试环境不可用，无法验证本次修改，"
                         "已取消推送分支与创建变更请求。"
                     )
-                    _handle_blocked(
-                        project,
-                        iid,
-                        bot_id,
-                        rounds,
-                        conv_fp,
-                        seen_cid,
-                        reason,
-                        archive_prefix="checks-unavailable",
-                    )
+                    _handle_blocked(turn, reason, archive_prefix="checks-unavailable")
                     log.warning(
                         "ISSUE_CHECKS_UNAVAILABLE project=%s #%s status=%s",
                         project.id,
@@ -1528,10 +1556,11 @@ def process(project, iid):
                 checks_status = (
                     "Docker 测试通过" if proof_status == "通过" else "未配置测试"
                 )
-                status = _check_live_unchanged(project, iid, bot_id, conv_fp)
+                status = _check_live_unchanged(
+                    project, iid, bot_id, conv_fp, expected_issue_fp=turn.issue_fp
+                )
                 if status != "ok":
-                    if status == "requirements_changed":
-                        jobs.submit(project, iid, f"changed:{time.time_ns()}")
+                    _handle_live_change(turn, status)
                     log.info(
                         "ISSUE_SKIPPED project=%s #%s %s_before_push",
                         project.id,
@@ -1539,11 +1568,13 @@ def process(project, iid):
                         status,
                     )
                     return
-                pr_title = checked(result["pr_title"], project.policy.host)
+                pr_title = check_outbound_field(
+                    result["pr_title"], project.policy.host
+                )
                 pr_body = format_pr_body(
                     project, iid, result["pr_body"], checks_status
                 )
-                summary = checked(result["summary"], project.policy.host)
+                summary = check_outbound_field(result["summary"], project.policy.host)
                 branch = workspace.choose_branch(project, iid)
                 # Validate done comment before pushing so invalid summary never orphans a remote PR.
                 format_done_comment(
@@ -1555,7 +1586,6 @@ def process(project, iid):
                     summary,
                     checks_status,
                 )
-                # Persist delivery intent while preserving consecutive failure count until success.
                 _save_issue_record(
                     project,
                     iid,
@@ -1564,6 +1594,7 @@ def process(project, iid):
                         "rounds": rounds,
                         "seen_comment_id": seen_cid,
                         "conv_fingerprint": conv_fp,
+                        "attempt_issue_fp": turn.issue_fp,
                         "default_branch": default_branch,
                         "branch": branch,
                         "commit_sha": commit_sha,
@@ -1576,21 +1607,18 @@ def process(project, iid):
                     },
                 )
                 _deliver_commit(
-                    project,
-                    iid,
-                    bot_id,
-                    candidate,
-                    commit_sha,
-                    default_branch,
-                    branch,
-                    pr_title,
-                    pr_body,
-                    summary,
-                    checks_status,
-                    changed_files,
-                    rounds,
-                    conv_fp,
-                    seen_cid,
+                    DeliverySpec(
+                        turn=turn,
+                        candidate=candidate,
+                        commit_sha=commit_sha,
+                        default_branch=default_branch,
+                        branch=branch,
+                        pr_title=pr_title,
+                        pr_body=pr_body,
+                        summary=summary,
+                        checks_status=checks_status,
+                        changed_files=changed_files,
+                    )
                 )
                 return
 
@@ -1606,10 +1634,19 @@ def record_failure(project, iid, reason):
         failures = int(rec.get("failures", 0)) + 1
         rec["failures"] = failures
         rec["last_error"] = safe_reason
+        baseline = (
+            rec.get("retry_conv_fingerprint")
+            or rec.get("attempted_conv_fingerprint")
+            or rec.get("ack_conv_fingerprint")
+        )
+        if baseline:
+            rec["retry_conv_fingerprint"] = baseline
         if failures >= MAX_CONSECUTIVE_FAILURES:
             rec.pop("retry_after", None)
             if rec.get("status") not in ("delivering", "pr_pending_comment", "pr_opened"):
                 rec["status"] = "blocked"
+                if baseline:
+                    rec["conv_fingerprint"] = baseline
             else:
                 rec["paused"] = True
         else:
@@ -1649,7 +1686,7 @@ def record_failure(project, iid, reason):
                 live, replies, include_issue_text=trusted_author
             )
             seen_cid = _latest_trusted_cid(replies)
-            body = format_blocked_comment(project, iid, notice)
+            body = format_blocked_comment(project, iid, notice, conv_fp=conv_fp)
             cid, _ = _post_comment(project, iid, body, bot["id"])
             comment_cid = cid
 
@@ -1658,6 +1695,7 @@ def record_failure(project, iid, reason):
                 cur["last_comment_id"] = cid
                 cur["seen_comment_id"] = seen_cid
                 cur["conv_fingerprint"] = conv_fp
+                cur["retry_conv_fingerprint"] = conv_fp
                 state["issues"][iid] = cur
 
             update_state(project, _mark)
@@ -1670,7 +1708,7 @@ def record_failure(project, iid, reason):
         )
 
     if can_notify_feishu:
-        fp_hint = (rec.get("conv_fingerprint") or "init")[:12]
+        fp_hint = (rec.get("conv_fingerprint") or "init")[-12:]
         dedupe = (
             f"fail-{comment_cid}"
             if comment_cid
@@ -1697,7 +1735,8 @@ def run_worker():
     while True:
         project, iid, _ = jobs.get()
         try:
-            process(project, iid)
+            with admission.EXECUTION_LOCK:
+                process(project, iid)
         except (
             Failure,
             OSError,

@@ -27,7 +27,7 @@ git pull --ff-only
 
 只修改配置或更新登录文件时直接执行 `./bot up`。它会构建镜像，在一次性容器中运行 `--check`，然后重建服务并等待健康。构建或预检失败时不会替换运行中的容器。重建开始后若启动失败，不会自动回滚，请查看日志，恢复可用的配置或代码后重新执行。使用 Webhook 时，在 `.env` 的 `COMPOSE_FILE` 中设置 `compose.yaml:compose.webhook.yaml`。
 
-**从旧版本迁移**　旧版 `compose.checks.yaml` 已合并进 `compose.yaml`，升级后若 `.env` 中的 `COMPOSE_FILE` 包含 `:compose.checks.yaml` 请移除该项（未启用 Webhook 时可直接删除 `COMPOSE_FILE` 行）；先前未启用容器测试的旧安装升级后直接执行 `./bot up` 时会自动初始化缺失的空 `checks.toml` 和 `trusted-deps/`。若本机保留了旧版非空 `checks.toml`，为防止升级时自动恢复已停用的代码执行权限，需在 `checks.toml` 顶部显式添加 `enabled = true`（启用）或 `enabled = false`（停用）。官方审查技能已随镜像构建，旧的 `REVIEW_SKILL_FILE` 不再使用，可从 `.env` 删除。Codex 仍需只读挂载登录文件。若此前使用其他部署方式，先停掉旧实例。每个项目都需要数字 `project_id`。保留原来的 `BOT_DATA` 和 `BOT_LOGS`，避免重新初始化。旧版已发布的 `.published.md` 继续用于历史对照。已有草稿和重放目录不会被清理，也不会作为新任务入口。
+**从旧版本迁移**　旧版 `compose.checks.yaml` 已合并进 `compose.yaml`，升级后若 `.env` 中的 `COMPOSE_FILE` 包含 `:compose.checks.yaml` 请移除该项（未启用 Webhook 时可直接删除 `COMPOSE_FILE` 行）；先前未启用容器测试的旧安装升级后执行 `./bot check` 或 `./bot up` 时会自动初始化缺失的空 `checks.toml` 和 `trusted-deps/` 以满足容器只读挂载检查。若本机保留了旧版非空 `checks.toml`，为防止升级时自动恢复已停用的代码执行权限，需在 `checks.toml` 顶部显式添加 `enabled = true`（启用）或 `enabled = false`（停用）。官方审查技能已随镜像构建，旧的 `REVIEW_SKILL_FILE` 不再使用，可从 `.env` 删除。Codex 仍需只读挂载登录文件。若此前使用其他部署方式，先停掉旧实例。每个项目都需要数字 `project_id`。保留原来的 `BOT_DATA` 和 `BOT_LOGS`，避免重新初始化。旧版已发布的 `.published.md` 继续用于历史对照。已有草稿和重放目录不会被清理，也不会作为新任务入口。
 
 若旧配置中有 `daily_limit`，请从 `projects.toml` 删除该项。保留该项时，启动和 `--check` 会发出警告并忽略它。服务不再读写旧计数文件 `*-usage.json`，无需清理这些文件。
 

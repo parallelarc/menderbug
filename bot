@@ -185,10 +185,40 @@ prepare_deps() {
     [ -d trusted-deps ] && [ ! -L trusted-deps ] || fail "trusted-deps 应为普通目录，请运行 ./bot init。"
     if [ "$#" -eq 3 ]; then
         priv_arg=$3
-        while [ "${#priv_arg}" -gt 1 ] && [ "${priv_arg%/}" != "$priv_arg" ]; do
-            priv_arg=${priv_arg%/}
+        case "/$priv_arg/" in
+            */../*) fail "私有依赖目录不得包含上级目录引用：$3" ;;
+        esac
+        while [ "${#priv_arg}" -gt 1 ]; do
+            case "$priv_arg" in
+                */) priv_arg=${priv_arg%/} ;;
+                */.) priv_arg=${priv_arg%/.} ;;
+                *) break ;;
+            esac
         done
         [ -d "$priv_arg" ] && [ ! -L "$priv_arg" ] || fail "私有依赖目录应为普通目录：$3"
+        case "$priv_arg" in
+            /*) abs_priv=$priv_arg ;;
+            *) abs_priv="$(pwd -P)/$priv_arg" ;;
+        esac
+        sys_type=$(uname -s 2>/dev/null || echo unknown)
+        cur=""
+        old_ifs=$IFS
+        IFS=/
+        set -f
+        for seg in $abs_priv; do
+            case "$seg" in ''|'.') continue ;; esac
+            cur="${cur}/${seg}"
+            if [ -L "$cur" ]; then
+                if [ "$sys_type" = Darwin ] && { [ "$cur" = /var ] || [ "$cur" = /tmp ] || [ "$cur" = /etc ]; }; then
+                    continue
+                fi
+                set +f
+                IFS=$old_ifs
+                fail "私有依赖目录路径不得包含符号链接：$3"
+            fi
+        done
+        set +f
+        IFS=$old_ifs
         priv=$(CDPATH='' cd -P "$priv_arg" && pwd) || fail "无法解析私有依赖目录：$3"
         exec docker compose run --rm -v "${priv}:/private:ro" prepare "$pid" "$sha"
     fi

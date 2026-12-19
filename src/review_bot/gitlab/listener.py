@@ -322,7 +322,8 @@ class Listener:
             ):
                 raise Failure("authentication or project access failed")
             self.authenticated = True
-            self.subscribe("pipelines", PIPELINES % self.project.id)
+            if self.project.policy.auto_review or not self.project.policy.auto_issues:
+                self.subscribe("pipelines", PIPELINES % self.project.id)
         elif kind == "pipelines":
             if confirmed:
                 self.refresh("connect")

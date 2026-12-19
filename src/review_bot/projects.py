@@ -133,6 +133,54 @@ class Policy:
     def host(self):
         return "github.com" if self.provider == "github" else HOST
 
+    @property
+    def open_state(self):
+        return "open" if self.provider == "github" else "opened"
+
+    @property
+    def mr_kind(self):
+        return "PR" if self.provider == "github" else "MR"
+
+    @property
+    def web_root(self):
+        suffix = "" if self.provider == "github" else "/-"
+        return f"https://{self.host}/{self.path}{suffix}"
+
+    def request_url(self, iid):
+        resource = "pull" if self.provider == "github" else "merge_requests"
+        return f"{self.web_root}/{resource}/{int(iid)}"
+
+    def issue_url(self, iid):
+        return f"{self.web_root}/issues/{int(iid)}"
+
+    def compare_url(self, start, sha):
+        if self.provider == "github":
+            return f"{self.web_root}/compare/{start}..{sha}"
+        return f"{self.web_root}/compare/{start}...{sha}?straight=true"
+
+    def request_head(self, row):
+        if not isinstance(row, dict):
+            return None
+        if self.provider == "github":
+            return (row.get("head") or {}).get("sha")
+        return row.get("sha")
+
+    def issue_id(self, issue):
+        key = "number" if self.provider == "github" else "iid"
+        return str(int(issue[key]))
+
+    def author_id(self, item):
+        key = "user" if self.provider == "github" else "author"
+        author = item.get(key) if isinstance(item, dict) else None
+        return author.get("id") if isinstance(author, dict) else None
+
+    def author_name(self, item):
+        if not isinstance(item, dict):
+            return "member"
+        if self.provider == "github":
+            return str((item.get("user") or {}).get("login") or "member")
+        return str((item.get("author") or {}).get("username") or "member")
+
     def title(self, iid):
         prefix = "#" if self.provider == "github" else "!"
         return f"{self.path} {prefix}{iid}"

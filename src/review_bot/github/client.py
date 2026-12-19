@@ -1,10 +1,9 @@
 """GitHub.com repository access and durable tracking of observed PR heads."""
 
+import base64
 import fcntl
 import hashlib
 import http.client
-import base64
-import hashlib
 import json
 import logging
 import math
@@ -148,15 +147,17 @@ class GitHubProject:
             raise Failure("github_bot_login_mismatch")
         return user
 
-    def verify(self):
+    def verify(self, *, bot_id=None):
         info = self.api("")
         if (
             info["id"] != self.policy.project_id
             or info["full_name"].casefold() != self.policy.path.casefold()
         ):
             raise Failure("github_repository_mismatch")
-        if self.policy.github_bot_login:
-            self.identity()
+        if self.policy.github_bot_login or bot_id is not None:
+            user = self.identity()
+            if bot_id is not None and user["id"] != bot_id:
+                raise Failure("bot_identity_changed")
         return self
 
     def check(self):
@@ -214,7 +215,7 @@ class GitHubProject:
             pr.get("state") != "open"
             or is_draft(pr)
             or head.get("ref") != branch
-            or head.get("sha") != expected_sha
+            or (expected_sha is not None and head.get("sha") != expected_sha)
             or (head.get("repo") or {}).get("id") != self.policy.project_id
             or base.get("ref") != target_branch
             or (base.get("repo") or {}).get("id") != self.policy.project_id
@@ -233,12 +234,9 @@ class GitHubProject:
     ):
         owner = self.policy.path.split("/", 1)[0]
         state = "open" if open_only else "all"
-        rows = self.api(
-            f"/pulls?state={state}&head={quote(f'{owner}:{branch}', safe='')}&per_page=10"
-        )
-        if not isinstance(rows, list):
-            raise Failure("invalid_github_page")
-        for row in rows:
+        for row in self.pages(
+            f"/pulls?state={state}&head={quote(f'{owner}:{branch}', safe='')}"
+        ):
             head = row.get("head") or {}
             base = row.get("base") or {}
             row_state = "merged" if row.get("merged_at") else row.get("state")
@@ -282,10 +280,10 @@ class GitHubProject:
         if user.get("id") == bot_id:
             return False
         assoc = comment.get("author_association")
-        if assoc in ("OWNER", "COLLABORATOR"):
+        if assoc == "OWNER":
             return True
-        if assoc == "MEMBER" and isinstance(user.get("login"), str) and user["login"]:
-            # Organization membership alone does not prove repository access.
+        if assoc in ("COLLABORATOR", "MEMBER") and isinstance(user.get("login"), str) and user["login"]:
+            # Organization membership or outside-collaborator Read access alone does not authorize agent control.
             try:
                 perm = self.api(
                     f"/collaborators/{quote(user['login'], safe='')}/permission"
@@ -301,7 +299,7 @@ class GitHubProject:
         return False
 
     def post_issue_comment(self, iid, body, *, bot_id=None):
-        self.verify()
+        self.verify(bot_id=bot_id)
         res = self.api(f"/issues/{int(iid)}/comments", {"body": body}, "POST")
         cid = str(res["id"])
         saved = self.api(f"/issues/comments/{cid}")
@@ -338,11 +336,9 @@ class GitHubProject:
             "POST",
         )
         number = str(res["number"])
-        if expected_sha is not None:
-            return self.verify_pull_request(
-                number, head_branch, expected_sha, base_branch
-            )
-        return number, res["html_url"]
+        return self.verify_pull_request(
+            number, head_branch, expected_sha, base_branch
+        )
 
     def pull(self, iid):
         pr = self.api(f"/pulls/{int(iid)}")
@@ -391,72 +387,77 @@ class GitHubProject:
         return self.record(pr, current)
 
     def scan(self, review):
-        snapshot = (
-            json.loads(self.state_file.read_text())
-            if self.state_file.exists()
-            else None
-        )
-        last = snapshot["open"] if snapshot else {}
-        # Older snapshots may have several revisions of the same PR.
-        pending = {iid: row["head"] for iid, row in last.items() if row.get("deferred")}
-        pending.update((snapshot or {}).get("pending", []))
-        pending.update((snapshot or {}).get("deferred", {}))
         opened = {}
-        skipped = set()
-        for row in self.pages("/pulls?state=open", self.cache):
-            iid = str(int(row["number"]))
-            head = sha(row["head"]["sha"])
-            prior = last.get(iid)
-            draft = is_draft(row)
-            opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
-            if draft:
-                skipped.add(iid)
-                if not prior or not prior.get("draft") or prior["head"] != head:
-                    log.info("DRAFT_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
-                continue
-            if not self.policy.trusted(iid, head, row):
-                opened[iid]["blocked"] = True
-                skipped.add(iid)
-                if not prior or not prior.get("blocked") or prior["head"] != head:
-                    log.info("SOURCE_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
-                continue
-            approved = self.policy.fork_approvals.get(iid) == head
-            if snapshot is None and not approved:
-                continue
-            ready = prior and (prior.get("draft") or prior.get("blocked"))
-            if prior and not ready and head == prior["head"]:
-                if approved or iid in pending:
-                    pending[iid] = head
-                if row["updated_at"] != prior["updated"]:
-                    log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
-                continue
-            log.info(
-                "%s project=%s #%s sha=%s",
-                "PR_NEW" if not prior else "PR_READY" if ready else "HEAD_CHANGED",
-                self.id,
-                iid,
-                head,
+        # Preserve PR event collection for listen-only (features=[]) as well as review-enabled repos;
+        # skip open-PR polling only for issue-only repositories.
+        if self.policy.auto_review or not self.policy.auto_issues:
+            snapshot = (
+                json.loads(self.state_file.read_text())
+                if self.state_file.exists()
+                else None
             )
-            if self.policy.allows(iid):
-                pending[iid] = head
-        for iid in last.keys() - opened.keys():
-            log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
-        state = review.plan(
-            self,
-            pending,
-            opened.keys(),
-            skipped,
-            checkpoint=snapshot or {},
-        )
-        state["open"] = opened
-        if state != snapshot:
-            save(self.state_file, state)
-        for iid, head in state["pending"]:
-            review.enqueue(self, iid, head)
-        review.resume_notes(self, skipped)
+            last = snapshot["open"] if snapshot else {}
+            # Older snapshots may have several revisions of the same PR.
+            pending = {iid: row["head"] for iid, row in last.items() if row.get("deferred")}
+            pending.update((snapshot or {}).get("pending", []))
+            pending.update((snapshot or {}).get("deferred", {}))
+            skipped = set()
+            for row in self.pages("/pulls?state=open", self.cache):
+                iid = str(int(row["number"]))
+                head = sha(row["head"]["sha"])
+                prior = last.get(iid)
+                draft = is_draft(row)
+                opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
+                if draft:
+                    skipped.add(iid)
+                    if not prior or not prior.get("draft") or prior["head"] != head:
+                        log.info("DRAFT_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
+                    continue
+                if not self.policy.trusted(iid, head, row):
+                    opened[iid]["blocked"] = True
+                    skipped.add(iid)
+                    if not prior or not prior.get("blocked") or prior["head"] != head:
+                        log.info("SOURCE_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
+                    continue
+                approved = self.policy.fork_approvals.get(iid) == head
+                if snapshot is None and not approved:
+                    continue
+                ready = prior and (prior.get("draft") or prior.get("blocked"))
+                if prior and not ready and head == prior["head"]:
+                    if approved or iid in pending:
+                        pending[iid] = head
+                    if row["updated_at"] != prior["updated"]:
+                        log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
+                    continue
+                log.info(
+                    "%s project=%s #%s sha=%s",
+                    "PR_NEW" if not prior else "PR_READY" if ready else "HEAD_CHANGED",
+                    self.id,
+                    iid,
+                    head,
+                )
+                if self.policy.allows(iid):
+                    pending[iid] = head
+            for iid in last.keys() - opened.keys():
+                log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
+            state = review.plan(
+                self,
+                pending,
+                opened.keys(),
+                skipped,
+                checkpoint=snapshot or {},
+            )
+            state["open"] = opened
+            if state != snapshot:
+                save(self.state_file, state)
+            for iid, head in state["pending"]:
+                review.enqueue(self, iid, head)
+            review.resume_notes(self, skipped)
         if self.policy.auto_issues:
             from review_bot.issues import worker as issue_worker
 
+            if not self.policy.auto_review:
+                return issue_worker.scan(self)
             try:
                 issue_worker.scan(self)
             except (Failure, OSError, ValueError, KeyError, TypeError) as exc:

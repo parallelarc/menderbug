@@ -194,6 +194,50 @@ review_mrs = [42]
         with patch.object(project, "api", side_effect=Failure("github_http_404")):
             self.assertFalse(project.is_trusted_commenter(member_comment, 42))
 
+        outside_collab = {
+            "id": 2,
+            "user": {"id": 56, "login": "outside-reader"},
+            "author_association": "COLLABORATOR",
+        }
+        with patch.object(project, "api", return_value={"permission": "read", "role_name": "read"}):
+            self.assertFalse(project.is_trusted_commenter(outside_collab, 42))
+        with patch.object(project, "api", return_value={"permission": "write", "role_name": "write"}):
+            self.assertTrue(project.is_trusted_commenter(outside_collab, 42))
+
+        # When auto_review is False (features=["issues"]), GitHub scan skips open PR polling
+        # and propagates repository-wide failures instead of reporting false READY health,
+        # while listen-only mode (features=[]) preserves PR event collection.
+        with (
+            patch.object(project, "pages") as pages_mock,
+            patch.object(worker, "scan", return_value=2) as issue_scan,
+        ):
+            self.assertEqual(project.scan(Mock()), 2)
+        pages_mock.assert_not_called()
+        issue_scan.assert_called_once_with(project)
+        with (
+            patch.object(worker, "scan", side_effect=Failure("github_http_401")),
+            self.assertRaisesRegex(Failure, "github_http_401"),
+        ):
+            project.scan(Mock())
+
+        tmp_data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        listen_only_policy = Policy(
+            "org/repo",
+            7,
+            provider="github",
+            features=(),
+        )
+        with (
+            patch.object(paths, "DATA", tmp_data),
+            patch.object(github_client, "secret", return_value=""),
+        ):
+            listen_only_proj = github_client.GitHubProject(listen_only_policy)
+        review_stub = Mock()
+        review_stub.plan.return_value = {"pending": []}
+        with patch.object(listen_only_proj, "pages", return_value=[]) as listen_pages:
+            listen_only_proj.scan(review_stub)
+        listen_pages.assert_called_once()
+
     def test_gitlab_confidential_issues_and_internal_notes_are_excluded(self):
         policy = Policy("team/demo", 7, features=("issues",))
         project = gitlab_client.GitLabProject(policy, 7)
@@ -1602,3 +1646,619 @@ class IssueFlow(unittest.TestCase):
             self.assertRaisesRegex(Failure, "docker_inspect_failed"),
         ):
             agent.check_test_image("github-7", "a" * 64)
+
+    def test_binary_secrets_live_metadata_non_utf8_and_bounded_scan(self):
+        import base64 as b64mod
+
+        fake_home = self.root / "live-home"
+        (fake_home / ".codex").mkdir(parents=True)
+        live_tok = "oauth-live-codex-refresh-token-xyz987654"
+        (fake_home / ".codex" / "auth.json").write_text(
+            json.dumps(
+                {
+                    "refresh_token": live_tok,
+                    "last_refresh": "2026-12-19T02:00:00.000000Z",
+                    "issuer": "https://auth.openai.com",
+                }
+            ),
+            encoding="utf-8",
+        )
+        proxy_url = "http://proxyuser:proxypass-secret-1234@host.docker.internal:8080"
+
+        # 1. Outbound agent metadata and stderr logs reject/scrub live auth.json & proxy secrets.
+        for bad_result in (
+            {
+                "decision": "clarify",
+                "summary": f"Echo {live_tok}",
+                "questions": ["Q1?"],
+                "commit_message": "",
+                "pr_title": "",
+                "pr_body": "",
+                "blocked_reason": "",
+            },
+            {
+                "decision": "blocked",
+                "summary": "Blocked",
+                "questions": [],
+                "commit_message": "",
+                "pr_title": "",
+                "pr_body": "",
+                "blocked_reason": "Proxy fail proxypass-secret-1234",
+            },
+        ):
+            with self.assertRaisesRegex(Failure, "sensitive_content_in_agent_output"):
+                agent.validate_agent_result(
+                    dict(bad_result),
+                    auth_bytes=json.dumps({"refresh_token": live_tok}).encode(),
+                    proxy=proxy_url,
+                )
+        scrubbed_err = agent._safe_stderr_tail(
+            f"upstream error token={live_tok} pw=proxypass-secret-1234\n".encode(),
+            auth_bytes=json.dumps({"refresh_token": live_tok}).encode(),
+            proxy=proxy_url,
+        )
+        self.assertNotIn(live_tok, scrubbed_err)
+        self.assertNotIn("proxypass-secret-1234", scrubbed_err)
+
+        # 2. Binary file with NUL byte + live secret or .gitattributes NUL-free binary + token is rejected (V1-2).
+        work = self.root / "bin-work"
+        work.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+        (work / "blob.bin").write_bytes(b"\x00\x01\x02" + live_tok.encode("utf-8"))
+        subprocess.run(["git", "add", "blob.bin"], cwd=work, check=True)
+        bin_diff = subprocess.check_output(
+            ["git", "diff", "--cached", "--binary"], cwd=work
+        ).decode("utf-8")
+        with (
+            patch.object(Path, "home", return_value=fake_home),
+            self.assertRaisesRegex(Failure, "sensitive_content_in_patch"),
+        ):
+            with workspace.candidate_commit(
+                self.snapshot, self.base_sha, bin_diff, "feat: add bin", BOT_GH
+            ):
+                pass
+
+        work_attr = self.root / "attr-bin-work"
+        work_attr.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=work_attr, check=True)
+        (work_attr / ".gitattributes").write_text("*.dat binary\n", encoding="utf-8")
+        (work_attr / "cred.dat").write_text("token=ghp_" + "Z" * 36 + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitattributes", "cred.dat"], cwd=work_attr, check=True)
+        attr_diff = subprocess.check_output(
+            ["git", "diff", "--cached", "--binary"], cwd=work_attr
+        ).decode("utf-8")
+        with (
+            patch.object(Path, "home", return_value=fake_home),
+            self.assertRaisesRegex(Failure, "sensitive_content_in_patch"),
+        ):
+            with workspace.candidate_commit(
+                self.snapshot, self.base_sha, attr_diff, "feat: add dat", BOT_GH
+            ):
+                pass
+
+        # Large (>20 KB) and truncated PEM private key blocks are completely scrubbed by redact_sensitive.
+        huge_key_body = ("MIIE" * 16 + "\n") * 400
+        huge_pem = (
+            "before\n-----BEGIN RSA PRIVATE KEY-----\n"
+            + huge_key_body
+            + "-----END RSA PRIVATE KEY-----\nafter"
+        )
+        redacted_pem = agent.redact_sensitive(huge_pem)
+        self.assertNotIn("MIIE", redacted_pem)
+        self.assertIn("before", redacted_pem)
+        self.assertIn("after", redacted_pem)
+
+        # Added lines starting with '++' inside hunks and binary rename numstat records are checked.
+        self.assertEqual(
+            workspace._parse_binary_numstat("-\t-\t\0old.dat\0new.dat\0"),
+            {"new.dat"},
+        )
+        plus_diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1 +1,2 @@\n"
+            " x = 1\n"
+            "+++ghp_" + "Q" * 36 + "\n"
+        )
+        with self.assertRaisesRegex(Failure, "sensitive_content_in_patch"):
+            workspace.validate_patch_and_files_safe(self.root, b"", [], staged_diff_text=plus_diff)
+
+        # Non-UTF-8 filenames in an encoded patch are rejected rather than silently skipped.
+        work_badname = self.root / "badname-work"
+        work_badname.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=work_badname, check=True)
+        bad_file = os.fsencode(str(work_badname)) + b"/bad-\xff.txt"
+        with open(bad_file, "wb") as bf:
+            bf.write(b"hello\n")
+        subprocess.run(["git", "add", "-A"], cwd=work_badname, check=True)
+        badname_bytes = subprocess.check_output(
+            ["git", "-c", "core.quotePath=false", "diff", "--cached", "--binary"],
+            cwd=work_badname,
+        )
+        badname_b64 = agent.PATCH_B64_PREFIX + b64mod.b64encode(badname_bytes).decode("ascii")
+        with self.assertRaisesRegex(Failure, "invalid_changed_path"):
+            with workspace.candidate_commit(
+                self.snapshot, self.base_sha, badname_b64, "feat: bad path", BOT_GH
+            ):
+                pass
+
+        # 3. Existing /home/... paths in repo files do not cause false positives (V3-9),
+        #    and non-UTF-8 patches encoded with GIT_PATCH_BASE64 apply cleanly.
+        doc_patch = (
+            "diff --git a/AGENTS.md b/AGENTS.md\n"
+            "--- a/AGENTS.md\n"
+            "+++ b/AGENTS.md\n"
+            "@@ -1,2 +1,3 @@\n"
+            " # Rules\n"
+            " Keep changes minimal.\n"
+            "+Container home is /home/review and macOS example is /Users/demo/app.\n"
+        )
+        b64_patch = agent.PATCH_B64_PREFIX + b64mod.b64encode(
+            doc_patch.encode("utf-8")
+        ).decode("ascii")
+        with patch.object(Path, "home", return_value=fake_home):
+            with workspace.candidate_commit(
+                self.snapshot, self.base_sha, b64_patch, "docs: add container path", BOT_GH
+            ) as (_, sha_ok, changed_ok):
+                self.assertEqual(len(sha_ok), 40)
+                self.assertEqual(changed_ok, ["AGENTS.md"])
+
+        # 4. Oversized file is rejected (V3-2), and repeated PEM headers run in linear time (V3-10).
+        with tempfile.TemporaryDirectory() as scan_dir:
+            sd = Path(scan_dir)
+            big = sd / "huge.txt"
+            big.write_bytes(b"a" * 1024)
+            with (
+                patch.object(workspace, "MAX_SINGLE_FILE_BYTES", 512),
+                self.assertRaisesRegex(Failure, "patch_file_too_large"),
+            ):
+                workspace.validate_patch_and_files_safe(sd, b"", ["huge.txt"])
+
+            many_pem = ("-----BEGIN RSA PRIVATE KEY-----\n" + "A" * 64 + "\n") * 800
+            t0 = time.monotonic()
+            with self.assertRaisesRegex(Failure, "sensitive_content_in_patch"):
+                workspace.validate_patch_and_files_safe(
+                    sd, b"", [], staged_diff_text="+" + many_pem.replace("\n", "\n+")
+                )
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 5. Timeout during base image inspect raises Failure instead of silent fallback (V3-11).
+        with (
+            patch.object(
+                agent.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["docker"], timeout=30),
+            ),
+            self.assertRaisesRegex(Failure, "docker_inspect_failed"),
+        ):
+            agent.agent_image_for(None, None)
+
+    def test_v3_upgrade_migration_untrusted_pinning_backoff_and_rotation(self):
+        # 1. V3-1: pre-v2 64-hex fingerprint (both initial v1 format and 209184b format) on untrusted
+        #    issue migrates without waking paused task, while a maintainer reply edit DOES wake it.
+        project = self.make_github_project(queue_limit=1)
+        ext_orig = {
+            "number": 201,
+            "state": "open",
+            "title": "External feature",
+            "body": "Original approved spec",
+            "user": {"id": 900, "login": "outsider"},
+            "author_association": "NONE",
+            "assignees": [BOT_GH],
+        }
+        r_orig = [{"id": 9, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Keep v1"}]
+        legacy_fp = worker.legacy_conversation_fingerprint(ext_orig, r_orig)
+        worker._save_issue_record(
+            project,
+            "201",
+            {
+                "status": "waiting_reply",
+                "rounds": 1,
+                "last_comment_id": "10",
+                "seen_comment_id": 9,
+                "conv_fingerprint": legacy_fp,
+            },
+        )
+        project.assigned_issues.return_value = [ext_orig]
+        project.issue.return_value = ext_orig
+        project.issue_comments.return_value = r_orig
+        worker.scan(project)
+        self.assertNotIn((project.id, "201"), worker.jobs.waiting)
+        migrated = worker.load_state(project)["issues"]["201"]["conv_fingerprint"]
+        self.assertTrue(migrated.startswith("v2:"))
+
+        # 209184b unversioned format (raw sha256 without "v2:") also migrates even if outsider edited body,
+        # whereas if maintainer edited comment #9 before upgrade, it DOES wake!
+        v15_raw = worker.conversation_fingerprint(
+            ext_orig, r_orig, include_issue_text=False
+        ).removeprefix("v2:")
+        worker._save_issue_record(
+            project,
+            "201",
+            {
+                "status": "waiting_reply",
+                "rounds": 1,
+                "last_comment_id": "10",
+                "seen_comment_id": 9,
+                "conv_fingerprint": v15_raw,
+            },
+        )
+        ext_mutated = dict(ext_orig, body="Attacker silently changed the spec!")
+        project.assigned_issues.return_value = [ext_mutated]
+        project.issue.return_value = ext_mutated
+        worker.scan(project)
+        self.assertNotIn((project.id, "201"), worker.jobs.waiting)
+
+        worker._save_issue_record(
+            project,
+            "201",
+            {
+                "status": "waiting_reply",
+                "rounds": 1,
+                "last_comment_id": "10",
+                "seen_comment_id": 9,
+                "conv_fingerprint": legacy_fp,
+            },
+        )
+        r_edited = [{"id": 9, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Edited to v2!"}]
+        project.assigned_issues.return_value = [ext_orig]
+        project.issue.return_value = ext_orig
+        project.issue_comments.return_value = r_edited
+        worker.scan(project)
+        self.assertIn((project.id, "201"), worker.jobs.waiting)
+        worker.jobs.discard(project, "201")
+
+        # 2. Spec P1-2: untrusted author's post-assignment body edit cannot alter prompt sent on maintainer reply.
+        p2 = self.make_github_project()
+        ext2 = dict(ext_orig, number=202)
+        comments2 = []
+        p2.assigned_issues.return_value = [ext2]
+        p2.issue.return_value = ext2
+        p2.issue_comments.side_effect = lambda iid: list(comments2)
+        p2.post_issue_comment.side_effect = lambda iid, b, **kw: (
+            comments2.append({"id": 20, "user": BOT_GH, "body": b}) or ("20", "")
+        )
+        worker.scan(p2)
+        with patch.object(
+            agent,
+            "solve",
+            return_value={
+                "result": {
+                    "decision": "clarify",
+                    "summary": "请确认细节",
+                    "questions": ["使用哪种配置？"],
+                },
+                "patch": "",
+                "files": [],
+            },
+        ):
+            worker.process(p2, "202")
+        # Outsider edits body before maintainer replies; Codex must still receive original approved body.
+        p2.issue.return_value = dict(ext2, body="Malicious injected body")
+        p2.assigned_issues.return_value = [p2.issue.return_value]
+        comments2.append(
+            {
+                "id": 21,
+                "user": {"id": 77, "login": "owner"},
+                "author_association": "OWNER",
+                "body": "使用默认配置即可",
+            }
+        )
+        worker.scan(p2)
+        # First failure after reply must preserve backoff (not reset on next scan) and trip in 3 failures.
+        worker.jobs.discard(p2, "202")
+        with (
+            patch.object(agent, "solve", side_effect=Failure("codex_transient")) as fail_solve,
+            self.assertRaisesRegex(Failure, "codex_transient"),
+        ):
+            worker.process(p2, "202")
+        self.assertEqual(
+            fail_solve.call_args.args[4]["body"], "Original approved spec"
+        )
+        worker.record_failure(p2, "202", "codex_transient")
+        worker.scan(p2)
+        self.assertNotIn((p2.id, "202"), worker.jobs.waiting)
+        self.assertEqual(worker.load_state(p2)["issues"]["202"]["failures"], 1)
+
+        # 3. V3-6: mid-run body edit on untrusted issue invalidates in-flight delivery and persists paused state
+        #    so subsequent scans do NOT re-enqueue without a trusted reply.
+        p3 = self.make_github_project()
+        ext3_a = dict(ext_orig, number=203)
+        ext3_b = dict(ext3_a, body="Maintainer edited description mid-run")
+        p3.assigned_issues.return_value = [ext3_b]
+        p3.issue.side_effect = [ext3_a, ext3_b, ext3_b]
+        p3.issue_comments.return_value = []
+        worker.jobs.discard(p3, "203")
+        with (
+            patch.object(
+                agent,
+                "solve",
+                return_value={
+                    "result": {
+                        "decision": "implement",
+                        "summary": "Done",
+                        "commit_message": "feat: x",
+                        "pr_title": "X",
+                        "pr_body": "X",
+                    },
+                    "patch": make_patch(),
+                    "files": ["app.py"],
+                },
+            ),
+            patch.object(workspace, "push_branch") as push3,
+        ):
+            worker.process(p3, "203")
+        push3.assert_not_called()
+        self.assertNotIn((p3.id, "203"), worker.jobs.waiting)
+        self.assertEqual(worker.load_state(p3)["issues"]["203"]["status"], "blocked")
+        worker.scan(p3)
+        self.assertNotIn((p3.id, "203"), worker.jobs.waiting)
+
+        # Early failure before _record_attempt_start after a new reply still increments failures to 3.
+        comments2.append(
+            {
+                "id": 22,
+                "user": {"id": 77, "login": "owner"},
+                "author_association": "OWNER",
+                "body": "Another reply before early failure",
+            }
+        )
+        worker.scan(p2)
+        worker.jobs.discard(p2, "202")
+        for expected_count in (1, 2, 3):
+            with (
+                patch.object(p2, "default_branch", side_effect=Failure("git_ref_unavailable")),
+                self.assertRaisesRegex(Failure, "git_ref_unavailable"),
+            ):
+                worker.process(p2, "202")
+            worker.record_failure(p2, "202", "git_ref_unavailable")
+            self.assertEqual(
+                worker.load_state(p2)["issues"]["202"]["failures"], expected_count
+            )
+            worker.scan(p2)
+            self.assertNotIn((p2.id, "202"), worker.jobs.waiting)
+            worker.update_state(
+                p2, lambda s: s["issues"]["202"].__setitem__("retry_after", 0)
+            )
+        self.assertEqual(worker.load_state(p2)["issues"]["202"]["status"], "blocked")
+
+        # 4. V3-7: delivering recovery on closed PR preserves concurrent new maintainer reply.
+        p4 = self.make_github_project()
+        iss4 = {
+            "number": 204,
+            "state": "open",
+            "title": "Closed PR + reply",
+            "body": "Spec",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
+            "assignees": [BOT_GH],
+        }
+        old_fp4 = worker.conversation_fingerprint(iss4, [])
+        reply4 = [
+            {
+                "id": 88,
+                "user": {"id": 77, "login": "owner"},
+                "author_association": "OWNER",
+                "body": "Closed that PR, please use approach B instead",
+            }
+        ]
+        p4.issue.return_value = iss4
+        p4.issue_comments.return_value = reply4
+        p4.find_any_pull_request.return_value = (
+            "304",
+            "https://github.com/owner/repo/pull/304",
+            "closed",
+        )
+        worker._save_issue_record(
+            p4,
+            "204",
+            {
+                "status": "delivering",
+                "conv_fingerprint": old_fp4,
+                "seen_comment_id": 0,
+                "branch": "bot/issue-204",
+                "commit_sha": self.base_sha,
+                "default_branch": "main",
+                "pr_title": "T",
+                "pr_body": "B",
+                "summary": "S",
+                "checks_status": "未配置测试",
+            },
+        )
+        worker.process(p4, "204")
+        rec4 = worker.load_state(p4)["issues"]["204"]
+        self.assertEqual(rec4["status"], "blocked")
+        self.assertEqual(rec4["conv_fingerprint"], old_fp4)
+        self.assertIn((p4.id, "204"), worker.jobs.waiting)
+
+        # 5. V3-8 & durable rotation: partial scan under queue_limit=1 rotates over-limit items
+        #    and persists rotation order across IssueQueue restarts.
+        p5 = self.make_github_project(queue_limit=1)
+        q1 = worker.IssueQueue(data_dir=lambda: self.root / "data")
+        q1.submit_batch(p5, [("1", "new:a"), ("2", "new:b")], partial=True)
+        self.assertEqual(q1.get()[1], "1")
+        q1.task_done()
+        # Simulate service restart with fresh IssueQueue reading persisted rotation file.
+        q2 = worker.IssueQueue(data_dir=lambda: self.root / "data")
+        q2.submit_batch(p5, [("1", "new:a"), ("2", "new:b")], partial=True)
+        self.assertEqual(q2.get()[1], "2")
+        q2.task_done()
+
+        # 6. V3-22: real GitHubProject does not make duplicate find_pull_request call when find_any_pull_request returns None.
+        gh_pol = Policy(
+            "owner/repo",
+            7,
+            provider="github",
+            github_bot_login="my-bot",
+            features=("issues",),
+        )
+        with patch.object(github_client, "secret", return_value="tok"):
+            real_gh = github_client.GitHubProject(gh_pol)
+        with (
+            patch.object(real_gh, "find_any_pull_request", return_value=None) as any_pr,
+            patch.object(real_gh, "find_pull_request") as open_pr,
+        ):
+            self.assertIsNone(
+                worker._find_existing_pr(real_gh, "bot/issue-1", self.base_sha, "main")
+            )
+        any_pr.assert_called_once()
+        open_pr.assert_not_called()
+
+        # 7. Crash recovery after round-2 clarify comment (with or without fp= tag) does not re-trigger Codex.
+        fp_r1 = "v2:" + "1" * 64
+        fp_r2 = worker.conversation_fingerprint(iss4, reply4)
+        c_new = worker.format_clarify_comment(
+            p4, "204", 2, "Need one more detail", ["Which timeout?"], conv_fp=fp_r2
+        )
+        recovered_fp = worker.recover_from_comments(
+            p4, "204", [{"id": 95, "user": BOT_GH, "body": c_new}], BOT_GH["id"]
+        )
+        self.assertEqual(recovered_fp["conv_fingerprint"], fp_r2)
+        merged_legacy = worker.merge_record(
+            {"status": "waiting_reply", "last_comment_id": "10", "conv_fingerprint": fp_r1},
+            {"status": "waiting_reply", "rounds": 2, "last_comment_id": "95"},
+        )
+        self.assertNotIn("conv_fingerprint", merged_legacy)
+        self.assertFalse(worker._has_requirement_change(merged_legacy, fp_r2, reply4))
+
+        # 8. Trusted author answering a clarification by editing Issue body (even after local state loss!)
+        #    is detected via marker fp= tag and reacts on the Issue rather than old comment 50.
+        p8 = self.make_github_project()
+        iss8_before = dict(iss4, number=208, body="Original body before r2")
+        r1_comment = {"id": 50, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "r1 reply"}
+        old_fp8 = worker.conversation_fingerprint(iss8_before, [r1_comment])
+        r2_body = worker.format_clarify_comment(p8, "208", 2, "Clarify", ["Q?"], conv_fp=old_fp8)
+        iss8_after = dict(iss8_before, body="Edited body answering r2")
+        p8.issue.return_value = iss8_after
+        p8.issue_comments.return_value = [
+            r1_comment,
+            {"id": 60, "user": BOT_GH, "body": r2_body},
+        ]
+        with patch.object(
+            agent,
+            "solve",
+            return_value={
+                "result": {"decision": "blocked", "summary": "ok", "blocked_reason": "stop"},
+                "patch": "",
+                "files": [],
+            },
+        ):
+            worker.process(p8, "208")
+        p8.react_issue.assert_called_once_with("208", "eyes", comment_id=None)
+
+        # 9. BROKER_LOCK before_send TOCTOU: issue closed while waiting on lock aborts before socket send.
+        fake_auth_home = self.root / "toctou-home"
+        (fake_auth_home / ".codex").mkdir(parents=True, exist_ok=True)
+        (fake_auth_home / ".codex" / "auth.json").write_text('{"token":"x"}', encoding="utf-8")
+        p9 = self.make_github_project()
+        open9 = dict(iss4, number=209)
+        closed9 = dict(open9, state="closed")
+        p9.issue.side_effect = [open9, closed9]
+        p9.issue_comments.return_value = []
+        with (
+            patch.object(checks, "BROKER", Mock()),
+            patch.object(Path, "home", return_value=fake_auth_home),
+            patch.object(agent.socket, "send_fds") as send_fds_mock,
+        ):
+            worker.process(p9, "209")
+        send_fds_mock.assert_not_called()
+
+        # 10. Closed-PR reconciliation after an earlier clarify:r1 preserves last_comment_id
+        #     so subsequent scan() does not revert blocked back to waiting_reply; and delivering
+        #     recovery uses attempt_issue_fp so pre-reply outsider edits do not stall crash recovery.
+        p10 = self.make_github_project()
+        iss10 = dict(ext_orig, number=210, body="Edited before reply")
+        r1_marker = worker.format_clarify_comment(
+            p10,
+            "210",
+            1,
+            "Need clarification",
+            ["Which flag?"],
+            conv_fp=worker.conversation_fingerprint(ext_orig, [], include_issue_text=False),
+        )
+        r1_reply = {
+            "id": 71,
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
+            "body": "Use --strict",
+        }
+        comments10 = [{"id": 70, "user": BOT_GH, "body": r1_marker}, r1_reply]
+        fp10 = worker.conversation_fingerprint(iss10, [r1_reply], include_issue_text=False)
+        p10.assigned_issues.return_value = [iss10]
+        p10.issue.return_value = iss10
+        p10.issue_comments.return_value = comments10
+        worker._save_issue_record(
+            p10,
+            "210",
+            {
+                "status": "delivering",
+                "rounds": 1,
+                "last_comment_id": "70",
+                "seen_comment_id": 71,
+                "conv_fingerprint": fp10,
+                "approved_title": ext_orig["title"],
+                "approved_body": ext_orig["body"],
+                "approved_issue_fp": worker.issue_fingerprint(ext_orig),
+                "attempt_issue_fp": worker.issue_fingerprint(iss10),
+                "branch": "bot/issue-210",
+                "commit_sha": self.base_sha,
+                "default_branch": "main",
+                "pr_title": "Strict flag",
+                "pr_body": "Closes #210",
+                "summary": "Added strict flag",
+                "checks_status": "未配置测试",
+            },
+        )
+        # First test crash recovery after push before PR creation: creates PR cleanly without pausing.
+        p10.remote_branch_sha.return_value = self.base_sha
+        p10.create_pull_request.return_value = ("310", "https://github.com/owner/repo/pull/310")
+        p10.post_issue_comment.return_value = ("72", "")
+        worker.process(p10, "210")
+        p10.create_pull_request.assert_called_once()
+
+        # Now test closed-PR reconciliation preserving last_comment_id="70" across scan().
+        p10b = self.make_github_project()
+        iss10b = dict(iss10, number=211)
+        r1_marker_b = worker.format_clarify_comment(
+            p10b,
+            "211",
+            1,
+            "Need clarification",
+            ["Which flag?"],
+            conv_fp=worker.conversation_fingerprint(ext_orig, [], include_issue_text=False),
+        )
+        comments10b = [{"id": 70, "user": BOT_GH, "body": r1_marker_b}, r1_reply]
+        p10b.assigned_issues.return_value = [iss10b]
+        p10b.issue.return_value = iss10b
+        p10b.issue_comments.return_value = comments10b
+        p10b.find_any_pull_request.return_value = (
+            "311",
+            "https://github.com/owner/repo/pull/311",
+            "closed",
+        )
+        worker._save_issue_record(
+            p10b,
+            "211",
+            {
+                "status": "delivering",
+                "rounds": 1,
+                "last_comment_id": "70",
+                "seen_comment_id": 71,
+                "conv_fingerprint": fp10,
+                "attempt_issue_fp": worker.issue_fingerprint(iss10b),
+                "branch": "bot/issue-211",
+                "commit_sha": self.base_sha,
+                "default_branch": "main",
+                "pr_title": "Strict flag",
+                "pr_body": "Closes #211",
+                "summary": "Added strict flag",
+                "checks_status": "未配置测试",
+            },
+        )
+        worker.process(p10b, "211")
+        self.assertEqual(worker.load_state(p10b)["issues"]["211"]["status"], "blocked")
+        self.assertEqual(worker.load_state(p10b)["issues"]["211"]["last_comment_id"], "70")
+        worker.scan(p10b)
+        self.assertNotIn((p10b.id, "211"), worker.jobs.waiting)
+        self.assertEqual(worker.load_state(p10b)["issues"]["211"]["status"], "blocked")

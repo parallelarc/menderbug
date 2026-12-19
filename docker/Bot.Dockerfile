@@ -4,7 +4,8 @@ COPY docker/install_codex.py /tmp/
 RUN --mount=type=cache,id=review-bot-cli,target=/var/cache/review-cli python /tmp/install_codex.py && \
     /usr/local/lib/codex/bin/codex --version && \
     /usr/local/lib/codex/codex-path/rg --version && \
-    test -x /usr/local/lib/codex/bin/codex-code-mode-host
+    test -x /usr/local/lib/codex/bin/codex-code-mode-host && \
+    test -x /usr/local/lib/codex/codex-resources/bwrap
 
 FROM base AS skill
 COPY docker/install_skill.py src/review_bot/review/codex.py /tmp/

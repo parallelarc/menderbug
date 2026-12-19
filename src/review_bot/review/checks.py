@@ -13,11 +13,13 @@ import uuid
 
 from review_bot.paths import APP
 from review_bot.projects import Failure
+from review_bot.review.context import pack_commit
 
 DOCKER = "docker"
 BROKER = None
 BROKER_LOCK = threading.Lock()
 CONFIG = APP / "checks.toml"
+ACTIVE_PROFILES = None
 
 
 def load_config():
@@ -51,7 +53,16 @@ def load_config():
     return profiles
 
 
+def set_profiles(profiles):
+    global ACTIVE_PROFILES
+    ACTIVE_PROFILES = (
+        None if profiles is None else {str(k): v for k, v in profiles.items()}
+    )
+
+
 def local_checks(pid):
+    if ACTIVE_PROFILES is not None:
+        return ACTIVE_PROFILES.get(str(pid))
     return load_config().get(str(pid))
 
 
@@ -223,25 +234,7 @@ def verify(repo, pid, sha, *, before_send=None):
             return {"status": "环境不可用", "sha": sha, "reason": "缺少有效的 uv.lock"}
         digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
     with tempfile.TemporaryFile() as archive:
-        # Include only this commit and its superproject trees/blobs (skip mode 160000 submodule gitlinks).
-        tree_entries = repo.git(
-            "ls-tree", "-r", "-t", "--format=%(objectmode) %(objectname)", sha
-        )
-        objects = "".join(
-            line.split(" ", 1)[1] + "\n"
-            for line in tree_entries.splitlines()
-            if " " in line and not line.startswith("160000 ")
-        )
-        root = repo.git("rev-parse", sha + "^{tree}")
-        subprocess.run(
-            ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
-            input=(sha + "\n" + root + objects).encode(),
-            cwd=repo.repo,
-            stdout=archive,
-            stderr=subprocess.DEVNULL,
-            check=True,
-            timeout=90,
-        )
+        pack_commit(repo, sha, archive)
         request = json.dumps([pid, sha, digest]).encode()
         with BROKER_LOCK:
             if before_send is not None:

@@ -132,7 +132,7 @@ class GitLabProject:
             mr.get("state") != "opened"
             or is_draft(mr)
             or mr.get("source_branch") != branch
-            or mr.get("sha") != expected_sha
+            or (expected_sha is not None and mr.get("sha") != expected_sha)
             or mr.get("target_branch") != target_branch
             or mr.get("source_project_id") != self.id
             or mr.get("target_project_id") != self.id
@@ -150,28 +150,33 @@ class GitLabProject:
         self, branch, *, expected_sha=None, target_branch=None, open_only=False
     ):
         state = "opened" if open_only else "all"
-        rows = gitlab(
-            f"projects/{self.id}/merge_requests?state={state}&source_branch={quote(branch, safe='')}&per_page=10",
-            bot_token(self.id),
-        )
-        if not isinstance(rows, list):
-            raise Failure("unexpected GitLab response")
-        for row in rows:
-            row_state = row.get("state")
-            if open_only and (row_state != "opened" or is_draft(row)):
-                continue
-            if (
-                row.get("source_branch") == branch
-                and row.get("source_project_id") == self.id
-                and row.get("target_project_id") == self.id
-                and (expected_sha is None or row.get("sha") == expected_sha)
-                and (
-                    target_branch is None
-                    or row.get("target_branch") == target_branch
-                )
-            ):
-                return str(row["iid"]), row["web_url"], row_state
-        return None
+        token = bot_token(self.id)
+        page = 1
+        while True:
+            rows = gitlab(
+                f"projects/{self.id}/merge_requests?state={state}&source_branch={quote(branch, safe='')}&per_page=100&page={page}",
+                token,
+            )
+            if not isinstance(rows, list):
+                raise Failure("unexpected GitLab response")
+            for row in rows:
+                row_state = row.get("state")
+                if open_only and (row_state != "opened" or is_draft(row)):
+                    continue
+                if (
+                    row.get("source_branch") == branch
+                    and row.get("source_project_id") == self.id
+                    and row.get("target_project_id") == self.id
+                    and (expected_sha is None or row.get("sha") == expected_sha)
+                    and (
+                        target_branch is None
+                        or row.get("target_branch") == target_branch
+                    )
+                ):
+                    return str(row["iid"]), row["web_url"], row_state
+            if len(rows) < 100:
+                return None
+            page += 1
 
     def assigned_issues(self, bot):
         bot_id = int(bot["id"])
@@ -284,6 +289,8 @@ class GitLabProject:
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
+        self.verify()
+        self.identity()
         res = gitlab(
             f"projects/{self.id}/merge_requests",
             bot_token(self.id),
@@ -296,11 +303,9 @@ class GitLabProject:
             "POST",
         )
         number = str(res["iid"])
-        if expected_sha is not None:
-            return self.verify_pull_request(
-                number, head_branch, expected_sha, base_branch
-            )
-        return number, res["web_url"]
+        return self.verify_pull_request(
+            number, head_branch, expected_sha, base_branch
+        )
 
     def get(self, endpoint):
         return gitlab(

@@ -8,8 +8,11 @@ AUTH_FILE="${CODEX_AUTH_FILE:-$HOME/.codex/auth.json}"
 [ -f "$AUTH_FILE" ] || { echo "Missing Codex login file: $AUTH_FILE" >&2; exit 1; }
 
 if [ "${1:-}" = "--build" ]; then
+    docker build --target base -t local/mr-test-base:1 docker
     docker build --target bot -f docker/Bot.Dockerfile -t local/review-bot:latest .
 fi
+docker image inspect local/mr-test-base:1 >/dev/null 2>&1 ||
+    docker build --target base -t local/mr-test-base:1 docker
 docker image inspect local/review-bot:latest >/dev/null 2>&1 ||
     docker build --target bot -f docker/Bot.Dockerfile -t local/review-bot:latest .
 

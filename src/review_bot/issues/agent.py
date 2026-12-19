@@ -1,5 +1,6 @@
 """Run full native agentic Codex inside a disposable, token-free Docker container."""
 
+import base64
 import io
 import json
 import os
@@ -11,10 +12,12 @@ import tarfile
 import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from review_bot.paths import APP
 from review_bot.projects import Failure
 from review_bot.review import checks
+from review_bot.review.codex import obj
 
 DOCKER = "docker"
 CLI_IMAGE = "local/review-bot:latest"
@@ -22,8 +25,10 @@ BASE_IMAGE = "local/mr-test-base:1"
 EFFORT = "high"
 MAX_CHANGED_FILES = 100
 MAX_TOTAL_CONTENT_BYTES = 2 * 1024 * 1024
-MAX_PACK_BYTES = 256 * 1024 * 1024
+# Keep 2x pack copies (listener pack + broker tar stream) well inside the 512 MiB /tmp tmpfs.
+MAX_PACK_BYTES = 96 * 1024 * 1024
 RESULT_MARKER = b"AGENT_RESULT_BEGIN\n"
+PATCH_B64_PREFIX = "GIT_PATCH_BASE64:"
 
 SENSITIVE_BASENAMES = frozenset(
     {
@@ -42,28 +47,173 @@ SENSITIVE_BASENAMES = frozenset(
 SAFE_ENV_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
 SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks")
 
-SENSITIVE_PATTERNS = (
+# Linear-time credential patterns safe for pre-commit blocking and outbound output checks.
+CREDENTIAL_PATTERNS = (
     re.compile(r"(?i)glpat-[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?i)github_pat_[A-Za-z0-9_]{12,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{12,}"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-    ),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"/(?:Users|home)/[^\s\"'`<>)\]]+"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+)
+CREDENTIAL_BYTE_PATTERNS = tuple(
+    re.compile(pat.pattern.encode("ascii"), pat.flags & re.IGNORECASE)
+    for pat in CREDENTIAL_PATTERNS
+)
+HOST_PATH_PATTERNS = (re.compile(r"/(?:Users|home)/[^\s\"'`<>)\]]+"),)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+SENSITIVE_PATTERNS = CREDENTIAL_PATTERNS + HOST_PATH_PATTERNS
+
+
+def _redact_pem_blocks(text):
+    """Linear-time PEM private key redactor handling arbitrarily long or truncated key blocks."""
+    if "PRIVATE KEY-----" not in text:
+        return text
+    out = []
+    pos = 0
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : begin.start()])
+        out.append("[REDACTED]")
+        end = _PEM_END_RE.search(text, begin.end())
+        if end is not None:
+            pos = end.end()
+            continue
+        # Truncated PEM without END marker: consume contiguous base64/header lines.
+        cursor = begin.end()
+        while cursor < len(text):
+            nl = text.find("\n", cursor)
+            line_end = len(text) if nl < 0 else nl + 1
+            stripped = text[cursor:line_end].strip()
+            if stripped and (
+                ":" in stripped or re.fullmatch(r"[A-Za-z0-9+/=_-]+", stripped)
+            ):
+                cursor = line_end
+            elif not stripped and cursor == begin.end():
+                cursor = line_end
+            else:
+                break
+        pos = cursor
+    return "".join(out)
+
+_ISO_TIMESTAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+_ENV_SECRET_KEY_RE = re.compile(
+    r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|API_KEY|WEBHOOK)(?:_|$)"
 )
 
 
-def redact_sensitive(text):
-    """Strip common credential patterns and host home paths before sending text to Codex."""
+def _extract_url_secrets(raw_url, sink):
+    if not isinstance(raw_url, str) or "://" not in raw_url:
+        return
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return
+    user = parsed.username or ""
+    pw = parsed.password or ""
+    if len(pw) >= 8:
+        sink.add(pw)
+    if user and pw and len(f"{user}:{pw}") >= 10:
+        sink.add(f"{user}:{pw}")
+
+
+def collect_live_secrets(*, auth_bytes=None, proxy=""):
+    """Collect known live local credentials (Codex auth, env tokens, proxy userinfo)."""
+    secrets = set()
+
+    def _walk(node):
+        if isinstance(node, str):
+            val = node.strip()
+            if len(val) < 16 or _ISO_TIMESTAMP_RE.match(val):
+                return
+            if val.startswith(("http://", "https://")):
+                _extract_url_secrets(val, secrets)
+                return
+            secrets.add(val)
+        elif isinstance(node, dict):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v)
+
+    if auth_bytes:
+        try:
+            text = (
+                auth_bytes.decode("utf-8", "replace")
+                if isinstance(auth_bytes, (bytes, bytearray))
+                else str(auth_bytes)
+            )
+            _walk(json.loads(text))
+        except ValueError:
+            pass
+
+    try:
+        auth_path = Path.home() / ".codex" / "auth.json"
+        if auth_path.is_file():
+            _walk(json.loads(auth_path.read_text(encoding="utf-8")))
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if "PROXY" in upper:
+            _extract_url_secrets(val, secrets)
+            continue
+        if upper.endswith("_FILE") or upper.endswith("_PATH"):
+            continue
+        if _ENV_SECRET_KEY_RE.search(upper):
+            cleaned = val.strip()
+            if len(cleaned) >= 16:
+                secrets.add(cleaned)
+    _extract_url_secrets(proxy, secrets)
+    return secrets
+
+
+def assert_no_live_credentials(
+    text, *, auth_bytes=None, proxy="", error="sensitive_content_in_agent_output"
+):
+    """Reject credential patterns or live local secret values in outbound text."""
+    if not isinstance(text, str) or not text:
+        return
+    for pat in CREDENTIAL_PATTERNS:
+        if pat.search(text):
+            raise Failure(error)
+    for secret_val in collect_live_secrets(auth_bytes=auth_bytes, proxy=proxy):
+        if secret_val in text:
+            raise Failure(error)
+
+
+def redact_sensitive(text, *, auth_bytes=None, proxy=""):
+    """Strip credential patterns, live secrets, and host home paths before logging or model input."""
     if not isinstance(text, str):
         return ""
-    cleaned = text
+    cleaned = _redact_pem_blocks(text)
     for pat in SENSITIVE_PATTERNS:
         cleaned = pat.sub("[REDACTED]", cleaned)
+    for secret_val in collect_live_secrets(auth_bytes=auth_bytes, proxy=proxy):
+        if secret_val in cleaned:
+            cleaned = cleaned.replace(secret_val, "[REDACTED]")
     return cleaned
+
+
+def decode_patch_bytes(patch_text):
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        raise Failure("empty_implementation")
+    if patch_text.startswith(PATCH_B64_PREFIX):
+        raw_b64 = patch_text.removeprefix(PATCH_B64_PREFIX).strip()
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except ValueError as exc:
+            raise Failure("invalid_patch_encoding") from exc
+        if not data.strip():
+            raise Failure("empty_implementation")
+        return data
+    return patch_text.encode("utf-8")
 
 
 def is_sensitive_path(rel_path):
@@ -103,17 +253,8 @@ def validate_changed_paths(paths):
         raise Failure("too_many_changed_files")
 
 
-def _obj(fields):
-    return {
-        "type": "object",
-        "properties": fields,
-        "required": list(fields),
-        "additionalProperties": False,
-    }
-
-
 TEXT = {"type": "string"}
-AGENT_SCHEMA = _obj(
+AGENT_SCHEMA = obj(
     {
         "decision": {"type": "string", "enum": ["clarify", "implement", "blocked"]},
         "summary": TEXT,
@@ -183,13 +324,14 @@ if [ "$code" -ne 0 ] || [ ! -s /tmp/decision.json ]; then
     exit "${code:-1}"
 fi
 python -I - "$1" <<'PY'
-import json, os, subprocess, sys
+import base64, json, os, subprocess, sys
 from pathlib import Path
 
 base_sha = sys.argv[1]
 repo = Path("/work/repo").resolve()
 decision = json.loads(Path("/tmp/decision.json").read_text(encoding="utf-8"))
 patch = ""
+patch_b64 = ""
 files = []
 
 def check_symlink(entry):
@@ -230,26 +372,37 @@ if decision.get("decision") == "implement":
                 check_symlink(entry)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "GIT_TERMINAL_PROMPT": "0"}
     subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "add", "-A"], cwd=repo, env=env, check=True)
-    names_out = subprocess.check_output(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "diff", "--cached", "--name-only", "-z", base_sha],
+    names_raw = subprocess.check_output(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "diff", "--cached", "--no-renames", "--name-only", "-z", base_sha],
         cwd=repo, env=env,
-    ).decode("utf-8", "replace")
+    )
+    try:
+        names_out = names_raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SystemExit("non_utf8_changed_path")
     files = [p for p in names_out.split("\0") if p]
     patch_bytes = subprocess.check_output(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "diff", "--cached", "--binary", base_sha],
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "diff", "--cached", "--no-renames", "--binary", base_sha],
         cwd=repo, env=env,
     )
     if len(patch_bytes) > 2 * 1024 * 1024:
         raise SystemExit("patch_too_large")
-    patch = patch_bytes.decode("utf-8")
+    try:
+        patch = patch_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        patch_b64 = base64.b64encode(patch_bytes).decode("ascii")
+payload = {"result": decision, "patch": patch, "files": files}
+if patch_b64:
+    payload["patch_b64"] = patch_b64
 sys.stdout.write("AGENT_RESULT_BEGIN\n")
-sys.stdout.write(json.dumps({"result": decision, "patch": patch, "files": files}, ensure_ascii=False))
+sys.stdout.write(json.dumps(payload, ensure_ascii=False))
 sys.stdout.flush()
 PY
 """
 
 
-def _inspect_image_id(tag, *, strict=False):
+def _inspect_image_id(tag, *, strict=True):
+    """Return image ID if present, None ONLY when explicitly absent; raise on daemon/timeout errors."""
     try:
         res = subprocess.run(
             [DOCKER, "image", "inspect", "--format", "{{.Id}}", tag],
@@ -335,7 +488,7 @@ def agent_image_for(pid, digest):
     return built_id
 
 
-def validate_agent_result(parsed):
+def validate_agent_result(parsed, *, auth_bytes=None, proxy=""):
     if not isinstance(parsed, dict):
         raise Failure("invalid_solver_output")
     decision = parsed.get("decision")
@@ -344,6 +497,7 @@ def validate_agent_result(parsed):
     summary = str(parsed.get("summary") or "").strip()
     if not summary:
         raise Failure("empty_solver_summary")
+    assert_no_live_credentials(summary, auth_bytes=auth_bytes, proxy=proxy)
     parsed["summary"] = summary
     if decision == "clarify":
         questions = [
@@ -353,6 +507,8 @@ def validate_agent_result(parsed):
         ]
         if not questions or len(questions) > 8:
             raise Failure("invalid_clarification_questions")
+        for q in questions:
+            assert_no_live_credentials(q, auth_bytes=auth_bytes, proxy=proxy)
         parsed["questions"] = questions
     elif decision == "implement":
         msg = " ".join(str(parsed.get("commit_message") or "").split())
@@ -360,6 +516,8 @@ def validate_agent_result(parsed):
         body = str(parsed.get("pr_body") or "").strip()
         if not msg or not title or not body:
             raise Failure("incomplete_implementation_metadata")
+        for text_field in (msg, title, body):
+            assert_no_live_credentials(text_field, auth_bytes=auth_bytes, proxy=proxy)
         parsed["commit_message"] = msg[:120]
         parsed["pr_title"] = title[:160]
         parsed["pr_body"] = body
@@ -367,6 +525,7 @@ def validate_agent_result(parsed):
         reason = str(parsed.get("blocked_reason") or "").strip()
         if not reason:
             raise Failure("missing_blocked_reason")
+        assert_no_live_credentials(reason, auth_bytes=auth_bytes, proxy=proxy)
         parsed["blocked_reason"] = reason
     return parsed
 
@@ -397,7 +556,7 @@ def build_input_tar(pack_file, payload, auth_bytes, out_file):
             ("schema.json", schema_bytes, 0o400),
         ]
         if previous_patch:
-            entries.append(("previous.patch", previous_patch.encode("utf-8"), 0o400))
+            entries.append(("previous.patch", decode_patch_bytes(previous_patch), 0o400))
         for name, content, mode in entries:
             info = tarfile.TarInfo(name=name)
             info.size = len(content)
@@ -426,6 +585,7 @@ command -v codex >/dev/null
 command -v codex-code-mode-host >/dev/null
 command -v rg >/dev/null
 test -x "$(command -v codex-code-mode-host)"
+test -x /usr/local/lib/codex/codex-resources/bwrap
 codex --version >/dev/null
 rg --version >/dev/null
 python -I --version >/dev/null
@@ -433,8 +593,10 @@ printf 'AGENT_SELF_CHECK_OK\n'
 """
 
 
-def _safe_stderr_tail(raw_bytes, limit=600):
-    text = redact_sensitive(raw_bytes.decode("utf-8", "replace"))
+def _safe_stderr_tail(raw_bytes, limit=600, *, auth_bytes=None, proxy=""):
+    text = redact_sensitive(
+        raw_bytes.decode("utf-8", "replace"), auth_bytes=auth_bytes, proxy=proxy
+    )
     lines = []
     for line in text.splitlines():
         low = line.lower()
@@ -447,8 +609,8 @@ def _safe_stderr_tail(raw_bytes, limit=600):
     return tail[-limit:] if tail else ""
 
 
-def _log_stderr(tag, rc, raw_stderr):
-    tail = _safe_stderr_tail(raw_stderr)
+def _log_stderr(tag, rc, raw_stderr, *, auth_bytes=None, proxy=""):
+    tail = _safe_stderr_tail(raw_stderr, auth_bytes=auth_bytes, proxy=proxy)
     if tail:
         print(f"ISSUE_AGENT_STDERR tag={tag} rc={rc} detail={tail}", file=sys.stderr, flush=True)
 
@@ -549,24 +711,36 @@ def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy=""):
             raise Failure("issue_agent_timeout") from None
 
     if res.returncode != 0:
-        _log_stderr("run", res.returncode, res.stderr)
+        _log_stderr("run", res.returncode, res.stderr, auth_bytes=auth_bytes, proxy=proxy)
         raise Failure(f"issue_agent_exit_{res.returncode}")
     idx = res.stdout.find(RESULT_MARKER)
     if idx < 0:
-        _log_stderr("missing_output", res.returncode, res.stderr)
+        _log_stderr(
+            "missing_output",
+            res.returncode,
+            res.stderr,
+            auth_bytes=auth_bytes,
+            proxy=proxy,
+        )
         raise Failure("issue_agent_missing_output")
     raw_json = res.stdout[idx + len(RESULT_MARKER) :].decode("utf-8", "replace").strip()
     try:
         envelope = json.loads(raw_json)
     except ValueError as exc:
         raise Failure("issue_agent_invalid_json") from exc
-    result = validate_agent_result(envelope.get("result"))
+    result = validate_agent_result(
+        envelope.get("result"), auth_bytes=auth_bytes, proxy=proxy
+    )
     patch = envelope.get("patch") or ""
+    patch_b64 = envelope.get("patch_b64") or ""
     files = envelope.get("files") or []
     if result["decision"] == "implement":
-        if not isinstance(patch, str) or not patch.strip():
-            raise Failure("empty_implementation")
-        if len(patch.encode("utf-8")) > MAX_TOTAL_CONTENT_BYTES:
+        if patch_b64 and not patch:
+            if not isinstance(patch_b64, str):
+                raise Failure("invalid_patch_encoding")
+            patch = PATCH_B64_PREFIX + patch_b64
+        raw_patch = decode_patch_bytes(patch)
+        if len(raw_patch) > MAX_TOTAL_CONTENT_BYTES:
             raise Failure("patch_too_large")
         validate_changed_paths(files)
     else:
@@ -628,7 +802,7 @@ def has_test_image(pid, digest):
     return bool(ack.get("ready")), ack.get("tag") or f"local/mr-test-{pid}:{digest[:16]}"
 
 
-def solve(pid, sha, digest, pack_file, payload):
+def solve(pid, sha, digest, pack_file, payload, *, before_send=None):
     """Listener-side RPC to the broker for full native agentic Codex execution."""
     if checks.BROKER is None:
         raise Failure("issue_agent_broker_unavailable")
@@ -646,6 +820,8 @@ def solve(pid, sha, digest, pack_file, payload):
             {"op": "solve", "pid": pid, "sha": sha, "digest": digest}
         ).encode("utf-8")
         with checks.BROKER_LOCK:
+            if before_send is not None:
+                before_send()
             socket.send_fds(
                 checks.BROKER,
                 [req],

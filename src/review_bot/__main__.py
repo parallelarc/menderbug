@@ -318,6 +318,7 @@ def start():
                 "请检查 checks.toml 的权限、TOML 语法和测试配置。"
             ) from None
 
+    checks.set_profiles(profiles)
     issue_projects = {p.key for p in policies if p.auto_issues}
     os.seteuid(0)
     broker = (
