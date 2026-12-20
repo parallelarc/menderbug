@@ -16,6 +16,9 @@ PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/P
     {id source sha mergeRequest {iid}}}"""
 DIFF = """subscription {mergeRequestDiffGenerated(issuableId:"gid://gitlab/MergeRequest/%d")
     {... on MergeRequest {iid diffHeadSha}}}"""
+MR_SYNC_INTERVAL = 20
+ISSUE_SYNC_INTERVAL = 20
+HEARTBEAT_INTERVAL = 300
 
 
 def save(path, state):
@@ -76,6 +79,7 @@ class Listener:
         )
         self.next_sync = 0
         self.next_issue_sync = 0
+        self.last_reconcile_log = 0.0
         self.started = datetime.now(UTC)
         self.last_push = None
 
@@ -97,24 +101,43 @@ class Listener:
                     + quote(since.isoformat())
                 )
             )
+        bot = self.project.bot_account() if self.project.policy.auto_review else None
         drafts = {iid for iid, mr in self.state.items() if mr.get("draft")}
-        # A reconnect can remove a closed draft from the open-MR cache first.
+        unassigned = {iid for iid, mr in self.state.items() if mr.get("unassigned")}
+        # A reconnect can remove a closed draft/unassigned MR from the open-MR cache first.
         previous_drafts = set(snapshot.get("drafts", [])) - self.state.keys()
+        previous_unassigned = set(snapshot.get("unassigned", [])) - self.state.keys()
         closed_after_draft = set()
+        closed_after_unassigned = set()
         blocked = set()
         for row in updated:
             iid = str(row["iid"])
             if is_draft(row):
                 drafts.add(iid)
                 continue
+            if self.project.policy.auto_review and not self.project.is_assigned(
+                row, bot=bot
+            ):
+                unassigned.add(iid)
+                continue
             if not self.project.policy.trusted(iid, row["sha"], row):
                 blocked.add(iid)
                 continue
-            if iid in drafts or iid in previous_drafts:
+            if (
+                iid in drafts
+                or iid in previous_drafts
+                or iid in unassigned
+                or iid in previous_unassigned
+            ):
                 # The MR may already be closed and absent from refresh().
+                was_draft = iid in drafts or iid in previous_drafts
                 drafts.discard(iid)
+                unassigned.discard(iid)
                 if row.get("state") in ("closed", "merged"):
-                    closed_after_draft.add(iid)
+                    if was_draft:
+                        closed_after_draft.add(iid)
+                    else:
+                        closed_after_unassigned.add(iid)
                 pending[iid] = row["sha"]
                 continue
             if row.get("state") == "opened":
@@ -130,19 +153,22 @@ class Listener:
                 for version in self.project.pages(f"/{iid}/versions")
             ):
                 pending[iid] = row["sha"]
-        if self.full_review and (updated or drafts):
+        if self.full_review and (updated or drafts or unassigned):
             self.refresh("reconcile")
         # The open-MR refresh may be newer than the updated-since response.
         for iid, mr in self.state.items():
             drafts.discard(iid)
+            unassigned.discard(iid)
             blocked.discard(iid)
             if mr.get("draft"):
                 drafts.add(iid)
+            elif mr.get("unassigned"):
+                unassigned.add(iid)
             elif mr.get("blocked"):
                 blocked.add(iid)
             elif iid in pending or mr["sha"] != mr["baseline"]:
                 pending[iid] = mr["sha"]
-        skipped = drafts | blocked
+        skipped = drafts | unassigned | blocked
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
         state = worker.plan(
             self.project,
@@ -151,11 +177,16 @@ class Listener:
             skipped,
             checkpoint=snapshot,
         )
-        # Keep in-scope draft transitions even if the MR leaves the open list
+        # Keep in-scope draft/unassigned transitions even if the MR leaves the open list
         # before the first project-wide scan. Only that scan advances "since".
         state["drafts"] = sorted(
             iid
             for iid in drafts | closed_after_draft
+            if self.project.policy.allows(iid)
+        )
+        state["unassigned"] = sorted(
+            iid
+            for iid in unassigned | closed_after_unassigned
             if self.project.policy.allows(iid)
         )
         if self.full_review:
@@ -164,13 +195,21 @@ class Listener:
         for iid, sha in state["pending"]:
             worker.enqueue(self.project, iid, sha)
         worker.resume_notes(self.project, skipped)
-        self.log.info(
-            "RECONCILED updated=%d pending=%d deferred=%d",
-            len(updated),
-            len(state["pending"]),
-            len(state.get("deferred", {})),
-        )
-        self.next_sync = time.monotonic() + 300
+        now = time.monotonic()
+        if (
+            updated
+            or state["pending"]
+            or state.get("deferred")
+            or now - self.last_reconcile_log >= HEARTBEAT_INTERVAL
+        ):
+            self.log.info(
+                "RECONCILED updated=%d pending=%d deferred=%d",
+                len(updated),
+                len(state["pending"]),
+                len(state.get("deferred", {})),
+            )
+            self.last_reconcile_log = now
+        self.next_sync = now + MR_SYNC_INTERVAL
 
     def reconcile_issues(self):
         from review_bot.issues import worker as issue_worker
@@ -182,7 +221,7 @@ class Listener:
             self.log.warning(
                 "ISSUE_SCAN_FAILED project=%s reason=%s", self.project.id, reason
             )
-        self.next_issue_sync = time.monotonic() + 300
+        self.next_issue_sync = time.monotonic() + ISSUE_SYNC_INTERVAL
 
     def subscribe(self, kind, query, iid=None):
         channel = (
@@ -207,6 +246,7 @@ class Listener:
             if (
                 mr["sha"] != mr["baseline"]
                 and not mr.get("draft")
+                and not mr.get("unassigned")
                 and not mr.get("blocked")
             ):
                 departed[iid] = mr["sha"]
@@ -257,8 +297,14 @@ class Listener:
         sha = row["sha"]
         old = mr["sha"]
         was_draft = mr.get("draft", False)
+        was_unassigned = mr.pop("unassigned", False)
         was_blocked = mr.pop("blocked", False)
         mr["draft"] = is_draft(row)
+        assigned = (
+            self.project.is_assigned(row)
+            if self.project.policy.auto_review
+            else True
+        )
         if sha and sha != old:
             self.log.info(
                 "HEAD_CHANGED !%s old=%s sha=%s via=%s", iid, old, sha, source
@@ -270,6 +316,12 @@ class Listener:
             if not was_draft or sha != old:
                 self.log.info("DRAFT_SKIPPED !%s sha=%s", iid, sha)
             return
+        if not assigned:
+            mr["unassigned"] = True
+            worker.jobs.discard(self.project, iid)
+            if not was_unassigned or sha != old:
+                self.log.info("UNASSIGNED_SKIPPED !%s sha=%s", iid, sha)
+            return
         if not self.project.policy.trusted(iid, sha, row):
             mr["blocked"] = True
             worker.jobs.discard(self.project, iid)
@@ -278,8 +330,11 @@ class Listener:
             return
         if was_draft:
             self.log.info("MR_READY !%s sha=%s", iid, sha)
+        elif was_unassigned:
+            self.log.info("MR_ASSIGNED !%s sha=%s", iid, sha)
         if (
             was_draft
+            or was_unassigned
             or was_blocked
             or self.project.policy.fork_approvals.get(iid) == sha
         ):
@@ -289,7 +344,13 @@ class Listener:
         elif (
             sha != mr["baseline"]
             and source != "reconcile"
-            and (sha != old or was_draft or was_blocked or source == "pipeline")
+            and (
+                sha != old
+                or was_draft
+                or was_unassigned
+                or was_blocked
+                or source == "pipeline"
+            )
         ):
             self.next_sync = 0
 
@@ -348,6 +409,13 @@ class Listener:
             sync_notes(
                 self.project, iid, self.state[iid], "sync" if confirmed else "notes"
             )
+            if not confirmed and self.project.policy.auto_review:
+                # Assignment and status updates emit system notes over NotesChannel immediately.
+                row = self.project.get(f"/{iid}")
+                if row["state"] != "opened":
+                    self.refresh("closed")
+                    return
+                self.head(iid, row, "notes")
             save(self.project.state_file, self.state)
         elif kind == "diff":
             # Re-read the current head to close the subscription race and ignore stale frames.
@@ -392,7 +460,7 @@ class Listener:
                 else:
                     # A status-only change need not produce a diff or pipeline event.
                     self.refresh("status")
-                    self.next_sync = now + 300
+                    self.next_sync = now + MR_SYNC_INTERVAL
             if (
                 self.project.policy.auto_issues
                 and self.authenticated

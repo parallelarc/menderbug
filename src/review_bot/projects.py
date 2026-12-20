@@ -26,6 +26,20 @@ def is_draft(row):
     return value
 
 
+def row_assignees(row):
+    if not isinstance(row, dict):
+        return ()
+    items = row.get("assignees")
+    if isinstance(items, list):
+        valid = [item for item in items if isinstance(item, dict)]
+        if valid:
+            return valid
+    single = row.get("assignee")
+    if isinstance(single, dict):
+        return (single,)
+    return ()
+
+
 ENV_FILE = Path.home() / ".env"
 FEATURES = ("review", "issues", "feishu")
 FEISHU_HOSTS = ("open.feishu.cn", "open.larksuite.com")
@@ -231,7 +245,47 @@ class Policy:
             and (source == target or self.fork_approvals.get(str(iid)) == head)
         )
 
-    def require_head(self, iid, head, row):
+    def is_assigned(self, row, *, bot=None):
+        assignees = row_assignees(row)
+        if not assignees:
+            return False
+        bot_id = bot.get("id") if isinstance(bot, dict) else None
+        if self.provider == "github":
+            expected_login = (
+                (bot.get("login") if isinstance(bot, dict) else None)
+                or self.github_bot_login
+            )
+            for item in assignees:
+                if isinstance(bot_id, int) and item.get("id") == bot_id:
+                    if (
+                        expected_login
+                        and isinstance(item.get("login"), str)
+                        and item["login"].casefold() != expected_login.casefold()
+                    ):
+                        continue
+                    return True
+                if (
+                    bot_id is None
+                    and expected_login
+                    and isinstance(item.get("login"), str)
+                    and item["login"].casefold() == expected_login.casefold()
+                ):
+                    return True
+            return False
+        bot_username = bot.get("username") if isinstance(bot, dict) else None
+        for item in assignees:
+            if isinstance(bot_id, int) and item.get("id") == bot_id:
+                return True
+            if (
+                bot_id is None
+                and isinstance(bot_username, str)
+                and bot_username
+                and item.get("username") == bot_username
+            ):
+                return True
+        return False
+
+    def require_head(self, iid, head, row, *, bot=None):
         if is_draft(row):
             raise Failure("draft_mr")
         current = row["head"]["sha"] if self.provider == "github" else row["sha"]
@@ -239,6 +293,8 @@ class Policy:
             raise Failure("superseded_head")
         if not self.allows(iid) or not self.trusted(iid, head, row):
             raise Failure("untrusted_source")
+        if not self.is_assigned(row, bot=bot):
+            raise Failure("unassigned_mr")
 
     def resolve(self):
         if self.provider == "github":
@@ -356,13 +412,17 @@ def load(path=CONFIG):
                 or not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login)
             ):
                 raise ValueError("invalid github_bot_login")
-            if policy.publish and policy.publish != "queue" and not login:
-                raise ValueError(
-                    "Set github_bot_login before enabling GitHub publishing"
+            if (
+                policy.listen
+                and (
+                    policy.auto_review
+                    or policy.auto_issues
+                    or (policy.publish and policy.publish != "queue")
                 )
-            if policy.auto_issues and not login:
+                and not login
+            ):
                 raise ValueError(
-                    'Set github_bot_login before enabling the "issues" feature on GitHub'
+                    'Set github_bot_login before enabling GitHub "review", "issues", or publishing'
                 )
         elif policy.webhook or policy.github_bot_login is not None:
             raise ValueError("webhook and github_bot_login are GitHub-only settings")

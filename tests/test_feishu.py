@@ -96,6 +96,7 @@ feishu_receive_id_type = "open_id"
 provider = "github"
 path = "owner/repo"
 project_id = 7
+github_bot_login = "my-bot"
 {extra}
 """
                 )
@@ -191,6 +192,7 @@ class FeishuDelivery(unittest.TestCase):
             "state": "open",
             "number": 1,
             "draft": False,
+            "assignees": [{"id": 42, "login": "reviewer"}],
             "head": {"sha": HEAD, "repo": {"id": 7}},
             "base": {"sha": BASE, "repo": {"id": 7}},
         }
@@ -322,6 +324,7 @@ class FeishuDelivery(unittest.TestCase):
         report = notes.Report(HEAD, 1, BASE, "首次全量", 1, "Docker 检查未配置测试", [])
         cases = (
             ("draft", {"draft": True}),
+            ("unassigned", {"assignees": []}),
             ("closed", {"state": "closed"}),
             ("superseded", {"head": {"sha": "c" * 40, "repo": {"id": 7}}}),
             ("untrusted_fork", {"head": {"sha": HEAD, "repo": {"id": 999}}}),
@@ -337,7 +340,7 @@ class FeishuDelivery(unittest.TestCase):
                     self.assertIsNone(feishu.notify(project, 1, HEAD, path))
                     api.assert_not_called()
                 self.assertFalse(path.with_suffix(".feishu.json").exists())
-                if name == "draft":
+                if name in ("draft", "unassigned"):
                     self.assertTrue(path.with_suffix(".feishu.deferred").is_file())
                     # Ready transition resumes the deferred notification even without publishing.
                     path.write_text("# report\n")

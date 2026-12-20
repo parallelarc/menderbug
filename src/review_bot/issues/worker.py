@@ -269,6 +269,27 @@ def _is_legacy_v1_fp(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
 
 
+def _same_requirement_fp(stored_fp, conv_fp, legacy_fp=None, rec=None, replies=()):
+    """Check whether stored_fp represents the same requirement as live v2 conv_fp (including v1 digests)."""
+    if not stored_fp:
+        return False
+    if stored_fp == conv_fp:
+        return True
+    if not _is_legacy_v1_fp(stored_fp):
+        return False
+    valid_prior = {conv_fp.removeprefix(FINGERPRINT_PREFIX)}
+    if legacy_fp is not None:
+        valid_prior.add(legacy_fp)
+    if rec and "approved_title" in rec and "approved_body" in rec:
+        valid_prior.add(
+            legacy_conversation_fingerprint(
+                {"title": rec["approved_title"], "body": rec["approved_body"]},
+                replies,
+            )
+        )
+    return stored_fp in valid_prior
+
+
 def _migrate_legacy_fingerprint_if_unchanged(
     rec, conv_fp, replies, *, legacy_fp=None
 ):
@@ -411,6 +432,7 @@ def scan(project):
     def _merge(state):
         records = state["issues"]
         candidates = []
+        ack_targets = []
         now = time.time()
         for iid, (
             issue,
@@ -442,6 +464,7 @@ def scan(project):
                     pinned.pop("paused", None)
                     pinned["failures"] = 0
                     pinned["pending_conv_fingerprint"] = conv_fp
+                    pinned["pending_seen_comment_id"] = latest_cid or 0
                     if not is_active:
                         pinned.pop("attempted_conv_fingerprint", None)
                         pinned["retry_conv_fingerprint"] = conv_fp
@@ -451,6 +474,8 @@ def scan(project):
                 if pinned.get("retry_after", 0) > now or pinned.get("paused"):
                     continue
                 candidates.append((iid, f"new:{conv_fp[-12:]}"))
+                if pinned.get("ack_conv_fingerprint") != conv_fp:
+                    ack_targets.append((iid, dict(pinned), conv_fp, latest_cid))
                 continue
             changed = _has_requirement_change(
                 rec, conv_fp, replies, legacy_fp=legacy_fp
@@ -473,6 +498,7 @@ def scan(project):
                     rec.pop("paused", None)
                     rec["failures"] = 0
                     rec["pending_conv_fingerprint"] = conv_fp
+                    rec["pending_seen_comment_id"] = latest_cid or 0
                     if not is_active:
                         rec.pop("attempted_conv_fingerprint", None)
                         rec["retry_conv_fingerprint"] = conv_fp
@@ -480,6 +506,8 @@ def scan(project):
                         rec["conv_fingerprint"] = conv_fp
                         rec["seen_comment_id"] = latest_cid
                 candidates.append((iid, f"resume:{status}:{conv_fp[-12:]}"))
+                if rec.get("ack_conv_fingerprint") != conv_fp:
+                    ack_targets.append((iid, dict(rec), conv_fp, latest_cid))
                 continue
             if status == "retrying":
                 baseline_fp = (
@@ -489,20 +517,28 @@ def scan(project):
                     or rec.get("conv_fingerprint")
                 )
                 if baseline_fp and _is_legacy_v1_fp(baseline_fp):
-                    if baseline_fp in (
-                        conv_fp.removeprefix(FINGERPRINT_PREFIX),
-                        legacy_fp,
+                    if _same_requirement_fp(
+                        baseline_fp, conv_fp, legacy_fp=legacy_fp, rec=rec, replies=replies
                     ):
                         baseline_fp = conv_fp
                         if not is_active:
                             rec["retry_conv_fingerprint"] = conv_fp
+                            if _is_legacy_v1_fp(rec.get("attempted_conv_fingerprint")):
+                                rec["attempted_conv_fingerprint"] = conv_fp
                 if baseline_fp is None:
                     if not is_active:
                         rec["retry_conv_fingerprint"] = conv_fp
                     retry_changed = False
                 else:
                     retry_changed = (
-                        baseline_fp != conv_fp and not stale_active_snapshot
+                        not _same_requirement_fp(
+                            baseline_fp,
+                            conv_fp,
+                            legacy_fp=legacy_fp,
+                            rec=rec,
+                            replies=replies,
+                        )
+                        and not stale_active_snapshot
                     )
                 if not retry_changed and rec.get("retry_after", 0) > now:
                     continue
@@ -510,31 +546,62 @@ def scan(project):
                     rec.pop("retry_after", None)
                     rec["failures"] = 0
                     rec["pending_conv_fingerprint"] = conv_fp
+                    rec["pending_seen_comment_id"] = latest_cid or 0
                     if not is_active:
                         rec.pop("attempted_conv_fingerprint", None)
                         rec["retry_conv_fingerprint"] = conv_fp
                 candidates.append((iid, f"retry:{conv_fp[-12:]}"))
+                if rec.get("ack_conv_fingerprint") != conv_fp:
+                    ack_targets.append((iid, dict(rec), conv_fp, latest_cid))
                 continue
             if changed:
-                fresh_change = seen_target != conv_fp and not stale_active_snapshot
+                fresh_change = (
+                    not _same_requirement_fp(
+                        seen_target,
+                        conv_fp,
+                        legacy_fp=legacy_fp,
+                        rec=rec,
+                        replies=replies,
+                    )
+                    and not stale_active_snapshot
+                )
                 if fresh_change:
                     rec.pop("retry_after", None)
                     rec.pop("paused", None)
                     rec["failures"] = 0
                     rec["pending_conv_fingerprint"] = conv_fp
+                    rec["pending_seen_comment_id"] = latest_cid or 0
                     if not is_active:
                         rec.pop("attempted_conv_fingerprint", None)
                         rec["retry_conv_fingerprint"] = conv_fp
                 # Do NOT advance conv_fingerprint or seen_comment_id here; process() advances watermarks once handled.
                 candidates.append((iid, f"update:{conv_fp[-12:]}"))
-        return candidates, list(records.keys())
+                if rec.get("ack_conv_fingerprint") != conv_fp:
+                    ack_targets.append((iid, dict(rec), conv_fp, latest_cid))
+        return candidates, list(records.keys()), ack_targets
 
-    candidates, known_ids = update_state(project, _merge)
+    candidates, known_ids, ack_targets = update_state(project, _merge)
     if complete_scan:
         for old_iid in known_ids:
             if old_iid not in seen:
                 jobs.discard(project, old_iid)
-    queued = jobs.submit_batch(project, candidates, partial=not complete_scan)
+    accepted_iids = set()
+    queued = jobs.submit_batch(
+        project,
+        candidates,
+        partial=not complete_scan,
+        accepted=accepted_iids,
+    )
+    for iid, rec_snap, conv_fp, latest_cid in ack_targets:
+        if iid in accepted_iids:
+            _acknowledge_start(
+                project,
+                iid,
+                rec_snap,
+                conv_fp,
+                latest_cid,
+                verify_live=True,
+            )
     if queued:
         log.info(
             "ISSUE_SCAN project=%s assigned=%d enqueued=%d",
@@ -735,13 +802,20 @@ def _record_attempt_start(project, iid, base_rec, issue, trusted_author, conv_fp
     return update_state(project, _mark)
 
 
-def _acknowledge_start(project, iid, rec, conv_fp, seen_cid):
+def _acknowledge_start(project, iid, rec, conv_fp, seen_cid, *, verify_live=False):
     """Add an idempotent emoji reaction on the issue (or new trusted reply) when starting work."""
     if rec and rec.get("ack_conv_fingerprint") == conv_fp:
         return
     last_bot_cid = _cid_int((rec or {}).get("last_comment_id"))
     comment_id = seen_cid if seen_cid and seen_cid > last_bot_cid else None
     try:
+        if verify_live:
+            bot = project.identity()
+            live = project.issue(iid)
+            if isinstance(live, dict) and not is_open_and_assigned(
+                project, live, bot["id"]
+            ):
+                return
         project.react_issue(iid, ACK_EMOJI, comment_id=comment_id)
     except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
         log.warning(
@@ -1230,14 +1304,19 @@ def process(project, iid, *, _attempt=None):
             if pre_pending:
                 updated = dict(cur)
                 updated.pop("pending_conv_fingerprint", None)
+                updated.pop("pending_seen_comment_id", None)
                 updated["attempted_conv_fingerprint"] = pre_pending
                 updated["retry_conv_fingerprint"] = pre_pending
                 state["issues"][iid] = updated
                 return pre_pending
-            return (
-                cur.get("attempted_conv_fingerprint")
-                or cur.get("retry_conv_fingerprint")
-            )
+            attempted = cur.get("attempted_conv_fingerprint")
+            retry_fp = cur.get("retry_conv_fingerprint")
+            if _is_legacy_v1_fp(attempted) and retry_fp and not _is_legacy_v1_fp(retry_fp):
+                updated = dict(cur)
+                updated["attempted_conv_fingerprint"] = retry_fp
+                state["issues"][iid] = updated
+                return retry_fp
+            return attempted or retry_fp
 
         entry_fp = update_state(project, _begin_attempt)
         if isinstance(_attempt, dict) and entry_fp:
@@ -1261,6 +1340,7 @@ def process(project, iid, *, _attempt=None):
         conv_fp = conversation_fingerprint(
             issue, replies, include_issue_text=trusted_author
         )
+        legacy_fp = legacy_conversation_fingerprint(issue, replies)
         seen_cid = _latest_trusted_cid(replies)
         if isinstance(_attempt, dict):
             _attempt["conv_fp"] = conv_fp
@@ -1269,15 +1349,42 @@ def process(project, iid, *, _attempt=None):
             cur = state["issues"].get(iid)
             if isinstance(cur, dict):
                 updated = dict(cur)
-                if updated.get("pending_conv_fingerprint") == conv_fp:
+                prior_base = (
+                    updated.get("attempted_conv_fingerprint")
+                    or updated.get("retry_conv_fingerprint")
+                    or updated.get("ack_conv_fingerprint")
+                    or updated.get("conv_fingerprint")
+                )
+                if prior_base and not _same_requirement_fp(
+                    prior_base,
+                    conv_fp,
+                    legacy_fp=legacy_fp,
+                    rec=updated,
+                    replies=replies,
+                ):
+                    updated["failures"] = 0
+                    updated.pop("retry_after", None)
+                    updated.pop("paused", None)
+                pending_fp = updated.get("pending_conv_fingerprint")
+                pending_cid = int(updated.get("pending_seen_comment_id") or 0)
+                if pending_fp and (
+                    _same_requirement_fp(
+                        pending_fp,
+                        conv_fp,
+                        legacy_fp=legacy_fp,
+                        rec=updated,
+                        replies=replies,
+                    )
+                    or pending_cid < (seen_cid or 0)
+                ):
                     updated.pop("pending_conv_fingerprint", None)
+                    updated.pop("pending_seen_comment_id", None)
                 updated["attempted_conv_fingerprint"] = conv_fp
                 updated["retry_conv_fingerprint"] = conv_fp
                 updated["attempted_seen_comment_id"] = seen_cid or 0
                 state["issues"][iid] = updated
 
         update_state(project, _claim_live_fp)
-        legacy_fp = legacy_conversation_fingerprint(issue, replies)
         state = load_state(project)
         rec = merge_record(
             state["issues"].get(iid),
@@ -1771,7 +1878,10 @@ def record_failure(project, iid, reason, *, attempted_fp=None):
             conv_fp = conversation_fingerprint(
                 live, replies, include_issue_text=trusted_author
             )
-            if exec_fp and conv_fp != exec_fp:
+            legacy_fp = legacy_conversation_fingerprint(live, replies)
+            if exec_fp and not _same_requirement_fp(
+                exec_fp, conv_fp, legacy_fp=legacy_fp, rec=rec, replies=replies
+            ):
                 can_notify_feishu = False
 
                 def _reschedule_fresh(state):
@@ -1783,6 +1893,7 @@ def record_failure(project, iid, reason, *, attempted_fp=None):
                     if cur.get("status") == "blocked":
                         cur["status"] = "retrying"
                     cur["pending_conv_fingerprint"] = conv_fp
+                    cur["pending_seen_comment_id"] = _latest_trusted_cid(replies) or 0
                     cur["retry_conv_fingerprint"] = conv_fp
                     state["issues"][iid] = cur
 
@@ -1800,6 +1911,7 @@ def record_failure(project, iid, reason, *, attempted_fp=None):
                     cur["seen_comment_id"] = seen_cid
                     cur["conv_fingerprint"] = conv_fp
                     cur.pop("pending_conv_fingerprint", None)
+                    cur.pop("pending_seen_comment_id", None)
                     cur["retry_conv_fingerprint"] = conv_fp
                     state["issues"][iid] = cur
 

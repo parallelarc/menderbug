@@ -54,15 +54,16 @@ Verify each repo and show report paths.
 
 **What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
 
-**Where’s my first report?** The first sync records a baseline. Open a non-draft PR or MR from the same repository, or push to one. Look under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
+**Where’s my first report?** The first sync records a baseline. Assign an open non-draft PR or MR from the same repository to the bot account (or open a new one assigned to the bot)—the bot immediately reacts with `👀` (`eyes`) upon picking it up, then writes the report under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
 
 ## Common questions
 
 <details>
 <summary><strong>Which changes trigger a review?</strong></summary>
 
-- For **GitHub.com**, the bot checks for changes every five minutes by default. You can also enable a [webhook](docs/configuration.md#可选的-github-webhook).
-- For **GitLab**, the bot subscribes to events over an outbound WebSocket and syncs periodically.
+- **Explicit assignment required**: Both PRs/MRs and Issues start working **only when explicitly assigned** (`Assign`) to the bot account, and immediately acknowledge pickup with a `👀` (`eyes`) emoji reaction before running Codex. Unassigning cancels queued work.
+- For **GitHub.com**, authenticated repositories poll every 20 seconds using conditional `ETag` requests (300 seconds for anonymous reads), or react immediately via an optional [webhook](docs/configuration.md#可选的-github-webhook).
+- For **GitLab**, the bot subscribes to events over an outbound WebSocket and syncs every 20 seconds.
 - Drafts wait until ready. Same-repository branches are eligible by default. Forks need [approval for the exact commit](docs/configuration.md#来源与排队).
 
 </details>

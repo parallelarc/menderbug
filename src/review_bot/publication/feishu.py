@@ -207,7 +207,7 @@ def load_summary(project, iid, sha, path):
 
 
 def verify_live_request(project, iid, sha):
-    """Revalidate open state, head SHA, draft flag and trusted origin before sending."""
+    """Revalidate open state, head SHA, draft flag, bot assignment and trusted origin before sending."""
     policy = project.policy
     row = (
         project.pull(iid)
@@ -218,7 +218,13 @@ def verify_live_request(project, iid, sha):
     head = policy.request_head(row)
     if not state_ok or head != sha:
         raise Failure("stale_or_closed_mr")
-    policy.require_head(iid, sha, row)
+    bot = None
+    bot_getter = getattr(project, "bot_account", None)
+    if callable(bot_getter):
+        candidate = bot_getter()
+        if isinstance(candidate, dict):
+            bot = candidate
+    policy.require_head(iid, sha, row, bot=bot)
 
 
 def should_notify(policy, summary):
@@ -585,13 +591,15 @@ def notify(project, iid, sha, path, *, comment_url=None):
             verify_live_request(project, iid, sha)
         except Failure as exc:
             reason = str(exc)
-            if reason == "draft_mr":
-                path.with_suffix(".feishu.deferred").write_text("draft\n")
+            if reason in ("draft_mr", "unassigned_mr"):
+                state_label = "draft" if reason == "draft_mr" else "unassigned"
+                path.with_suffix(".feishu.deferred").write_text(f"{state_label}\n")
                 log.info(
-                    "FEISHU_DEFERRED project=%s mr=%s sha=%s draft",
+                    "FEISHU_DEFERRED project=%s mr=%s sha=%s %s",
                     project.id,
                     iid,
                     sha,
+                    state_label,
                 )
                 return None
             if reason in ("stale_or_closed_mr", "superseded_head", "untrusted_source"):

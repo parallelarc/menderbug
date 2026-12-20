@@ -64,7 +64,9 @@ class GitHubPublisher(Publisher):
         pr = self.project.pull(self.plan.iid)
         if pr["state"] != "open" or pr["head"]["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
-        self.project.policy.require_head(self.plan.iid, self.plan.sha, pr)
+        self.project.policy.require_head(
+            self.plan.iid, self.plan.sha, pr, bot=self.account
+        )
         return {"head_sha": self.plan.sha, "start_sha": pr["base"]["sha"]}
 
     def guard(self):

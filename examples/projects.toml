@@ -1,4 +1,5 @@
 # Replace the path and numeric ID. Use one [[projects]] table per repository.
+# Only MRs and Issues explicitly assigned to this project's Bot account trigger work.
 [[projects]]
 path = "example-group/example-project"
 project_id = 12345

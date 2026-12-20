@@ -67,7 +67,7 @@ class IssueQueue:
                 cleaned.append(key)
         self.order = cleaned
 
-    def submit_batch(self, project, items, *, partial=False):
+    def submit_batch(self, project, items, *, partial=False, accepted=None):
         """Enqueue up to queue_limit items per project without rotating on idle scans.
 
         When partial=True (e.g. a scan hit a rate limit or item error), update/add
@@ -96,6 +96,8 @@ class IssueQueue:
                 if self.active == key:
                     if trigger != self.active_trigger:
                         self.requeue[key] = (project, iid, trigger)
+                        if accepted is not None:
+                            accepted.add(iid)
                     continue
                 eligible.append((iid, trigger))
             if partial:
@@ -105,11 +107,15 @@ class IssueQueue:
                     key = (pid, iid)
                     if key in self.waiting:
                         self.waiting[key] = (project, iid, trigger)
+                        if accepted is not None:
+                            accepted.add(iid)
                         continue
                     if existing_count >= limit:
                         continue
                     self.waiting[key] = (project, iid, trigger)
                     self.order.append(key)
+                    if accepted is not None:
+                        accepted.add(iid)
                     existing_count += 1
                     enqueued += 1
                 all_seen_ids = [iid for iid, _ in ordered]
@@ -127,6 +133,8 @@ class IssueQueue:
 
             selected = eligible[:limit]
             selected_ids = {iid for iid, _ in selected}
+            if accepted is not None:
+                accepted.update(selected_ids)
             evicted = False
             for key in [
                 k for k in self.waiting if k[0] == pid and k[1] not in selected_ids

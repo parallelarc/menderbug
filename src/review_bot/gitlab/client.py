@@ -1,14 +1,18 @@
 """GitLab project access and verification of the configured bot identity."""
 
-import http.client
 import base64
 import hashlib
+import http.client
 import json
+import time
 from dataclasses import dataclass
 from urllib.parse import quote
 
 from review_bot.paths import DATA
 from review_bot.projects import HOST, Failure, Policy, bot_token, is_draft
+
+IDENTITY_TTL = 300
+_BOT_CACHE = {}
 
 
 def gitlab(endpoint, token, payload=None, method=None):
@@ -41,6 +45,8 @@ def identity(project):
         f"project_{project.id}_bot_"
     ):
         raise Failure("bot_identity_required")
+    key = (project.id, hashlib.sha256(token.encode()).digest())
+    _BOT_CACHE[key] = (time.monotonic() + IDENTITY_TTL, account)
     return account, token
 
 
@@ -70,7 +76,9 @@ class GitLabProject:
         return self.pages(f"/{iid}/versions")
 
     def require_head(self, iid, head):
-        self.policy.require_head(iid, head, self.get(f"/{iid}"))
+        self.policy.require_head(
+            iid, head, self.get(f"/{iid}"), bot=self.bot_account()
+        )
 
     def check(self):
         self.get("?state=opened&per_page=1")
@@ -81,6 +89,23 @@ class GitLabProject:
     def identity(self):
         account, _ = identity(self)
         return account
+
+    def bot_account(self):
+        try:
+            token = bot_token(self.id)
+        except Failure:
+            account, _ = identity(self)
+            return account
+        key = (self.id, hashlib.sha256(token.encode()).digest())
+        cached = _BOT_CACHE.get(key)
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        account, _ = identity(self)
+        return account
+
+    def is_assigned(self, row, *, bot=None):
+        resolved = bot if bot is not None else self.bot_account()
+        return self.policy.is_assigned(row, bot=resolved)
 
     def default_branch(self):
         info = gitlab(f"projects/{self.id}", bot_token(self.id))
@@ -284,6 +309,37 @@ class GitLabProject:
             if str(exc) in ("gitlab_http_400", "gitlab_http_404", "gitlab_http_409"):
                 return False
             raise
+        return True
+
+    def react_request(self, iid, emoji="eyes", *, expected_sha=None):
+        self.verify()
+        account, token = identity(self)
+        if expected_sha is not None:
+            mr = self.get(f"/{int(iid)}")
+            if mr.get("state") != "opened":
+                raise Failure("stale_or_closed_mr")
+            self.policy.require_head(iid, expected_sha, mr, bot=account)
+        path = f"projects/{self.id}/merge_requests/{int(iid)}/award_emoji"
+        try:
+            res = gitlab(path, token, {"name": emoji}, "POST")
+        except Failure as exc:
+            if str(exc) in ("gitlab_http_400", "gitlab_http_404", "gitlab_http_409"):
+                awards = gitlab(path, token)
+                if isinstance(awards, list) and any(
+                    isinstance(a, dict)
+                    and a.get("name") == emoji
+                    and (a.get("user") or {}).get("id") == account["id"]
+                    for a in awards
+                ):
+                    return True
+            raise
+        if (
+            not isinstance(res, dict)
+            or not res.get("id")
+            or (res.get("name") and res.get("name") != emoji)
+            or ("user" in res and (res.get("user") or {}).get("id") != account["id"])
+        ):
+            raise Failure("reaction_verification_failed")
         return True
 
     def create_pull_request(

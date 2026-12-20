@@ -56,7 +56,9 @@ class GitLabPublisher(Publisher):
         mr = gitlab(self.base, self.token)
         if mr["state"] != "opened" or mr["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
-        self.plan.project.policy.require_head(self.plan.iid, self.plan.sha, mr)
+        self.plan.project.policy.require_head(
+            self.plan.iid, self.plan.sha, mr, bot=self.account
+        )
         refs = mr.get("diff_refs") or {}
         if (
             refs.get("head_sha") != self.plan.sha

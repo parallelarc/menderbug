@@ -107,11 +107,11 @@ class ReviewQueue:
             if self.running and self.running[3] == path:
                 if not recovery:
                     self.waiting.pop(key, None)
-                return
+                return False
             if key in self.waiting:
                 # A pending note for an older revision must not displace the live head.
                 if recovery or self.waiting[key][2] == sha:
-                    return
+                    return not recovery and self.waiting[key][2] == sha
                 log.info(
                     "REVIEW_COALESCED project=%s mr=%s sha=%s", project.id, iid, sha
                 )
@@ -124,9 +124,10 @@ class ReviewQueue:
                     project.id,
                     iid,
                 )
-                return
+                return False
             self.waiting[key] = project, iid, sha, path
             self.changed.notify()
+            return True
 
     def get(self):
         with self.changed:

@@ -53,16 +53,17 @@ https://github.com/parallelarc/review-bot
 
 **哪些数据会发给 Codex？** 代码差异、相关源码和文档、历史问题摘要，以及已配置的测试结果。请只接入允许这样处理的仓库。[数据与权限](SECURITY.md#使用时的权限与数据)
 
-**在哪里看第一份报告？** 首次同步会把已有请求记为基线。接入后，在同仓库分支上新建非草稿 PR 或 MR，或向已有的非草稿请求推送新提交。审查完成后，到安装目录的 `reports/` 下查看。报告和评论目前使用中文。安装细节见 [Agent 安装指南](INSTALL.md)。
+**在哪里看第一份报告？** 首次同步会把已有请求记为基线。接入后，把同仓库分支上的非草稿 PR 或 MR **分配（Assign）给 Bot 账号**（或新建并分配给 Bot）：Bot 检测到指派后会**立即点上 `👀`（`eyes`）表情**快速确认接手，审查完成后到安装目录的 `reports/` 下查看报告。报告和评论目前使用中文。安装细节见 [Agent 安装指南](INSTALL.md)。
 
 ## 常见问题
 
 <details>
 <summary><strong>哪些变更会触发审查？</strong></summary>
 
-- **GitHub.com** 默认每五分钟同步一次，也可以启用 [Webhook](docs/configuration.md#可选的-github-webhook)。
-- **GitLab** 通过出站 WebSocket 订阅事件，并定期同步。
-- 草稿转为就绪后才审查。默认只审查同仓库分支，Fork 需要[按提交授权](docs/configuration.md#来源与排队)。
+- **按指派（Assign）按需触发**：PR/MR 审查与 Issue 处理均以**明确将请求 Assign（指派）给机器人账号**作为唯一启动开关，未指派的 PR/MR 与 Issue 不会自动执行；一旦检测到指派（或已指派请求上的新提交/新成员回复），Bot 会在入队时**立即回复 `👀`（`eyes`）表情**反馈已接单，取消指派则停止排队与发布。
+- **GitHub.com** 已配置令牌时默认每 20 秒通过 `ETag` 条件请求同步一次（`304` 不消耗限额），也可以启用 [Webhook](docs/configuration.md#可选的-github-webhook) 秒级唤醒。
+- **GitLab** 通过出站 WebSocket 实时订阅事件，并每 20 秒增量补查。
+- 草稿转为就绪且已指派给机器人后才审查。默认只审查同仓库分支，Fork 需要[按提交授权](docs/configuration.md#来源与排队)。
 
 </details>
 

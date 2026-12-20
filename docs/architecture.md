@@ -6,10 +6,10 @@
 
 ```mermaid
 flowchart TD
-    GL[GitLab 订阅与补查] --> Policy{审查范围、草稿和来源}
-    GH[GitHub 定时同步或 Webhook 唤醒] --> Policy
-    Policy -->|符合条件| Queue[按仓库排队，合并重复提交]
-    Queue --> Snapshot[核对提交，读取 Git 快照与历史报告]
+    GL[GitLab 订阅与补查] --> Policy{已指派给 Bot、审查范围、草稿和来源}
+    GH[GitHub 条件轮询或 Webhook 唤醒] --> Policy
+    Policy -->|符合条件| Ack[立即回复 eyes 表情并按仓库排队]
+    Ack --> Snapshot[核对提交与指派状态，读取 Git 快照与历史报告]
     Snapshot -->|未配置测试| Review[Codex 审查]
     Snapshot -->|配置了测试| Checks[临时容器验证]
     Checks --> Review

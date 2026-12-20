@@ -97,6 +97,13 @@ path = "group/legacy"
 project_id = 9
 auto_review = true
 review_mrs = [42]
+
+[[projects]]
+provider = "github"
+path = "owner/disabled-repo"
+project_id = 10
+listen = false
+features = ["review"]
 """
         )
         with patch.object(projects, "HOST", "gitlab.example.org"):
@@ -118,6 +125,10 @@ review_mrs = [42]
             (
                 "missing_github_login",
                 'provider = "github"\npath = "owner/repo"\nproject_id = 7\nfeatures = ["issues"]',
+            ),
+            (
+                "missing_github_login_for_review",
+                'provider = "github"\npath = "owner/repo"\nproject_id = 7\nfeatures = ["review"]',
             ),
             (
                 "unknown_feature",
@@ -2488,3 +2499,236 @@ class IssueFlow(unittest.TestCase):
                 dt_snap, dt_base, typechange_binary_patch, "fix: replace symlink", BOT_GH
             ):
                 pass
+
+    def test_fast_scan_eyes_reaction_and_v5_fingerprint_transitions(self):
+        # 1. Fast eyes reaction happens IMMEDIATELY during worker.scan() before worker.process() runs,
+        # and worker.process() does NOT post a duplicate reaction.
+        project = self.make_github_project()
+        iss = {
+            "number": 401,
+            "state": "open",
+            "title": "Fast reaction check",
+            "body": "Please implement feature",
+            "user": {"id": 77, "login": "owner"},
+            "author_association": "OWNER",
+            "assignees": [BOT_GH],
+        }
+        comments = []
+        project.assigned_issues.return_value = [iss]
+        project.issue.return_value = iss
+        project.issue_comments.side_effect = lambda iid: list(comments)
+
+        worker.scan(project)
+        project.react_issue.assert_called_once_with("401", "eyes", comment_id=None)
+
+        # Idle repeat scan does not duplicate the reaction.
+        worker.scan(project)
+        project.react_issue.assert_called_once_with("401", "eyes", comment_id=None)
+
+        # Running process() afterwards reuses the scan-time ack without calling react_issue again.
+        _, iid, _ = worker.jobs.get()
+        self.assertEqual(iid, "401")
+        try:
+            with patch.object(
+                agent,
+                "solve",
+                return_value={
+                    "result": {
+                        "decision": "clarify",
+                        "summary": "Need one detail",
+                        "questions": ["Which endpoint?"],
+                    },
+                    "patch": "",
+                    "files": [],
+                },
+            ):
+                project.post_issue_comment.return_value = ("500", "")
+                worker.process(project, "401")
+        finally:
+            worker.jobs.task_done()
+        project.react_issue.assert_called_once_with("401", "eyes", comment_id=None)
+
+        # Maintainer replies (comment id=501); scan() immediately reacts with eyes on comment 501!
+        project.react_issue.reset_mock()
+        comments.append(
+            {
+                "id": 501,
+                "user": {"id": 77, "login": "owner"},
+                "author_association": "OWNER",
+                "body": "Use /api/v1/items",
+            }
+        )
+        worker.scan(project)
+        project.react_issue.assert_called_once_with("401", "eyes", comment_id=501)
+        _, _, _ = worker.jobs.get()
+        worker.jobs.task_done()
+
+        # 2. V5-3: Prior requirement had failures=2; after backoff expires, maintainer posts a new reply
+        # between scan() and process() — _claim_live_fp resets failures=0 so one transient error hits failures=1 (not 3!).
+        fp_501 = worker.conversation_fingerprint(iss, comments, include_issue_text=True)
+        worker._save_issue_record(
+            project,
+            "401",
+            {
+                "status": "retrying",
+                "failures": 2,
+                "retry_after": 0,
+                "retry_conv_fingerprint": fp_501,
+                "attempted_conv_fingerprint": fp_501,
+                "ack_conv_fingerprint": fp_501,
+            },
+        )
+        worker.scan(project)
+        _, _, _ = worker.jobs.get()
+        comments.append(
+            {
+                "id": 502,
+                "user": {"id": 77, "login": "owner"},
+                "author_association": "OWNER",
+                "body": "Also return 201 Created",
+            }
+        )
+        ctx_502 = {}
+        try:
+            with (
+                patch.object(agent, "solve", side_effect=Failure("transient_502")),
+                self.assertRaisesRegex(Failure, "transient_502"),
+            ):
+                worker.process(project, "401", _attempt=ctx_502)
+            worker.record_failure(
+                project, "401", "transient_502", attempted_fp=ctx_502.get("conv_fp")
+            )
+        finally:
+            worker.jobs.task_done()
+        rec_502 = worker.load_state(project)["issues"]["401"]
+        self.assertEqual(rec_502["failures"], 1)
+        self.assertEqual(rec_502["status"], "retrying")
+
+        # 3. V3-1 migration in circuit breaker: legacy v1 attempted_conv_fingerprint still trips blocked on 3rd failure.
+        legacy_v1 = worker.legacy_conversation_fingerprint(iss, comments)
+        worker._save_issue_record(
+            project,
+            "401",
+            {
+                "status": "retrying",
+                "failures": 2,
+                "retry_after": 0,
+                "attempted_conv_fingerprint": legacy_v1,
+                "retry_conv_fingerprint": legacy_v1,
+            },
+        )
+        project.post_issue_comment.return_value = ("600", "")
+        ctx_v1 = {}
+        with (
+            patch.object(project, "issue", side_effect=Failure("github_503")),
+            self.assertRaisesRegex(Failure, "github_503"),
+        ):
+            worker.process(project, "401", _attempt=ctx_v1)
+        worker.record_failure(
+            project, "401", "github_503", attempted_fp=ctx_v1.get("conv_fp")
+        )
+        rec_v1 = worker.load_state(project)["issues"]["401"]
+        self.assertEqual(rec_v1["status"], "blocked")
+        self.assertEqual(rec_v1["failures"], 3)
+
+        # Verify GitHub & GitLab PR/MR react_request live validation, read-back, and thread-local cache isolation.
+        gh_pol = Policy(
+            "owner/repo",
+            7,
+            provider="github",
+            github_bot_login="my-bot",
+            features=("review",),
+            review_mrs="all",
+        )
+        with patch.object(github_client, "secret", return_value="tok"):
+            gh_proj = github_client.GitHubProject(gh_pol)
+        gh_pr_live = {
+            "state": "open",
+            "number": 13,
+            "draft": False,
+            "assignees": [BOT_GH],
+            "head": {"sha": self.base_sha, "repo": {"id": 7}},
+            "base": {"sha": self.base_sha, "repo": {"id": 7}},
+        }
+        with (
+            patch.object(gh_proj, "verify", return_value=gh_proj),
+            patch.object(gh_proj, "_live_identity", return_value=BOT_GH),
+            patch.object(gh_proj, "pull", return_value=gh_pr_live),
+            patch.object(
+                gh_proj,
+                "api",
+                return_value={"id": 1, "content": "eyes", "user": BOT_GH},
+            ) as gh_api,
+        ):
+            self.assertTrue(gh_proj.react_request("13", "eyes", expected_sha=self.base_sha))
+            gh_api.assert_called_once_with("/issues/13/reactions", {"content": "eyes"}, "POST")
+            # Closed PR raises stale_or_closed_mr before posting reaction!
+            gh_api.reset_mock()
+            with patch.object(gh_proj, "pull", return_value=dict(gh_pr_live, state="closed")):
+                with self.assertRaisesRegex(Failure, "stale_or_closed_mr"):
+                    gh_proj.react_request("13", "eyes", expected_sha=self.base_sha)
+            gh_api.assert_not_called()
+
+        # Thread-local _use_read_cache isolation & stale issue comment cache pruning:
+        gh_proj._use_read_cache = True
+        other_thread_seen = []
+        t_check = threading.Thread(target=lambda: other_thread_seen.append(gh_proj._use_read_cache))
+        t_check.start()
+        t_check.join()
+        gh_proj._use_read_cache = False
+        self.assertEqual(other_thread_seen, [False])
+        gh_proj.cache["/repos/owner/repo/issues/99/comments?per_page=100&page=1"] = ("etag1", [])
+        gh_proj.cache["/repos/owner/repo/issues/401/comments?per_page=100&page=1"] = ("etag2", [])
+        gh_proj._prune_issue_comment_cache({"401"})
+        self.assertNotIn("/repos/owner/repo/issues/99/comments?per_page=100&page=1", gh_proj.cache)
+        self.assertIn("/repos/owner/repo/issues/401/comments?per_page=100&page=1", gh_proj.cache)
+
+        gl_proj = gitlab_client.GitLabProject(
+            Policy("team/demo", 7, features=("review",), review_mrs="all"), 7
+        )
+        gl_mr_live = {
+            "iid": 13,
+            "state": "opened",
+            "draft": False,
+            "assignees": [BOT_GL],
+            "sha": self.base_sha,
+            "source_project_id": 7,
+            "target_project_id": 7,
+        }
+        with (
+            patch.object(gitlab_client.GitLabProject, "verify", return_value=gl_proj),
+            patch.object(gitlab_client, "identity", return_value=(BOT_GL, "tok")),
+            patch.object(gitlab_client.GitLabProject, "get", return_value=gl_mr_live),
+            patch.object(
+                gitlab_client,
+                "gitlab",
+                return_value={"id": 1, "name": "eyes", "user": BOT_GL},
+            ) as gl_api,
+        ):
+            self.assertTrue(gl_proj.react_request("13", "eyes", expected_sha=self.base_sha))
+            gl_api.assert_called_once_with(
+                "projects/7/merge_requests/13/award_emoji",
+                "tok",
+                {"name": "eyes"},
+                "POST",
+            )
+            # Duplicate 409 succeeds ONLY when GET confirms the bot's award emoji is present;
+            # an unverified 404 re-raises so .ack is NOT falsely persisted.
+            with patch.object(
+                gitlab_client,
+                "gitlab",
+                side_effect=[
+                    Failure("gitlab_http_409"),
+                    [{"id": 2, "name": "eyes", "user": BOT_GL}],
+                ],
+            ):
+                self.assertTrue(gl_proj.react_request("13", "eyes", expected_sha=self.base_sha))
+            with (
+                patch.object(
+                    gitlab_client,
+                    "gitlab",
+                    side_effect=[Failure("gitlab_http_404"), []],
+                ),
+                self.assertRaisesRegex(Failure, "gitlab_http_404"),
+            ):
+                gl_proj.react_request("13", "eyes", expected_sha=self.base_sha)

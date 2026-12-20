@@ -34,6 +34,7 @@ class Publication(unittest.TestCase):
             "state": "open",
             "number": 1,
             "draft": False,
+            "assignees": [ACCOUNT],
             "head": {"sha": HEAD, "repo": {"id": 7}},
             "base": {"sha": BASE, "repo": {"id": 7}},
         }
@@ -79,6 +80,10 @@ class Publication(unittest.TestCase):
 
     def test_draft_stays_pending_and_obsolete_revision_becomes_stale(self):
         pr = self.project.pull.return_value
+        pr["assignees"] = []
+        self.publish()
+        self.assertTrue(self.path.with_suffix(".pending.md").is_file())
+        pr["assignees"] = [ACCOUNT]
         pr["draft"] = True
         self.publish()
         self.assertTrue(self.path.with_suffix(".pending.md").is_file())
@@ -158,6 +163,7 @@ class GitLabWrites(unittest.TestCase):
             "iid": 1,
             "draft": False,
             "state": "opened",
+            "assignees": [ACCOUNT],
             "sha": HEAD,
             "source_project_id": 7,
             "target_project_id": 7,
@@ -165,6 +171,7 @@ class GitLabWrites(unittest.TestCase):
         }
         for change, expected in (
             ({"draft": True}, "draft_mr"),
+            ({"assignees": []}, "unassigned_mr"),
             ({"source_project_id": 8}, "untrusted_source"),
             ({"sha": "c" * 40}, "stale_or_closed_mr"),
         ):

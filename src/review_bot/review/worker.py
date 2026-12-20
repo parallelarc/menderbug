@@ -16,6 +16,7 @@ from review_bot.review.codex import EFFORT, SKILL_REV, ReviewError, run_codex
 from review_bot.review.context import Snapshot
 
 log = logging.getLogger("review")
+ACK_EMOJI = "eyes"
 jobs = admission.ReviewQueue()
 
 
@@ -161,6 +162,7 @@ def review(project, iid, sha, path):
     changed, patch = repo.changes(start, sha)
     docs, omitted = repo.context(base, sha, changed)
     project.require_head(iid, sha)
+    acknowledge_review(project, iid, sha)
     log.info(
         "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d",
         label,
@@ -234,6 +236,53 @@ def report_path(project, iid, sha):
     return REPORTS / str(project.id) / f"mr-{int(iid)}" / f"{sha}.md"
 
 
+def acknowledge_review(project, iid, sha):
+    """Verify live PR/MR eligibility and post an idempotent eyes pickup reaction."""
+    path = report_path(project, iid, sha)
+    ack = path.with_suffix(".ack")
+    if ack.is_file() or preferred(path).is_file() or path.with_suffix(".sent.md").is_file():
+        return False
+    react = getattr(project, "react_request", None)
+    if not callable(react):
+        return False
+    try:
+        reacted = react(iid, ACK_EMOJI, expected_sha=sha)
+    except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, Failure) and str(exc) in (
+            "stale_or_closed_mr",
+            "draft_mr",
+            "unassigned_mr",
+            "superseded_head",
+            "untrusted_source",
+        ):
+            return False
+        log.warning(
+            "REVIEW_ACK_FAILED project=%s mr=%s sha=%s reason=%s",
+            project.id,
+            iid,
+            sha,
+            exc if isinstance(exc, Failure) else type(exc).__name__,
+        )
+        return False
+    if not reacted:
+        return False
+    try:
+        ack.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ack.with_suffix(".ack.tmp")
+        tmp.write_text(f"{ACK_EMOJI}\n", encoding="utf-8")
+        tmp.replace(ack)
+    except OSError:
+        pass
+    log.info(
+        "REVIEW_ACK project=%s mr=%s sha=%s emoji=%s",
+        project.id,
+        iid,
+        sha,
+        ACK_EMOJI,
+    )
+    return True
+
+
 def needs_work(project, iid, sha, *, current=True):
     """Retain scan retries until the report and any note are durable."""
     path = report_path(project, iid, sha)
@@ -270,7 +319,11 @@ def recheck_missing(project, pending, observed, skipped, after):
             else:
                 row = project.get(f"/{int(iid)}")
                 head = row["sha"]
-            allowed = not is_draft(row) and project.policy.trusted(iid, head, row)
+            allowed = (
+                not is_draft(row)
+                and project.is_assigned(row)
+                and project.policy.trusted(iid, head, row)
+            )
         except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
             if isinstance(exc, Failure) and str(exc) in (
                 "github_http_404",
@@ -344,7 +397,9 @@ def enqueue(project, iid, sha, *, recovery=False):
         if not recovery:
             jobs.discard(project, iid)
         return
-    jobs.submit(project, iid, sha, path, recovery=recovery)
+    accepted = jobs.submit(project, iid, sha, path, recovery=recovery)
+    if accepted and not recovery:
+        acknowledge_review(project, iid, sha)
 
 
 def resume_notes(project, skipped):
@@ -398,6 +453,13 @@ def worker():
                         )
                         if reason == "draft_mr":
                             log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
+                            break
+                        if reason == "unassigned_mr":
+                            log.info(
+                                "UNASSIGNED_SKIPPED %s sha=%s",
+                                project.policy.title(iid),
+                                sha,
+                            )
                             break
                         if reason in ("untrusted_source", "superseded_head"):
                             if reason == "superseded_head":

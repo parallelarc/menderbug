@@ -9,6 +9,7 @@ import logging
 import math
 import re
 import ssl
+import threading
 import time
 from urllib.parse import quote
 
@@ -16,7 +17,11 @@ from review_bot import paths
 from review_bot.projects import Failure, is_draft, secret
 
 log = logging.getLogger("review.github")
-INTERVAL = 300
+INTERVAL = 20
+ANON_INTERVAL = 300
+HEARTBEAT_INTERVAL = 300
+IDENTITY_TTL = 300
+MAX_CACHE_ENTRIES = 256
 BACKOFF = {}
 
 
@@ -87,6 +92,10 @@ def request(token, path, payload=None, method=None, cache=None):
             raise Failure(f"github_http_{res.status}")
         data = json.load(res)
         if cache is not None and res.getheader("ETag"):
+            if path in cache:
+                cache.pop(path, None)
+            elif len(cache) >= MAX_CACHE_ENTRIES:
+                cache.pop(next(iter(cache)), None)
             cache[path] = (res.getheader("ETag"), data)
         return data
     except http.client.HTTPException as exc:
@@ -111,6 +120,16 @@ class GitHubProject:
         self.root = "/repos/" + policy.path
         self.cache = {}
         self.state_file = paths.DATA / f"{self.id}.json"
+        self._scan_local = threading.local()
+        self._identity_cache = None
+
+    @property
+    def _use_read_cache(self):
+        return bool(getattr(self._scan_local, "use_read_cache", False))
+
+    @_use_read_cache.setter
+    def _use_read_cache(self, value):
+        self._scan_local.use_read_cache = bool(value)
 
     def api(self, endpoint, payload=None, method=None, cache=None):
         return request(self.token, self.root + endpoint, payload, method, cache)
@@ -138,14 +157,42 @@ class GitHubProject:
             raise Failure("github_graphql_error")
         return result["data"]
 
-    def identity(self):
+    def _live_identity(self):
         expected = self.policy.github_bot_login
         if not expected or not self.token:
             raise Failure("github_bot_login_required")
         user = request(self.token, "/user")
         if user["login"].casefold() != expected.casefold():
             raise Failure("github_bot_login_mismatch")
+        self._identity_cache = (time.monotonic() + IDENTITY_TTL, user)
         return user
+
+    def identity(self):
+        expected = self.policy.github_bot_login
+        if not expected or not self.token:
+            raise Failure("github_bot_login_required")
+        now = time.monotonic()
+        if (
+            self._use_read_cache
+            and self._identity_cache is not None
+            and now < self._identity_cache[0]
+        ):
+            return self._identity_cache[1]
+        return self._live_identity()
+
+    def bot_account(self):
+        if self.token and self.policy.github_bot_login:
+            now = time.monotonic()
+            if self._identity_cache is not None and now < self._identity_cache[0]:
+                return self._identity_cache[1]
+            return self._live_identity()
+        if self.policy.github_bot_login:
+            return {"login": self.policy.github_bot_login}
+        return None
+
+    def is_assigned(self, row, *, bot=None):
+        resolved = bot if bot is not None else self.bot_account()
+        return self.policy.is_assigned(row, bot=resolved)
 
     def verify(self, *, bot_id=None):
         info = self.api("")
@@ -155,7 +202,7 @@ class GitHubProject:
         ):
             raise Failure("github_repository_mismatch")
         if self.policy.github_bot_login or bot_id is not None:
-            user = self.identity()
+            user = self._live_identity()
             if bot_id is not None and user["id"] != bot_id:
                 raise Failure("bot_identity_changed")
         return self
@@ -252,18 +299,37 @@ class GitHubProject:
                 return str(row["number"]), row["html_url"], row_state
         return None
 
+    def _prune_issue_comment_cache(self, active_issue_ids):
+        prefix = f"{self.root}/issues/"
+        stale = []
+        for cached_path in list(self.cache):
+            if not cached_path.startswith(prefix):
+                continue
+            rest = cached_path[len(prefix) :]
+            iid_part, sep, tail = rest.partition("/comments")
+            if sep and iid_part.isdecimal() and iid_part not in active_issue_ids:
+                stale.append(cached_path)
+        for key in stale:
+            self.cache.pop(key, None)
+
     def assigned_issues(self, bot):
         login = bot["login"]
         bot_id = bot["id"]
+        cache = self.cache if self._use_read_cache else None
         result = []
+        active_ids = set()
         for row in self.pages(
-            f"/issues?state=open&assignee={quote(login, safe='')}"
+            f"/issues?state=open&assignee={quote(login, safe='')}", cache
         ):
             if "pull_request" in row:
                 continue
             assignees = row.get("assignees") or []
             if any(a.get("id") == bot_id for a in assignees if isinstance(a, dict)):
                 result.append(row)
+                if isinstance(row.get("number"), int):
+                    active_ids.add(str(row["number"]))
+        if self._use_read_cache:
+            self._prune_issue_comment_cache(active_ids)
         return result
 
     def issue(self, iid):
@@ -273,7 +339,8 @@ class GitHubProject:
         return row
 
     def issue_comments(self, iid):
-        return list(self.pages(f"/issues/{int(iid)}/comments"))
+        cache = self.cache if self._use_read_cache else None
+        return list(self.pages(f"/issues/{int(iid)}/comments", cache))
 
     def is_trusted_commenter(self, comment, bot_id):
         user = comment.get("user") or {}
@@ -320,6 +387,26 @@ class GitHubProject:
         self.api(path, {"content": emoji}, "POST")
         return True
 
+    def react_request(self, iid, emoji="eyes", *, expected_sha=None):
+        if not self.token:
+            return None
+        self.verify()
+        account = self._identity_cache[1] if self._identity_cache else self._live_identity()
+        if expected_sha is not None:
+            pr = self.pull(iid)
+            if pr.get("state") != "open":
+                raise Failure("stale_or_closed_mr")
+            self.policy.require_head(iid, expected_sha, pr, bot=account)
+        res = self.api(f"/issues/{int(iid)}/reactions", {"content": emoji}, "POST")
+        if (
+            not isinstance(res, dict)
+            or not res.get("id")
+            or (res.get("content") and res.get("content") != emoji)
+            or ("user" in res and (res.get("user") or {}).get("id") != account["id"])
+        ):
+            raise Failure("reaction_verification_failed")
+        return True
+
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
@@ -350,7 +437,7 @@ class GitHubProject:
         return pr
 
     def require_head(self, iid, head):
-        self.policy.require_head(iid, head, self.pull(iid))
+        self.policy.require_head(iid, head, self.pull(iid), bot=self.bot_account())
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.
@@ -383,90 +470,153 @@ class GitHubProject:
     def versions(self, iid, head=None):
         pr = self.pull(iid)
         current = head or pr["head"]["sha"]
-        self.policy.require_head(iid, current, pr)
+        self.policy.require_head(iid, current, pr, bot=self.bot_account())
         return self.record(pr, current)
 
     def scan(self, review):
         opened = {}
-        # Preserve PR event collection for listen-only (features=[]) as well as review-enabled repos;
-        # skip open-PR polling only for issue-only repositories.
-        if self.policy.auto_review or not self.policy.auto_issues:
-            snapshot = (
-                json.loads(self.state_file.read_text())
-                if self.state_file.exists()
-                else None
-            )
-            last = snapshot["open"] if snapshot else {}
-            # Older snapshots may have several revisions of the same PR.
-            pending = {iid: row["head"] for iid, row in last.items() if row.get("deferred")}
-            pending.update((snapshot or {}).get("pending", []))
-            pending.update((snapshot or {}).get("deferred", {}))
-            skipped = set()
-            for row in self.pages("/pulls?state=open", self.cache):
-                iid = str(int(row["number"]))
-                head = sha(row["head"]["sha"])
-                prior = last.get(iid)
-                draft = is_draft(row)
-                opened[iid] = {"head": head, "updated": row["updated_at"], "draft": draft}
-                if draft:
-                    skipped.add(iid)
-                    if not prior or not prior.get("draft") or prior["head"] != head:
-                        log.info("DRAFT_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
-                    continue
-                if not self.policy.trusted(iid, head, row):
-                    opened[iid]["blocked"] = True
-                    skipped.add(iid)
-                    if not prior or not prior.get("blocked") or prior["head"] != head:
-                        log.info("SOURCE_SKIPPED project=%s #%s sha=%s", self.id, iid, head)
-                    continue
-                approved = self.policy.fork_approvals.get(iid) == head
-                if snapshot is None and not approved:
-                    continue
-                ready = prior and (prior.get("draft") or prior.get("blocked"))
-                if prior and not ready and head == prior["head"]:
-                    if approved or iid in pending:
-                        pending[iid] = head
-                    if row["updated_at"] != prior["updated"]:
-                        log.info("PR_UPDATED project=%s #%s unchanged_head", self.id, iid)
-                    continue
-                log.info(
-                    "%s project=%s #%s sha=%s",
-                    "PR_NEW" if not prior else "PR_READY" if ready else "HEAD_CHANGED",
-                    self.id,
-                    iid,
-                    head,
+        self._use_read_cache = True
+        try:
+            # Preserve PR event collection for listen-only (features=[]) as well as review-enabled repos;
+            # skip open-PR polling only for issue-only repositories.
+            if self.policy.auto_review or not self.policy.auto_issues:
+                snapshot = (
+                    json.loads(self.state_file.read_text())
+                    if self.state_file.exists()
+                    else None
                 )
-                if self.policy.allows(iid):
-                    pending[iid] = head
-            for iid in last.keys() - opened.keys():
-                log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
-            state = review.plan(
-                self,
-                pending,
-                opened.keys(),
-                skipped,
-                checkpoint=snapshot or {},
-            )
-            state["open"] = opened
-            if state != snapshot:
-                save(self.state_file, state)
-            for iid, head in state["pending"]:
-                review.enqueue(self, iid, head)
-            review.resume_notes(self, skipped)
-        if self.policy.auto_issues:
-            from review_bot.issues import worker as issue_worker
+                last = snapshot["open"] if snapshot else {}
+                # Older snapshots may have several revisions of the same PR.
+                pending = {
+                    iid: row["head"] for iid, row in last.items() if row.get("deferred")
+                }
+                pending.update((snapshot or {}).get("pending", []))
+                pending.update((snapshot or {}).get("deferred", {}))
+                skipped = set()
+                bot = self.bot_account() if self.policy.auto_review else None
+                for row in self.pages("/pulls?state=open", self.cache):
+                    iid = str(int(row["number"]))
+                    head = sha(row["head"]["sha"])
+                    prior = last.get(iid)
+                    draft = is_draft(row)
+                    assigned = (
+                        self.is_assigned(row, bot=bot)
+                        if self.policy.auto_review
+                        else True
+                    )
+                    opened[iid] = {
+                        "head": head,
+                        "updated": row["updated_at"],
+                        "draft": draft,
+                    }
+                    if draft:
+                        skipped.add(iid)
+                        if not prior or not prior.get("draft") or prior["head"] != head:
+                            log.info(
+                                "DRAFT_SKIPPED project=%s #%s sha=%s",
+                                self.id,
+                                iid,
+                                head,
+                            )
+                        continue
+                    if not assigned:
+                        opened[iid]["unassigned"] = True
+                        skipped.add(iid)
+                        if (
+                            not prior
+                            or not prior.get("unassigned")
+                            or prior["head"] != head
+                        ):
+                            log.info(
+                                "UNASSIGNED_SKIPPED project=%s #%s sha=%s",
+                                self.id,
+                                iid,
+                                head,
+                            )
+                        continue
+                    if not self.policy.trusted(iid, head, row):
+                        opened[iid]["blocked"] = True
+                        skipped.add(iid)
+                        if (
+                            not prior
+                            or not prior.get("blocked")
+                            or prior["head"] != head
+                        ):
+                            log.info(
+                                "SOURCE_SKIPPED project=%s #%s sha=%s",
+                                self.id,
+                                iid,
+                                head,
+                            )
+                        continue
+                    approved = self.policy.fork_approvals.get(iid) == head
+                    if snapshot is None and not approved:
+                        continue
+                    was_unassigned = bool(prior and prior.get("unassigned"))
+                    ready = prior and (
+                        prior.get("draft") or was_unassigned or prior.get("blocked")
+                    )
+                    if prior and not ready and head == prior["head"]:
+                        if approved or iid in pending:
+                            pending[iid] = head
+                        if row["updated_at"] != prior["updated"]:
+                            log.info(
+                                "PR_UPDATED project=%s #%s unchanged_head", self.id, iid
+                            )
+                        continue
+                    log.info(
+                        "%s project=%s #%s sha=%s",
+                        "PR_NEW"
+                        if not prior
+                        else "PR_ASSIGNED"
+                        if was_unassigned
+                        else "PR_READY"
+                        if ready
+                        else "HEAD_CHANGED",
+                        self.id,
+                        iid,
+                        head,
+                    )
+                    if self.policy.allows(iid):
+                        pending[iid] = head
+                for iid in last.keys() - opened.keys():
+                    log.info("PR_NO_LONGER_OPEN project=%s #%s", self.id, iid)
+                state = review.plan(
+                    self,
+                    pending,
+                    opened.keys(),
+                    skipped,
+                    checkpoint=snapshot or {},
+                )
+                state["open"] = opened
+                if state != snapshot:
+                    save(self.state_file, state)
+                for iid, head in state["pending"]:
+                    review.enqueue(self, iid, head)
+                review.resume_notes(self, skipped)
+            if self.policy.auto_issues:
+                from review_bot.issues import worker as issue_worker
 
-            if not self.policy.auto_review:
-                return issue_worker.scan(self)
-            try:
-                issue_worker.scan(self)
-            except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
-                reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
-                log.warning("ISSUE_SCAN_FAILED project=%s reason=%s", self.id, reason)
-        return len(opened)
+                if not self.policy.auto_review:
+                    return issue_worker.scan(self)
+                try:
+                    issue_worker.scan(self)
+                except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+                    reason = (
+                        str(exc) if isinstance(exc, Failure) else type(exc).__name__
+                    )
+                    log.warning(
+                        "ISSUE_SCAN_FAILED project=%s reason=%s", self.id, reason
+                    )
+            return len(opened)
+        finally:
+            self._use_read_cache = False
 
     def listen(self, review, ready, wake):
         initial = True
+        last_log = 0.0
+        last_count = None
+        poll_seconds = INTERVAL if self.token else ANON_INTERVAL
         noun = (
             "issues"
             if (self.policy.auto_issues and not self.policy.auto_review)
@@ -475,14 +625,18 @@ class GitHubProject:
         while True:
             wake.clear()
             count = self.scan(review)
-            ready[self.policy.label] = time.monotonic()
-            log.info(
-                "%s project=%s %s=%d",
-                "READY" if initial else "RECONCILED",
-                self.id,
-                noun,
-                count,
-            )
+            now = time.monotonic()
+            ready[self.policy.label] = now
+            if initial or count != last_count or now - last_log >= HEARTBEAT_INTERVAL:
+                log.info(
+                    "%s project=%s %s=%d",
+                    "READY" if initial else "RECONCILED",
+                    self.id,
+                    noun,
+                    count,
+                )
+                last_log = now
+                last_count = count
             initial = False
-            if wake.wait(INTERVAL):
+            if wake.wait(poll_seconds):
                 self.cache.clear()

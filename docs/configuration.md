@@ -35,16 +35,17 @@ publish = false
 provider = "github"
 path = "owner/repo"
 project_id = 67890
+github_bot_login = "example-review-bot"
 features = ["review"] # 可选: "review", "issues", "feishu"
 review_mrs = "all"
 publish = false
 ```
 
-公开仓库可以匿名读取，受共享 IP 限额影响。私有仓库在 `.env` 中配置 `GITHUB_TOKEN_67890`。建议使用独立账号和仅限目标仓库的细粒度令牌。读取需要 Contents 和 Pull requests 读权限。启用发布时，增加 Pull requests 写权限，设置 `github_bot_login` 为令牌所属账号，再调整 `publish`。评论直接以该账号发布，不附加工具署名。服务只更新同一账号带有对应隐藏标记的评论。
+开启 `"review"`、`"issues"` 或评论发布时，均须设置 `github_bot_login` 为目标机器人账号（因为 PR 审查和 Issue 处理都只在请求被 **Assign（指派）** 给该账号时才触发）。在 `.env` 中配置 `GITHUB_TOKEN_67890`，建议使用独立账号和仅限目标仓库的细粒度令牌。仅生成本地报告且需快速回复 `👀` 表情确认时，读取需要 Contents 和 Pull requests（及 Issues）权限；启用评论发布时，增加 Pull requests 写权限并调整 `publish`。评论直接以该账号发布，不附加工具署名。服务只更新同一账号带有对应隐藏标记的评论。
 
 如令牌能编辑评论却无法解决或重新打开讨论，服务会保留已核验的修改，继续发布其余意见，在汇总标注待处理状态，并记录 `NOTE_RESOLVE_FORBIDDEN`。[GitHub 社区的复现](https://github.com/orgs/community/discussions/204269)显示，相关操作可能还需要 Contents 读写权限。该权限也允许写入仓库内容，仅在接受此范围时启用。
 
-默认每五分钟通过条件请求同步开放的 PR。密集推送可能只审查最后一次，两轮扫描之间创建并关闭的 PR 可能不会被发现。已发现并等待审查的 PR 如果关闭或合并，服务会重新核对来源和最新提交，仍符合条件时只保留本地报告。历史版本以本机实际记录为准。
+已配置令牌时默认每 20 秒通过 `ETag` 条件请求同步开放的 PR 与指派给机器人的 Issue（未变更时 `304 Not Modified` 不消耗主配额；匿名只读监听为每五分钟一次）。一旦检测到请求被指派给机器人（或已指派请求产生新提交 / 新成员回复），服务会在入队阶段**立即添加 `👀`（`eyes`）表情**快速反馈，无需等待前序 Codex 任务执行完毕。已发现并等待审查的 PR 如果关闭或合并且仍保持指派，服务会重新核对来源和最新提交，仍符合条件时只保留本地报告。历史版本以本机实际记录为准。
 
 GitHub 在 TLS 握手期间提前断开时，服务会在发送 HTTP 请求前最多再尝试两次，日志记录 `GITHUB_TLS_RETRY`。证书验证失败时直接报错。写入开始后如连接中断，待发任务会在后续同步时重新核对远端评论和提交状态。
 
@@ -82,7 +83,8 @@ fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
 ## 自动审查与发布
 
-- `listen = false` 禁用该仓库。通过 `features` 列表按项目组合启用能力（当前支持 `"review"` PR/MR 自动审查、`"issues"` Issue 自动处理、`"feishu"` 飞书互动卡片通知）；`features = []` 且 `publish = false` 时仅收集事件。包含 `"review"` 且未显式写 `review_mrs` 时默认审查所有同仓请求；旧配置中的 `auto_review = true` 仍兼容，但不要与 `features` 在同一项目表里混写。
+- **指派（Assign）唯一触发**：PR/MR 与 Issue 均以**明确分配（Assign）给当前项目的 Bot 账号**为唯一启动开关，未分配给 Bot 的 PR/MR 不会自动审查（记录 `UNASSIGNED_SKIPPED`）。已开放的非草稿请求一旦被分配给 Bot 即无需额外提交直接入队，并在入队时**立即点上 `👀`（`eyes`）表情**反馈已接手；分配期间继续推送新提交也会自动对新提交点 `👀` 并做增量审查。取消分配会立即取消排队并暂缓评论/飞书发送。
+- `listen = false` 禁用该仓库。通过 `features` 列表按项目组合启用能力（当前支持 `"review"` PR/MR 自动审查、`"issues"` Issue 自动处理、`"feishu"` 飞书互动卡片通知）；`features = []` 且 `publish = false` 时仅收集事件。包含 `"review"` 且未显式写 `review_mrs` 时默认允许审查所有分配给 Bot 的同仓请求；旧配置中的 `auto_review = true` 仍兼容，但不要与 `features` 在同一项目表里混写。
 - `review_mrs` 设为 `"all"` 或正整数列表，例如 `[42, 57]`。它限定自动审查范围，单独修改此项不会触发审查，也不能放行 Fork。
 - 草稿期间不审查、不发布。转为就绪时检查最新版本，不逐条补审草稿提交。服务在出队、调用模型和写入评论前核对状态。转回草稿前已启动的检查或模型调用可能在本地完成。
 - 首次比较合并基准与头提交，后续比较上次审查版本与新提交。基准改变时重新全量核对。审查参考仓库的 `AGENTS.md`、相关源码和说明卡。可用 `cards_dir` 指定说明卡目录，默认 `docs/cards`。
@@ -101,14 +103,14 @@ fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
 在目标仓库的 `[[projects]]` 表中将 `"issues"` 加入 `features` 列表即可开启（例如 `features = ["review", "issues"]` 同时开启自动审查与 Issue 自动完成，或 `features = ["issues"]` 仅开启 Issue 自动完成），同时兼容 GitLab 和 GitHub。
 
-- **触发方式**：将开放中的 Issue 分配给 Bot 账号（Assignee = Bot）即触发接手；开始处理时会在 Issue 本身（或最新一条项目成员回复评论）上添加 👀（`eyes`）表情确认。取消分配或关闭 Issue 会立即停止后续推送和回复。
+- **触发方式**：将开放中的 Issue 分配给 Bot 账号（Assignee = Bot）即触发接手；扫描发现新指派或最新项目成员补充评论并入队时，会**立即**在 Issue 本身（或最新一条项目成员回复评论）上添加 👀（`eyes`）表情快速确认，无需等待队列中的前序任务完成。取消分配或关闭 Issue 会立即停止后续推送和回复。
 - **权限要求**：
   - **GitLab**：项目 Bot 令牌需升级为 **Developer** 角色，并开启 `api` 与 `write_repository` 范围。
   - **GitHub**：需配置 `github_bot_login`，且仓库令牌具备 `Contents`、`Issues` 与 `Pull requests` 读写权限；如启用 Webhook，可同时订阅 `Issues` 与 `Issue comments` 事件以即时唤醒。
 - **执行引擎与隔离**：
   - 由独立调度进程为每个 Issue 拉起**一次性隔离容器**（基于 [Agent.Dockerfile](../docker/Agent.Dockerfile) 将容器内完整的 `/usr/local/lib/codex` 运行时离线叠加到项目已构建的依赖测试镜像或基础镜像 `local/mr-test-base:1` 上；容器无 `.env`、无仓库令牌、无 Docker 套接字、只读根文件系统、非特权用户、用完即毁），完全放开 Codex 原生 `shell_tool` / `apply_patch` 在 `/work/repo` 内自由检索代码、编辑文件并反复跑测试验证。注意：因容器内原生 Codex 需访问模型 API，运行期间容器包含临时 Codex 登录文件副本并具备出站网络，因此仅应对**完全可信的仓库**开启 `"issues"`。
   - 送入模型前对 Issue 正文、评论与测试输出做令牌和本机路径脱敏；需求存在实质歧义时回复编号问题并进入等待态（最多 3 轮），**仅接受仓库协作者 / 项目成员的回复**（或正文编辑）后继续；GitLab 机密 Issue 与内部备注不会进入公开交付链路。
-- **验证与交付**：主进程从一次性容器收回统一补丁并校验改动路径与符号链接后创建提交；若该项目已配置[容器测试](checks.md)，会在**独立断网测试容器**中做最终复验（失败最多自动修复 2 轮，测试环境不可用时拒绝推送）。验证通过后推送新分支 `bot/issue-<编号>`、核对远端提交后创建关联 `Closes #<编号>` 的**正式 PR / MR** 并在 Issue 回复链接（随后可由现有自动审查流程直接审查）。连续失败 3 次自动熔断转入阻塞态，防止重复消耗额度。
+- **验证与交付**：主进程从一次性容器收回统一补丁并校验改动路径与符号链接后创建提交；若该项目已配置[容器测试](checks.md)，会在**独立断网测试容器**中做最终复验（失败最多自动修复 2 轮，测试环境不可用时拒绝推送）。验证通过后推送新分支 `bot/issue-<编号>`、核对远端提交后创建关联 `Closes #<编号>` 的**正式 PR / MR** 并在 Issue 回复链接（如需继续由 Bot 审查该 PR / MR，将其分配给 Bot 即可触发）。连续失败 3 次自动熔断转入阻塞态，防止重复消耗额度。
 
 ## 飞书通知
 

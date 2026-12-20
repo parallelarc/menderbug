@@ -1,15 +1,16 @@
-# Replace the path and numeric ID with the GitHub repository values.
+# Replace the path, numeric ID and bot login with the GitHub repository values.
+# Only PRs and Issues explicitly assigned to github_bot_login trigger work.
 [[projects]]
 provider = "github"
 path = "owner/repo"
 project_id = 67890
+github_bot_login = "example-review-bot"
 # Enabled features for this repository. Available: "review", "issues", "feishu".
 features = ["review"]
 review_mrs = "all"
 publish = false
 
-# For publishing or the "issues" feature, set this to the token owner's login.
-# github_bot_login = "example-review-bot"
+# Optional: enable signed GitHub webhook notifications for sub-second reaction.
 # webhook = true
 
 # To combine review, autonomous issue solving (Contents + Issues + Pull requests write)

@@ -45,9 +45,9 @@ umask 077
 | GitHub | `GET https://api.github.com/repos/owner/repo`，取 `id` 和 `full_name` | [GitHub](examples/github.toml) |
 | GitLab | `GET https://gitlab.example.com/api/v4/projects/group%2Frepo`，取 `id` 和 `path_with_namespace`。多级路径中的每个斜杠都编码为 `%2F` | [GitLab](examples/projects.toml) |
 
-1. 在 `projects.toml` 为每个新仓库写入一个模板中的 `[[projects]]` 表。把 `path` 和整数 `project_id` 改为查询结果，保持 `features = ["review"]`、`review_mrs = "all"`、`publish = false`（如需开启其他能力按用户授权追加进 `features` 列表）。按平台、路径和编号核对已有表，避免重复或更改其他仓库。
+1. 在 `projects.toml` 为每个新仓库写入一个模板中的 `[[projects]]` 表。把 `path` 和整数 `project_id` 改为查询结果（GitHub 还需将 `github_bot_login` 设为机器人账号名），保持 `features = ["review"]`、`review_mrs = "all"`、`publish = false`（如需开启其他能力按用户授权追加进 `features` 列表）。PR/MR 与 Issue 均只在明确 Assign（指派）给机器人账号时才开始工作。按平台、路径和编号核对已有表，避免重复或更改其他仓库。
 2. GitLab 还需在 `.env` 中配置 `GITLAB_HOST`，只填主机名。一个实例支持一个 GitLab 主机和多个项目。若与已有主机不同，停止新增并说明冲突，切勿把旧令牌发往其他主机。
-3. 公开 GitHub 仓库可匿名读取。私有仓库使用[限定仓库的读取令牌](docs/configuration.md#github)。GitLab 使用[每个项目独立的 Bot 令牌](docs/configuration.md#gitlab)。不要把查询元数据的个人凭证自动转作服务令牌。
+3. GitHub 仓库在 `.env` 配置限定仓库的 `GITHUB_TOKEN_<编号>` 并在 `projects.toml` 填写对应账号的 `github_bot_login`（用于核验指派对象及快速回复 `👀` 表情）。GitLab 使用[每个项目独立的 Bot 令牌](docs/configuration.md#gitlab)。不要把查询元数据的个人凭证自动转作服务令牌。
 
 **安全导入**　优先复用已配置的仓库凭证。缺少时，请用户指定本机安全输入或仅含单枚令牌的私有文件。只从用户授权的来源通过标准输入逐个导入，编号与项目表一致。以下两条按需选择，文件路径和编号为示例。
 
