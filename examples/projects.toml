@@ -10,6 +10,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # gitlab_service_account_id = 24680 # Shared GitLab user ID. Import once with secret token gitlab-service 24680.
 # Both modes send selected review threads and linked same-repository Issue discussions to Codex.
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
+# A GitLab merge lock pauses delivery and keeps pending review comments for retry.
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]
 # queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.

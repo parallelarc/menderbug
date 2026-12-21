@@ -109,7 +109,7 @@ Verify each repo and show the bot account and report paths.
 
 - Both PR/MR reviews and Issue jobs run only when assigned to the bot account. Menderbug reacts with `👀` on queue entry and `🚀` once comments are published or a fix PR/MR is opened. Unassigning or converting back to draft cancels queued work and defers pending notes.
 - For **GitHub.com**, authenticated repositories poll every 20 seconds using conditional `ETag` requests (300 seconds for anonymous reads), or wake immediately via an optional [webhook](docs/configuration.md#可选的-github-webhook).
-- For **GitLab**, the service subscribes to events over an outbound WebSocket and syncs every 20 seconds.
+- For **GitLab**, the service subscribes to events over an outbound WebSocket and syncs every 20 seconds. Pending review comments wait while GitLab locks an MR for merging.
 - Same-repository branches are eligible by default. Forks need [approval for the exact commit](docs/configuration.md#来源与排队).
 
 <br clear="right">

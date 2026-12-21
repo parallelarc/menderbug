@@ -246,6 +246,27 @@ class Events(unittest.TestCase):
                 self.assertEqual(len(calls), 1 if limited else len(rows))
                 self.assertEqual(len(worker.jobs.waiting), 0 if limited else len(rows))
 
+    def test_locked_gitlab_request_pauses_pending_note_recovery_until_reopened(self):
+        row = request("gitlab", B)
+        locked = dict(row, state="locked")
+        self.scan("gitlab", [])
+        self.scan("gitlab", [row], publish="all")
+        project, iid, sha, path = worker.jobs.get()
+        worker.jobs.task_done(project, iid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("report")
+        path.with_suffix(".pending.md").write_text("pending")
+        with patch.object(gitlab.GitLabProject, "pull", return_value=locked) as detail:
+            self.assertEqual(self.scan("gitlab", [], publish="all"), [])
+            detail.assert_called_once_with(iid)
+        with patch.object(gitlab.GitLabProject, "pages",
+                          side_effect=lambda q: [locked] if "state=all" in q else []):
+            session = listener.Listener(Mock(), project)
+            session.refresh("connect")
+            session.reconcile()
+            self.assertFalse(worker.jobs.handling(project, iid))
+        self.assertEqual(self.scan("gitlab", [row], publish="all"), [(iid, sha)])
+
     def test_gitlab_locked_until_merge_keeps_original_cutoff_across_restart(self):
         policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
         project = gitlab.GitLabProject(policy, 7)

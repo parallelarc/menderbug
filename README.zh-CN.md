@@ -108,7 +108,7 @@ https://github.com/parallelarc/menderbug
 
 - PR/MR 审查与 Issue 处理均只在指派给机器人账号时运行。入队时回复 `👀`，发布评论或创建修复 PR/MR 后回复 `🚀`；中途取消指派或转为草稿会立即移出队列并暂缓待发内容。
 - **GitHub.com** 配置令牌后默认每 20 秒通过 `ETag` 条件请求同步一次（`304` 不消耗主配额），也可以启用本地 [Webhook](docs/configuration.md#可选的-github-webhook)。
-- **GitLab** 通过出站 WebSocket 订阅事件，并每 20 秒补查一次。
+- **GitLab** 通过出站 WebSocket 订阅事件，并每 20 秒补查一次。合并期间 MR 被锁定时，系统保留待发审查意见并暂停发布。
 - 默认只处理同仓库分支，Fork 需要[按提交授权](docs/configuration.md#来源与排队)。
 
 <br clear="right">

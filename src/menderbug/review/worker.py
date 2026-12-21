@@ -650,6 +650,8 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=(), locked=(
     }
     if unresolved:
         state["recent_since"] = unresolved
+    # Pause pending notes too, but retain the locked head for the next scan.
+    skipped.update(locked)
     return state
 
 

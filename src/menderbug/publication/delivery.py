@@ -68,8 +68,8 @@ def publish(project, iid, sha, path):
                 publisher = GitLabPublisher(plan)
             result = publisher.run()
         except Failure as exc:
-            if str(exc) in ("draft_mr", "unassigned_mr"):
-                state_label = "draft" if str(exc) == "draft_mr" else "unassigned"
+            if str(exc) in ("draft_mr", "unassigned_mr", "locked_mr"):
+                state_label = str(exc).removesuffix("_mr")
                 log.info(
                     "NOTE_DEFERRED project=%s mr=%s sha=%s %s",
                     project.id,

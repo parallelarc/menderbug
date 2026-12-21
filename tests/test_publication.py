@@ -252,6 +252,44 @@ class Publication(unittest.TestCase):
 
 
 class GitLabWrites(unittest.TestCase):
+    def test_merge_lock_before_and_after_write_retries_without_duplicate_notes(self):
+        policy = Policy("team/demo", 7, auto_review=True, review_mrs="all", publish="all")
+        project = Mock(id=7, policy=policy)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "7" / "mr-1" / f"{HEAD}.md"
+        report = notes.Report(HEAD, 2, BASE, "增量", 1, "未配置测试", [])
+        mr = {
+            "iid": 1, "draft": False, "state": "opened", "assignees": [ACCOUNT],
+            "sha": HEAD, "source_project_id": 7, "target_project_id": 7,
+            "diff_refs": {"head_sha": HEAD, "base_sha": BASE, "start_sha": BASE},
+        }
+        with (
+            patch.object(delivery, "REPORTS", root),
+            patch.object(notes, "reports", return_value=[report]),
+            patch.object(gitlab, "identity", return_value=(ACCOUNT, "stub")),
+            patch.object(gitlab, "gitlab") as api,
+        ):
+            body = notes.Plan(project, 1, HEAD, path).summary()
+            saved = {"id": 8, "author": ACCOUNT, "body": body, "system": False}
+            discussion = {"individual_note": True, "notes": [saved]}
+            locked = dict(mr, state="locked")
+            api.side_effect = [
+                mr, [], locked,                    # Locked just before POST.
+                mr, [], mr, saved, saved, locked,  # Locked after read-back.
+                mr, [discussion], saved, mr,       # Recover the existing note.
+            ]
+            for _ in range(2):
+                delivery.publish(project, 1, HEAD, path)
+                self.assertTrue(path.with_suffix(".pending.md").is_file())
+                self.assertFalse(path.with_suffix(".stale.md").exists())
+                project.react_request.assert_not_called()
+            for _ in range(2):
+                delivery.publish(project, 1, HEAD, path)
+            self.assertTrue(path.with_suffix(".sent.md").is_file())
+            self.assertFalse(path.with_suffix(".pending.md").exists())
+            self.assertEqual(sum(len(c.args) > 2 for c in api.call_args_list), 1)
+            project.react_request.assert_called_once_with("1", "rocket", expected_sha=HEAD)
+
     def test_recheck_draft_ownership_and_revision_after_reading_discussions(self):
         policy = Policy(
             "team/demo", 7, auto_review=True, review_mrs="all", publish="all"
@@ -269,6 +307,8 @@ class GitLabWrites(unittest.TestCase):
             "diff_refs": {"head_sha": HEAD, "base_sha": BASE, "start_sha": BASE},
         }
         for change, expected in (
+            ({"state": "locked"}, "locked_mr"),
+            ({"state": "merged"}, "stale_or_closed_mr"),
             ({"draft": True}, "draft_mr"),
             ({"assignees": []}, "unassigned_mr"),
             ({"source_project_id": 8}, "untrusted_source"),
