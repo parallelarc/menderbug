@@ -1,6 +1,7 @@
 """Read submitted PR feedback and platform-linked issues in the target repository."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from itertools import islice
 
 from menderbug.review.discussions import MAX_PAGES, number, visible
 
@@ -150,22 +151,34 @@ def comments(project, iid, evidence, scope):
     return recent(project, f"/issues/{iid}/comments", evidence, scope)
 
 
+def _review_rows(project, iid, cursor, cache):
+    # Reviews have no since filter. Recheck one older page per scan for
+    # body edits while continuing to read new submissions from the tail.
+    endpoint = f"/pulls/{iid}/reviews"
+    start = cursor.get("review_page", 1)
+    if start > 1:
+        page = min(cursor.get("review_recheck", 1), start - 1)
+        for row in islice(project.pages(endpoint, cache=cache, page=page), 100):
+            yield None, row  # A historical read must not rewind the tail.
+        cursor["review_recheck"] = page + 1 if page + 1 < start else 1
+    for index, row in enumerate(project.pages(endpoint, cache=cache, page=start)):
+        yield start + index // 100, row
+
+
 def changes(project, iid, inbox):
     """Resume ascending review pages and overlap the last second of both comment feeds."""
+    started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     cursor = inbox.cursor
-    start = cursor.get("review_page", 1)
     cache = project.cache if project._use_read_cache else None
     pending = False
-    # Reviews have no since filter. Retain the last (possibly full) page and
-    # never advance past an unpublished review on the shared account.
-    rows = project.pages(f"/pulls/{iid}/reviews", cache=cache, page=start)
-    for index, row in enumerate(rows):
+    # Never advance past an unpublished review on the shared account.
+    for page, row in _review_rows(project, iid, cursor, cache):
         ident = number(row["id"])
         state = row.get("state")
         if state == "PENDING":
             pending = True
-        if not pending:
-            cursor["review_page"] = start + index // 100
+        if page is not None and not pending:
+            cursor["review_page"] = page
         if state in ("CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"):
             ref = f"review-{ident}"
             if inbox.take(ref, row, state) and state != "DISMISSED":
@@ -192,7 +205,8 @@ def changes(project, iid, inbox):
             if inbox.take(ref, note):
                 yield ref, note
         if latest and not incomplete:
-            cursor[kind] = latest
+            # A later page can be newer than an edit to an already read page.
+            cursor[kind] = min(latest, started)
 
     for ref, note in comments("comment", f"/issues/{iid}/comments"):
         inbox.add(ref, note)

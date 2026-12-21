@@ -6,6 +6,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -14,7 +15,7 @@ from test_sessions import checkpoint
 from menderbug import paths
 from menderbug.github.client import GitHubProject
 from menderbug.gitlab import client as gitlab
-from menderbug.issues import agent, worker, workspace
+from menderbug.issues import agent, cycle, feedback, worker, workspace
 from menderbug.projects import Failure, Policy, load
 from menderbug.review import acceptance, checks, codex, context, worker as review
 
@@ -346,6 +347,28 @@ class IssueCycle(unittest.TestCase):
         self.assertIn("检查边界", str(self.solve.call_args.args[3]["repair"]["findings"]))
         self.assertIn("开发回复 F1", self.threads["abc"][0])
 
+    def test_gitlab_failed_review_sync_can_be_saved_and_retried(self):
+        self.feedback_ready("gitlab")
+        self.post(self.request_notes, "检查空值")
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        before = self.state()
+        self.post(self.request_notes, "缺少长度检查")
+        note = {"id": 51, "type": "DiffNote", "body": "负数仍会越界", "updated_at": "2026-05-01T01:02:03Z"}
+        self.inline.append(note)
+        turn = cycle.Turn(self.p, "15", worker.load_state(self.p)["issues"]["15"])
+        with self.assertRaisesRegex(ValueError, "missing discussion"):
+            turn.discover()
+        turn.save()
+        self.assertEqual(self.state(), before)
+
+        self.discussions.append({"id": "abc", "notes": [note]})
+        self.threads["abc"] = []
+        self.solve.return_value = solve("F2", "F3")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(set(self.solve.call_args.args[3]["repair"]["findings"]), {"F2", "F3"})
+        self.assertIn("开发回复 F3", self.threads["abc"][0])
+
     def test_legacy_baseline_reactions_and_edited_shared_account_comment(self):
         self.feedback_ready()
         worker.update_state(self.p, lambda s: s["issues"]["15"]["cycle"].pop("feedback"))
@@ -386,6 +409,19 @@ class IssueCycle(unittest.TestCase):
         self.solve.return_value = solve("F1")
         self.assertEqual(self.tick(), "review")
         self.assertIn("回应 review-105", self.request_notes[-1]["body"])
+
+    def test_github_rotates_older_reviews_for_body_edits(self):
+        self.feedback_ready()
+        self.reviews.extend({"id": n, "state": "COMMENTED", "body": ""} for n in range(1, 204))
+        self.tick(queued=False)
+        self.assertEqual(self.state()["feedback"]["review_page"], 3)
+        self.reviews[100]["body"] = "负数也会越界"
+        self.tick(queued=False)  # Only the first historical page and the tail.
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.solve.call_args.args[2], FIRST)
+        self.assertIn("回应 review-101", self.request_notes[-1]["body"])
+        self.assertEqual(self.state()["feedback"]["review_page"], 3)
 
     def test_github_draft_inline_waits_for_review_submission(self):
         self.feedback_ready()
@@ -484,6 +520,28 @@ class IssueCycle(unittest.TestCase):
         self.tick(queued=False)
         self.assertIn("连续两次", self.issue_notes[-1]["body"])
         self.assertEqual(self.append.call_count, 2)
+
+    def test_feedback_after_approval_starts_a_new_stall_streak(self):
+        self.feedback_ready(issue_repair_rounds=5)
+        self.candidate.side_effect = [
+            nullcontext((Mock(), sha, ["app.py"])) for sha in (SECOND, THIRD, "e" * 40, "f" * 40)
+        ]
+        self.post(self.request_notes, "检查边界")
+        self.solve.return_value = solve("F1")
+        self.review.side_effect = [
+            verdict(finding("边界", "F1", "unchanged")),
+            verdict(finding("边界", "F1", "fixed"), decision="approve"),
+            verdict(finding("空输入", "F2", "unchanged")),
+            verdict(finding("空输入", "F2", "unchanged")),
+        ]
+        for phase in ("review", "repair", "review", "ready"):
+            self.assertEqual(self.tick(), phase)
+        self.post(self.request_notes, "空输入仍会失败")
+        self.solve.return_value = solve("F2")
+        for phase in ("review", "repair", "review", "paused"):
+            self.assertEqual(self.tick(), phase)
+        self.assertEqual(self.state()["round"], 4)
+        self.assertIn("连续两次", self.issue_notes[-1]["body"])
 
     def test_base_only_review_preserves_stall_and_legacy_repair_count(self):
         self.create()
@@ -695,7 +753,6 @@ class IssueCycle(unittest.TestCase):
         review.jobs.task_done(project, number)
 
     def test_legacy_pushing_records_charge_exactly_one_round(self):
-        from menderbug.issues import cycle
         self.create()
         for charged in (0, 1):
             rec = worker.load_state(self.p)["issues"]["15"]
@@ -840,6 +897,33 @@ class IssueCycle(unittest.TestCase):
 
 
 class CycleInterfaces(unittest.TestCase):
+    def test_github_comment_edit_during_pagination_is_read_next_scan(self):
+        for endpoint in ("/issues/16/comments", "/pulls/16/comments"):
+            with self.subTest(endpoint=endpoint):
+                p = Mock(policy=Policy("team/repo", 7, provider="github"), _use_read_cache=False)
+                p.pages = GitHubProject.pages.__get__(p)
+                state = {"feedback": {}, "head": FIRST, "findings": {}, "threads": {}}
+                rows = [{"id": n, "body": "LGTM", "updated_at": "2026-05-01T01:02:00Z"} for n in range(1, 101)]
+
+                def api(path, **kwargs):
+                    if not path.startswith(endpoint):
+                        return []
+                    if path.endswith("page=2"):
+                        rows[0] = dict(rows[0], body="缺少空输入检查", updated_at="2026-05-01T01:02:05Z")
+                        return [{"id": 101, "body": "LGTM", "updated_at": "2026-05-01T01:02:10Z"}]
+                    if "?since=" in path:
+                        since = path.split("?since=")[1].split("&")[0]
+                        return [row for row in rows if row["updated_at"] > since]
+                    return rows
+
+                p.api.side_effect = api
+                with patch("menderbug.github.discussions.datetime", wraps=datetime) as clock:
+                    clock.now.return_value = datetime(2026, 5, 1, 1, 2, 3, tzinfo=UTC)
+                    self.assertFalse(feedback.sync(p, 16, state))
+                self.assertTrue(feedback.sync(p, 16, state))
+                self.assertEqual(state["findings"]["F1"]["detail"], "缺少空输入检查")
+                self.assertFalse(feedback.sync(p, 16, state))
+
     def test_github_discussion_retries_and_replies(self):
         p = Mock(policy=Policy("team/repo", 7, provider="github"))
         guard = Mock()

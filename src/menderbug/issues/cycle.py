@@ -1,6 +1,5 @@
 """Durable, one-turn-at-a-time handoff between Issue development and acceptance review."""
 
-from copy import deepcopy
 import logging
 import subprocess
 import time
@@ -236,12 +235,13 @@ class Turn:
 
     def discover(self):
         c = self.c
-        before = deepcopy(c.get("feedback"))
+        before = c.get("feedback")
         if not feedback.sync(self.project, self.number, c):
             if before != c["feedback"]:
                 self.save()
             return False
         if c["phase"] == "ready":
+            c["stalled"] = False
             body = "收到新的审查意见，旧版通过结论已失效。正在逐项核实，请暂缓合并。"
             self.transition("repair", [("request", body), ("issue", body)])
         elif c["phase"] == "review":

@@ -1,5 +1,6 @@
 """Incremental, untrusted feedback for an already authorized Issue cycle."""
 
+from copy import deepcopy
 import hashlib
 import re
 
@@ -75,6 +76,10 @@ def sync(project, number, cycle):
     else:
         from menderbug.gitlab.discussions import changes
 
-    inbox = Inbox(project, cycle)
+    # Stage only the fields Inbox uses. History and requirements can be large.
+    fields = ("head", "feedback", "findings", "sources", "threads", "feedback_pending")
+    staged = {key: deepcopy(cycle[key]) for key in fields if key in cycle}
+    inbox = Inbox(project, staged)
     changes(project, int(number), inbox)
+    cycle.update(staged)
     return inbox.added
