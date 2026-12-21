@@ -95,7 +95,7 @@ def run(policies):
     )
     wakes = {p.label: threading.Event() for p in policies}
     webhook.start(policies, wakes)
-    workers = worker.start() if any(p.auto_review for p in policies) else []
+    workers = worker.start() if any(p.auto_review or p.auto_issues for p in policies) else []
     if any(p.auto_issues for p in policies):
         workers.extend(issue_worker.start())
     threads = [

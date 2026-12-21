@@ -18,6 +18,7 @@ class Concurrency(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(paths, "DATA", root))
+        self.enterContext(patch.object(issues, "DATA", root))
         for module in (issues, reviews):
             self.enterContext(patch.object(module, "REPORTS", root / "reports"))
         self.queue = ReviewQueue()

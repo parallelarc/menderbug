@@ -273,7 +273,7 @@ class Turn:
         self.live()
         if not _verified(proof, head):
             raise Failure("verification_unavailable_or_failed")
-        result, changed = acceptance.review(repo, base, c, worker._redact_proof(proof), self.live)
+        result, changed = acceptance.review(repo, base, c, worker._redact_proof(proof), self.live, p, self.number, row)
         self.live()
         findings, updates = acceptance.reconcile(result, changed, c, p.policy.host)
         prior = _open(c["findings"])
@@ -394,9 +394,18 @@ class Turn:
                 raise Stale
             self.complete_repair(proposal)
 
-    def run(self):
+    def run(self, *, reviewing=False):
         c, p = self.c, self.project
         row, head = self.live(initial=True)
+        if reviewing:
+            # An acceptance worker must never advance a development turn.
+            if head != c["head"] or _terminal(row) or c.get("retry_after", 0) > time.time():
+                return
+            self.react("eyes")
+            latest, _ = self.live()
+            self.review(latest)
+            self.flush()
+            return
         terminal = _terminal(row)
         if terminal:
             if c["phase"] != terminal:
@@ -449,19 +458,18 @@ class Turn:
         self.flush()
         if c["phase"] in ("review", "repair"):
             if c["phase"] == "review":
-                self.react("eyes")
-                latest, _ = self.live()
-                self.review(latest)
+                from menderbug.review import worker as reviews
+                reviews.jobs.submit(p, self.number, c["head"], acceptance.Job(self.iid, c["sequence"]))
             else:
                 self.live()
                 self.repair()
             self.flush()
 
 
-def advance(project, iid, record):
+def advance(project, iid, record, *, reviewing=False):
     turn = Turn(project, iid, record)
     try:
-        turn.run()
+        turn.run(reviewing=reviewing)
     except Stale:
         return
     except ERRORS as error:

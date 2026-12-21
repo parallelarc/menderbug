@@ -13,7 +13,7 @@ from menderbug.paths import REPORTS
 from menderbug.projects import Failure, is_draft
 from menderbug.publication import delivery, feishu
 from menderbug.publication.notes import preferred
-from menderbug.review import admission, checks, discussions
+from menderbug.review import acceptance, admission, checks, discussions
 from menderbug.review.codex import (
     AGENT_PATCH_PREVIEW_LIMIT,
     EFFORT,
@@ -561,6 +561,13 @@ def worker():
     while True:
         project, iid, sha, path = jobs.get()
         try:
+            if isinstance(path, acceptance.Job):
+                try:
+                    path.run(project, iid, sha)
+                except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+                    log.error("ACCEPTANCE_FAILED project=%s request=%s reason=%s",
+                              project.id, iid, type(exc).__name__)
+                continue
             for attempt in range(1, 4):
                 retry_delay = 0
                 step = "REVIEW"

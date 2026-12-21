@@ -47,6 +47,10 @@ class IssueCycle(unittest.TestCase):
         self.enterContext(patch.object(worker, "jobs", worker.IssueQueue(lambda: root)))
         self.enterContext(patch.object(worker, "RETRY_BACKOFF_SECONDS", (0,)))
         self.enterContext(patch.object(codex, "_load_verified_skill", return_value="review"))
+        self.enterContext(patch.object(review, "jobs", review.admission.ReviewQueue()))
+        self.evidence = self.enterContext(patch.object(acceptance.discussions, "collect", return_value={
+            "sources": {"普通评论": [{"ref": "note-3", "body": "补充需求"}]}, "missing": [], "truncated": [],
+        }))
         self.review = self.enterContext(patch.object(acceptance.runner, "run_structured"))
         self.solve = self.enterContext(patch.object(worker, "_run_agent", return_value=solve()))
         self.enterContext(patch.object(workspace, "fetch_snapshot"))
@@ -160,7 +164,7 @@ class IssueCycle(unittest.TestCase):
                 with patch.dict(self.row, wrong), self.assertRaisesRegex(Failure, "unverified_request_creation"):
                     self.tick()
                 self.assertFalse(review.managed_request(p, 16))
-        self.assertEqual(self.tick(), "assign")
+        self.assertEqual(self.tick(), "assigning" if policy.auto_assign else "assign")
         self.assertTrue(review.managed_request(p, 16))
 
     def state(self):
@@ -175,6 +179,12 @@ class IssueCycle(unittest.TestCase):
             p, iid, _ = worker.jobs.get()
             worker.process(p, iid)
             worker.jobs.task_done(p, iid)
+            if review.jobs.waiting:
+                project, number, head, job = review.jobs.get()
+                self.assertIsInstance(job, acceptance.Job)
+                self.assertFalse(worker.jobs.active)
+                job.run(project, number, head)
+                review.jobs.task_done(project, number)
         return self.state()["phase"]
 
     def test_lost_creation_response_requires_local_intent_and_verified_author(self):
@@ -214,6 +224,7 @@ class IssueCycle(unittest.TestCase):
         self.assertIn("新增边界测试", self.review.call_args.args[0])
         self.assertIn("验收 1 和 2", self.review.call_args.args[0])
         self.assertIn("+ change", self.review.call_args.args[0])
+        self.assertIn("补充需求", self.review.call_args.args[0])
         self.assertEqual(len(self.threads), 2)
         self.assertIn("开发回复 F2", self.threads[2][1])
         self.assertIn("开发回复 F2", self.threads[2][2])
@@ -355,6 +366,13 @@ class IssueCycle(unittest.TestCase):
         self.post(self.issue_notes, "继续修复")
         self.issue_notes[-1]["author_association"] = "OWNER"
         self.assertEqual(self.tick(), "ready")
+
+    def test_creation_assignment_is_not_repeated_after_removal(self):
+        self.create(auto_assign=True)
+        self.row["assignees"] = []
+        self.assertEqual(self.tick(), "assignment_failed")
+        self.p.api.assert_not_called()
+        self.review.assert_not_called()
 
     def test_no_assignment_no_review_no_repeated_assignment(self):
         self.create()
