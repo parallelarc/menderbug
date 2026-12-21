@@ -257,7 +257,9 @@ class GitLabWrites(unittest.TestCase):
         project = Mock(id=7, policy=policy)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = root / "7" / "mr-1" / f"{HEAD}.md"
-        report = notes.Report(HEAD, 2, BASE, "增量", 1, "未配置测试", [])
+        item = notes.Finding("P2", "V2-1", "Guard", "新增", "parse.py", 7,
+                             False, "Check input.", HEAD, BASE)
+        report = notes.Report(HEAD, 2, BASE, "增量", 1, "未配置测试", [item])
         mr = {
             "iid": 1, "draft": False, "state": "opened", "assignees": [ACCOUNT],
             "sha": HEAD, "source_project_id": 7, "target_project_id": 7,
@@ -269,16 +271,25 @@ class GitLabWrites(unittest.TestCase):
             patch.object(gitlab, "identity", return_value=(ACCOUNT, "stub")),
             patch.object(gitlab, "gitlab") as api,
         ):
-            body = notes.Plan(project, 1, HEAD, path).summary()
-            saved = {"id": 8, "author": ACCOUNT, "body": body, "system": False}
-            discussion = {"individual_note": True, "notes": [saved]}
+            plan = notes.Plan(project, 1, HEAD, path)
+            diff = {"old_path": item.file, "new_path": item.file, "diff": "@@ -6,0 +7 @@\n+check"}
+            note = {
+                "id": 5, "author": ACCOUNT, "system": False, "type": "DiffNote",
+                "body": item.message() + "\n\n" + plan.thread_marker(item),
+                "position": gitlab.position(diff, mr["diff_refs"], 7, False),
+                "resolvable": True,
+            }
+            inline = {"id": "thread", "individual_note": False, "notes": [note]}
+            saved = {"id": 8, "author": ACCOUNT, "body": plan.summary({item.key: 5}), "system": False}
+            summary = {"individual_note": True, "notes": [saved]}
             locked = dict(mr, state="locked")
             api.side_effect = [
-                mr, [], locked,                    # Locked just before POST.
-                mr, [], mr, saved, saved, locked,  # Locked after read-back.
-                mr, [discussion], saved, mr,       # Recover the existing note.
+                mr, [], [diff], locked,                      # Before any POST.
+                mr, [], [diff], mr, inline, inline, locked,  # After the inline discussion.
+                mr, [inline], mr, saved, saved, locked,      # After summary read-back.
+                mr, [inline, summary], saved, mr,            # Reuse both notes.
             ]
-            for _ in range(2):
+            for _ in range(3):
                 delivery.publish(project, 1, HEAD, path)
                 self.assertTrue(path.with_suffix(".pending.md").is_file())
                 self.assertFalse(path.with_suffix(".stale.md").exists())
@@ -287,7 +298,8 @@ class GitLabWrites(unittest.TestCase):
                 delivery.publish(project, 1, HEAD, path)
             self.assertTrue(path.with_suffix(".sent.md").is_file())
             self.assertFalse(path.with_suffix(".pending.md").exists())
-            self.assertEqual(sum(len(c.args) > 2 for c in api.call_args_list), 1)
+            writes = [c.args[0].rsplit("/", 1)[-1] for c in api.call_args_list if len(c.args) > 2]
+            self.assertEqual(writes, ["discussions", "notes"])
             project.react_request.assert_called_once_with("1", "rocket", expected_sha=HEAD)
 
     def test_recheck_draft_ownership_and_revision_after_reading_discussions(self):
