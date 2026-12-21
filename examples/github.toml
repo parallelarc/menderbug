@@ -1,20 +1,20 @@
-# Replace the path, numeric ID and bot login with the GitHub repository values.
-# Only PRs and Issues explicitly assigned to github_bot_login trigger work.
+# Minimal GitHub repository configuration for Menderbug.
+# Only PRs and Issues explicitly assigned (Assign) to github_bot_login start working.
 [[projects]]
 provider = "github"
 path = "owner/repo"
 project_id = 67890
-github_bot_login = "example-review-bot"
-# Enabled features for this repository. Available: "review", "issues", "feishu".
-features = ["review"]
-review_mrs = "all"
-publish = false
+github_bot_login = "menderbug-bot"
+features = ["review"] # Combine any of: "review", "issues", "feishu"
 
-# Optional: enable signed GitHub webhook notifications for sub-second reaction.
-# webhook = true
+# --- Optional settings (defaults shown) ---
+# publish = false       # false (local report only) | "queue" | [42] | "all"
+# review_mrs = "all"    # "all" | [42, 57]
+# queue_limit = 10
+# webhook = true        # Immediate wake via signed /github webhook (127.0.0.1:8765)
+# fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
-# To combine review, autonomous issue solving (Contents + Issues + Pull requests write)
-# and per-project Feishu / Lark interactive cards (credentials in .env suffix GITHUB_67890):
+# --- Optional Feishu / Lark interactive cards (credentials in .env suffix GITHUB_67890) ---
 # features = ["review", "issues", "feishu"]
 # feishu_receive_id_type = "chat_id" # chat_id | open_id | user_id | union_id | email
 # feishu_review_mode = "issues"      # "issues" (default) | "all"

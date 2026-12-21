@@ -14,15 +14,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot import __main__ as cli
-from review_bot import paths, projects
-from review_bot.github import client as github_client
-from review_bot.github import webhook
-from review_bot.gitlab import client as gitlab_client
-from review_bot.gitlab import listener as gitlab_listener
-from review_bot.issues import agent, worker, workspace
-from review_bot.projects import Failure, Policy
-from review_bot.review import checks
+from menderbug import __main__ as cli
+from menderbug import paths, projects
+from menderbug.github import client as github_client
+from menderbug.github import webhook
+from menderbug.gitlab import client as gitlab_client
+from menderbug.gitlab import listener as gitlab_listener
+from menderbug.issues import agent, worker, workspace
+from menderbug.projects import Failure, Policy
+from menderbug.review import checks
 
 BOT_GH = {"id": 42, "login": "my-bot", "name": "My Bot"}
 BOT_GL = {"id": 99, "username": "project_7_bot_abc", "name": "Project Bot"}
@@ -442,10 +442,11 @@ class IssueFlow(unittest.TestCase):
 
         sent_comments = do_solve.call_args.args[4]["comments"]
         self.assertEqual([c["role"] for c in sent_comments], ["bot", "maintainer"])
-        self.assertIn("bot/issue-12", pushed_commits)
+        self.assertIn("menderbug/issue-12", pushed_commits)
+        project.react_issue.assert_any_call("12", "rocket")
         project.create_pull_request.assert_called_once()
         self.assertIn("Closes #12", project.create_pull_request.call_args.args[3])
-        self.assertIn("done:bot/issue-12", posted[-1][1])
+        self.assertIn("done:menderbug/issue-12", posted[-1][1])
 
         # Marker recovery prevents duplicate PRs even if local state file is deleted.
         worker.jobs.discard(project, "12")
@@ -638,7 +639,7 @@ class IssueFlow(unittest.TestCase):
                 "conv_fingerprint": worker.conversation_fingerprint(issue, []),
                 "seen_comment_id": 0,
                 "default_branch": "main",
-                "branch": "bot/issue-21",
+                "branch": "menderbug/issue-21",
                 "commit_sha": commit_sha,
                 "pr_title": "Recoverable PR",
                 "pr_body": "Closes #21",
@@ -774,9 +775,9 @@ class IssueFlow(unittest.TestCase):
         self.assertIn("连续处理失败 3 次", posted[0])
 
     def test_codex_module_imports_standalone_for_docker_skill_stage(self):
-        codex_file = Path(__file__).resolve().parents[1] / "src/review_bot/review/codex.py"
+        codex_file = Path(__file__).resolve().parents[1] / "src/menderbug/review/codex.py"
         if not codex_file.is_file():
-            codex_file = Path("/app/review_bot/review/codex.py")
+            codex_file = Path("/app/menderbug/review/codex.py")
         with tempfile.TemporaryDirectory() as isolated:
             dest = Path(isolated) / "codex.py"
             dest.write_text(codex_file.read_text(encoding="utf-8"), encoding="utf-8")
@@ -928,7 +929,7 @@ class IssueFlow(unittest.TestCase):
             {
                 "id": 10,
                 "user": BOT_GH,
-                "body": f"<!-- issue-bot:{project.id}:5:clarify:r3 -->",
+                "body": f"<!-- menderbug-issue:{project.id}:5:clarify:r3 -->",
             },
             {
                 "id": 11,
@@ -1057,7 +1058,7 @@ class IssueFlow(unittest.TestCase):
                 "seen_comment_id": 0,
                 "conv_fingerprint": old_fp,
                 "default_branch": "main",
-                "branch": "bot/issue-31",
+                "branch": "menderbug/issue-31",
                 "commit_sha": self.base_sha,
                 "pr_title": "Add feature",
                 "pr_body": "Closes #31",
@@ -1268,7 +1269,7 @@ class IssueFlow(unittest.TestCase):
                 digest = "0123456789abcdef" * 4
                 ready, tag = agent.has_test_image(7, digest)
                 self.assertFalse(ready)
-                self.assertEqual(tag, "local/mr-test-7:0123456789abcdef")
+                self.assertEqual(tag, "local/menderbug-test-7:0123456789abcdef")
                 manifest = self.root / "trusted-deps" / "7" / digest / "manifest.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text("{}")
@@ -1317,7 +1318,7 @@ class IssueFlow(unittest.TestCase):
             {
                 "status": "delivering",
                 "conv_fingerprint": "old-fp",
-                "branch": "bot/issue-81",
+                "branch": "menderbug/issue-81",
                 "commit_sha": self.base_sha,
                 "default_branch": "main",
             },
@@ -1355,9 +1356,9 @@ class IssueFlow(unittest.TestCase):
         # 5. workspace.push_branch uses create-only --force-with-lease precondition.
         repo_mock = Mock()
         with patch.object(workspace, "auth_env", return_value={}):
-            workspace.push_branch(project, repo_mock, self.base_sha, "bot/issue-81")
+            workspace.push_branch(project, repo_mock, self.base_sha, "menderbug/issue-81")
         push_args = repo_mock.git.call_args.args
-        self.assertIn("--force-with-lease=refs/heads/bot/issue-81:", push_args)
+        self.assertIn("--force-with-lease=refs/heads/menderbug/issue-81:", push_args)
 
     def test_missing_locked_image_blocks_before_invoking_codex(self):
         project = self.make_github_project()
@@ -1411,7 +1412,7 @@ class IssueFlow(unittest.TestCase):
             patch.object(
                 agent,
                 "has_test_image",
-                return_value=(False, f"local/mr-test-{project2.id}:deadbeef12345678"),
+                return_value=(False, f"local/menderbug-test-{project2.id}:deadbeef12345678"),
             ),
             patch.object(agent, "solve") as solve_mock2,
         ):
@@ -1419,7 +1420,7 @@ class IssueFlow(unittest.TestCase):
         solve_mock2.assert_not_called()
         project2.react_issue.assert_not_called()
         self.assertEqual(len(posted2), 1)
-        self.assertIn("local/mr-test-github-7:deadbeef12345678", posted2[0])
+        self.assertIn("local/menderbug-test-github-7:deadbeef12345678", posted2[0])
 
         # 3. agent_image_for never silently falls back to bare BASE_IMAGE when digest is given.
         with (
@@ -1486,7 +1487,7 @@ class IssueFlow(unittest.TestCase):
             {
                 "id": 10,
                 "user": BOT_GH,
-                "body": f"<!-- issue-bot:{p_rec.id}:101:clarify:r1 -->",
+                "body": f"<!-- menderbug-issue:{p_rec.id}:101:clarify:r1 -->",
             },
             {
                 "id": 11,
@@ -1594,7 +1595,7 @@ class IssueFlow(unittest.TestCase):
             {
                 "status": "delivering",
                 "conv_fingerprint": c_fp,
-                "branch": "bot/issue-104",
+                "branch": "menderbug/issue-104",
                 "commit_sha": self.base_sha,
                 "default_branch": "main",
                 "pr_title": "T",
@@ -2068,7 +2069,7 @@ class IssueFlow(unittest.TestCase):
                 "status": "delivering",
                 "conv_fingerprint": old_fp4,
                 "seen_comment_id": 0,
-                "branch": "bot/issue-204",
+                "branch": "menderbug/issue-204",
                 "commit_sha": self.base_sha,
                 "default_branch": "main",
                 "pr_title": "T",
@@ -2111,7 +2112,7 @@ class IssueFlow(unittest.TestCase):
             patch.object(real_gh, "find_pull_request") as open_pr,
         ):
             self.assertIsNone(
-                worker._find_existing_pr(real_gh, "bot/issue-1", self.base_sha, "main")
+                worker._find_existing_pr(real_gh, "menderbug/issue-1", self.base_sha, "main")
             )
         any_pr.assert_called_once()
         open_pr.assert_not_called()
@@ -2212,7 +2213,7 @@ class IssueFlow(unittest.TestCase):
                 "approved_body": ext_orig["body"],
                 "approved_issue_fp": worker.issue_fingerprint(ext_orig),
                 "attempt_issue_fp": worker.issue_fingerprint(iss10),
-                "branch": "bot/issue-210",
+                "branch": "menderbug/issue-210",
                 "commit_sha": self.base_sha,
                 "default_branch": "main",
                 "pr_title": "Strict flag",
@@ -2258,7 +2259,7 @@ class IssueFlow(unittest.TestCase):
                 "seen_comment_id": 71,
                 "conv_fingerprint": fp10,
                 "attempt_issue_fp": worker.issue_fingerprint(iss10b),
-                "branch": "bot/issue-211",
+                "branch": "menderbug/issue-211",
                 "commit_sha": self.base_sha,
                 "default_branch": "main",
                 "pr_title": "Strict flag",
@@ -2304,7 +2305,7 @@ class IssueFlow(unittest.TestCase):
             "assignees": [BOT_GH],
         }
         live_comments = [
-            {"id": 10, "user": BOT_GH, "body": f"<!-- issue-bot:{project.id}:301:clarify:r1 -->"},
+            {"id": 10, "user": BOT_GH, "body": f"<!-- menderbug-issue:{project.id}:301:clarify:r1 -->"},
             {"id": 11, "user": {"id": 77, "login": "owner"}, "author_association": "OWNER", "body": "Reply A"},
         ]
         project.assigned_issues.return_value = [iss]
@@ -2400,7 +2401,7 @@ class IssueFlow(unittest.TestCase):
         wake_evt.wait.side_effect = StopIteration
         with (
             patch.object(gh_issue_proj, "scan", return_value=3),
-            self.assertLogs("review.github", level="INFO") as gh_logs,
+            self.assertLogs("menderbug.github", level="INFO") as gh_logs,
             self.assertRaises(StopIteration),
         ):
             gh_issue_proj.listen(Mock(), {}, wake_evt)

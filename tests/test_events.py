@@ -5,13 +5,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot import paths
-from review_bot.github import client as github
-from review_bot.gitlab import client as gitlab
-from review_bot.gitlab import listener
-from review_bot.projects import Failure, Policy
-from review_bot.review import worker
-from review_bot.review.admission import ReviewQueue
+from menderbug import paths
+from menderbug.github import client as github
+from menderbug.gitlab import client as gitlab
+from menderbug.gitlab import listener
+from menderbug.projects import Failure, Policy
+from menderbug.review import worker
+from menderbug.review.admission import ReviewQueue
 
 A, B, C = ("a" * 40, "b" * 40, "c" * 40)
 PROVIDERS = ("github", "gitlab")

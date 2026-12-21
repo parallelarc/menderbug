@@ -3,8 +3,8 @@ set -eu
 CDPATH='' cd -P "$(dirname "$0")/.."
 
 # Concurrent builds can share an image ID. Only remove this run's tag.
-receipt=$(mktemp "${TMPDIR:-/tmp}/review-bot-tests.XXXXXXXXXX")
-image="local/review-bot-tests:${receipt##*.}"
+receipt=$(mktemp "${TMPDIR:-/tmp}/menderbug-tests.XXXXXXXXXX")
+image="local/menderbug-tests:${receipt##*.}"
 cleanup() {
     result=$?
     trap '' HUP INT TERM
@@ -47,7 +47,7 @@ trap 'interrupt 129' HUP
 trap 'interrupt 130' INT
 trap 'interrupt 143' TERM
 
-run_docker build --quiet --load --target tests --tag "$image" --file docker/Bot.Dockerfile . >"$receipt"
+run_docker build --quiet --load --target tests --tag "$image" --file docker/Menderbug.Dockerfile . >"$receipt"
 # Installer tests execute the copied launcher and a fake Docker CLI in /tmp.
 run_docker run --rm --init --pull never --network none --read-only --tmpfs /tmp:exec,nosuid,nodev,size=64m,mode=1777 \
     --cap-drop ALL --security-opt no-new-privileges "$image"

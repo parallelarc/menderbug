@@ -1,21 +1,17 @@
-# Replace the path and numeric ID. Use one [[projects]] table per repository.
-# Only MRs and Issues explicitly assigned to this project's Bot account trigger work.
+# Minimal GitLab project configuration for Menderbug.
+# Only MRs and Issues explicitly assigned (Assign) to this project's Bot account start working.
 [[projects]]
 path = "example-group/example-project"
 project_id = 12345
-# Enabled features for this repository. Available: "review", "issues", "feishu".
-features = ["review"]
-review_mrs = "all"
-publish = false
+features = ["review"] # Combine any of: "review", "issues", "feishu"
 
-# Maximum waiting requests per project. The active review is separate.
+# --- Optional settings (defaults shown) ---
+# publish = false       # false (local report only) | "queue" | [42] | "all"
+# review_mrs = "all"    # "all" | [42, 57]
 # queue_limit = 10
-# By default, only same-repository branches are reviewed. To trust one
-# fork head, replace both the request number and the full commit SHA.
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
-# To combine review, autonomous issue solving (Developer role + api + write_repository)
-# and per-project Feishu / Lark interactive cards (credentials in .env suffix 12345):
+# --- Optional Feishu / Lark interactive cards (credentials in .env suffix 12345) ---
 # features = ["review", "issues", "feishu"]
 # feishu_receive_id_type = "chat_id" # chat_id | open_id | user_id | union_id | email
 # feishu_review_mode = "issues"      # "issues" (default) | "all"

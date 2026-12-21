@@ -1,25 +1,36 @@
-<h1 align="center">Review Bot</h1>
+<p align="center">
+  <img src="docs/assets/menderbug-banner.gif" width="680" alt="Menderbug">
+</p>
+
+<h1 align="center">Menderbug</h1>
 
 <p align="center">
-  <a href="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml"><img src="https://github.com/parallelarc/review-bot/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests on main"></a>
+  <a href="https://github.com/parallelarc/menderbug/actions/workflows/tests.yml"><img src="https://github.com/parallelarc/menderbug/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests on main"></a>
   <a href="INSTALL.md"><img src="https://img.shields.io/badge/Compose-1769aa?logo=docker&amp;logoColor=white" alt="Docker Compose"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-586575" alt="MIT License"></a>
 </p>
 
 <p align="center">
-  <strong>Self-hosted Codex reviews for GitHub and GitLab</strong><br>
-  One Docker container on your Mac mini watches your repositories. No CI changes required.
+  <strong>Review pull requests and fix issues with Codex</strong><br>
+  Watch multiple GitHub and GitLab repositories from one Docker container on a Mac mini, without changing CI.
 </p>
 
 <p align="center">
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
   &nbsp; | &nbsp;
-  <a href="#quick-start">Install</a> · <a href="docs/review-example.md">Example</a>
+  <a href="#reviewing-prs-and-mrs">PR review</a> · <a href="#fixing-issues">Issue fixes</a> · <a href="#quick-start">Quick start</a> · <a href="docs/configuration.md">Configuration</a>
 </p>
 
-## One finding, two commits
+> *“Fixing signs, mending posts, let them break, I say! I'm a better mender for all that repairing. I sometimes doubt there's a single bug in Hallownest happier than me.”*
+> — [Menderbug's Diary](https://hollowknight.wiki/w/Menderbug), *Hollow Knight*
 
-Codex reviews the full diff, then checks new commits against earlier findings. In this [translated example](docs/review-example.md), it verifies the author’s fix on the next push.
+No CI changes and no noise on unassigned work. Menderbug only runs when an open PR/MR or Issue is explicitly assigned to its bot account—reacting with `👀` when queued and `🚀` once comments are posted or a fix PR is opened. Unassigning cancels queued work immediately.
+
+## Reviewing PRs and MRs
+
+<img align="right" src="docs/assets/states/04-review.gif" width="88" alt="">
+
+The first review checks the full diff from the merge base, and follow-up pushes check incremental changes. In this [example PR](docs/review-example.md), Codex verifies the fix after a new commit:
 
 > **P2 · Division by zero** · [`stats.py:3`](docs/review-example.md#首次提交)
 >
@@ -31,40 +42,67 @@ Codex reviews the full diff, then checks new commits against earlier findings. I
 >      return sum(values) / len(values)
 > ```
 >
-> **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new guard returns `None` before division.
+> **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new check returns `None` before division.
 
-By default, you get a **local Markdown report**. With [publishing enabled](docs/configuration.md#自动审查与发布), the bot updates one summary per PR or MR. It records verified fixes in the original inline comments and resolves threads when permitted. Each repository can also combine optional `features` in `projects.toml`—including [autonomous issue handling](docs/configuration.md#自动处理-issue) (`"issues"`) and per-project [Feishu / Lark interactive cards](docs/configuration.md#飞书通知) (`"feishu"`).
+Reviews run in a read-only sandbox and write a **local Markdown report** by default. With [publishing enabled](docs/configuration.md#自动审查与发布), Menderbug maintains one summary per PR or MR, records verified fixes in the original inline threads, and resolves discussions when permitted.
+
+<br clear="right">
+
+## Fixing Issues
+
+<img align="right" src="docs/assets/states/05-mending.gif" width="88" alt="">
+
+When an open Issue is assigned to the bot, Menderbug first posts numbered clarifying questions if the requirements are ambiguous (up to 3 rounds, accepting replies from repository collaborators only; issues opened by non-collaborators have their initial text pinned on pickup).
+
+Once clear, a separate broker spawns a disposable read-only container with no `.env` or repository tokens to run `codex exec`. Repositories with [container tests](docs/checks.md) configured must pass verification in a network-disabled test container (up to 2 repair retries) before Menderbug pushes `menderbug/issue-<N>` and opens a PR or MR linked with `Closes #<N>`. Because the coding container needs outbound network access to reach the model API, enable [issue handling](docs/configuration.md#自动处理-issue) only for fully trusted repositories.
+
+<br clear="right">
+
+Each repository combines capabilities per entry in `projects.toml` (add `"feishu"` for per-project [Feishu / Lark cards](docs/configuration.md#飞书通知)):
+
+```toml
+[[projects]]
+provider = "github"
+path = "owner/repo"
+project_id = 67890
+github_bot_login = "menderbug-bot"
+features = ["review"] # Add "issues", "feishu" as needed
+```
 
 ## Quick start
 
 Your Mac needs **Docker Compose** and a **Codex login**. Send your coding agent this prompt and your repo URLs.
 
 ```text
-Install Review Bot on this Mac.
-https://github.com/parallelarc/review-bot
+Install Menderbug on this Mac.
+https://github.com/parallelarc/menderbug
 
 Follow INSTALL.md. Only add repos I list.
 Keep existing data and settings.
-For new repos, skip drafts and do not
-configure test commands. Save reports
-locally without posting comments.
+For new repos, enable features = ["review"],
+skip drafts and do not configure test commands.
+Save reports locally without posting comments.
 Never ask for secrets in chat.
-Verify each repo and show report paths.
+Verify each repo and show the bot account and report paths.
 ```
 
 **What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
 
-**Where’s my first report?** The first sync records a baseline. Assign an open non-draft PR or MR from the same repository to the bot account (or open a new one assigned to the bot)—the bot immediately reacts with `👀` (`eyes`) upon picking it up, then writes the report under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
+**Where’s my first report?** The first sync records a baseline. Assign an open non-draft PR or MR from the same repository to the bot account (you can use [`docs/assets/menderbug-avatar.png`](docs/assets/menderbug-avatar.png) as your bot or Feishu app avatar): Menderbug reacts with `👀` when queued, then writes the report under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
 
 ## Common questions
 
 <details>
-<summary><strong>Which changes trigger a review?</strong></summary>
+<summary><strong>What triggers Menderbug?</strong></summary>
 
-- **Explicit assignment required**: Both PRs/MRs and Issues start working **only when explicitly assigned** (`Assign`) to the bot account, and immediately acknowledge pickup with a `👀` (`eyes`) emoji reaction before running Codex. Unassigning cancels queued work.
-- For **GitHub.com**, authenticated repositories poll every 20 seconds using conditional `ETag` requests (300 seconds for anonymous reads), or react immediately via an optional [webhook](docs/configuration.md#可选的-github-webhook).
-- For **GitLab**, the bot subscribes to events over an outbound WebSocket and syncs every 20 seconds.
-- Drafts wait until ready. Same-repository branches are eligible by default. Forks need [approval for the exact commit](docs/configuration.md#来源与排队).
+<img align="right" src="docs/assets/states/09-fleeing.gif" width="72" alt="">
+
+- Both PR/MR reviews and Issue jobs run only when assigned to the bot account. Menderbug reacts with `👀` on queue entry and `🚀` once comments are published or a fix PR/MR is opened. Unassigning or converting back to draft cancels queued work and defers pending notes.
+- For **GitHub.com**, authenticated repositories poll every 20 seconds using conditional `ETag` requests (300 seconds for anonymous reads), or wake immediately via an optional [webhook](docs/configuration.md#可选的-github-webhook).
+- For **GitLab**, the service subscribes to events over an outbound WebSocket and syncs every 20 seconds.
+- Same-repository branches are eligible by default. Forks need [approval for the exact commit](docs/configuration.md#来源与排队).
+
+<br clear="right">
 
 </details>
 
@@ -73,35 +111,43 @@ Verify each repo and show report paths.
 
 The first review covers the full diff from the merge base. Later reviews cover changes since the last reviewed commit. A new merge base triggers a full review. Only the latest pending commit stays in the queue for each request.
 
-Codex uses the [OpenAI review-agent skill](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md) with `high` reasoning effort. It considers `AGENTS.md`, related source files, project documentation and a summary of past findings. A passing test alone does not confirm a fix. When publishing is enabled, the bot records the fixing commit and explains why the change works.
+Codex uses the [OpenAI review-agent skill](https://github.com/openai/codex/blob/6b5312b8cd19a173a6f71934ff5086ce015c3f94/codex-rs/skills/src/assets/samples/review-agent/SKILL.md) with `high` reasoning effort. It considers `AGENTS.md`, related source files, project documentation and a summary of past findings. A passing test alone does not confirm a fix. When publishing is enabled, the comment records the fixing commit and explains why the change works.
 
 </details>
 
 <details>
 <summary><strong>Do I need a token to get started?</strong></summary>
 
-Public GitHub repositories allow anonymous reads. Private GitHub repositories and GitLab projects require [access tokens](docs/configuration.md). To publish comments, tell your agent which repository and account to use.
+Public GitHub repositories allow anonymous reads for local reports. Private GitHub repositories, reactions, comment publishing, issue handling and GitLab projects require [access tokens](docs/configuration.md).
 
 </details>
 
 <details>
 <summary><strong>Can I run tests without posting comments?</strong></summary>
 
-Yes. [Container tests](docs/checks.md) (configured per repository in `checks.toml`) and comment publishing are independent options. Repositories without an entry in `checks.toml` skip executing code during review. Tests run code from the reviewed repository in network-disabled disposable containers managed by the privileged broker. Enable tests only for trusted repositories.
+Yes. [Container tests](docs/checks.md) (configured per repository in `checks.toml`) and comment publishing are independent options. Repositories without an entry in `checks.toml` skip executing code during review. Tests run code from the target repository in network-disabled disposable containers managed by a separate broker process. Enable tests and `"issues"` only for trusted repositories.
 
 </details>
 
 <details>
-<summary><strong>How do I add repos or update the bot?</strong></summary>
+<summary><strong>How do I add repos, rotate tokens or update?</strong></summary>
 
-Once installed, the container runs without your coding agent. Keep the Mac awake, online and running Docker. The default setup opens no inbound ports. Git caches and reports live on your Mac.
+<img align="right" src="docs/assets/states/08-resting.gif" width="72" alt="">
 
-Give your agent the new URL and ask it to keep your other settings. For an update, ask it to wait for the current review to finish, update to the latest commit on `main` and verify every repository.
+Once installed, the container runs on its own without your coding agent. Keep the Mac awake, online and running Docker. The default setup opens no inbound ports, and Git caches and reports stay on your Mac.
+
+Manage the service from the install directory with `docker compose` (for example `docker compose ps` or `docker compose logs -f menderbug`), or give your local agent a new repository URL to update the configuration.
 
 [Configuration examples](examples/) · [Updates and troubleshooting](docs/operations.md)
 
+<br clear="right">
+
 </details>
 
----
+<p align="center">
+  <img src="docs/assets/divider.svg" width="400" alt="">
+</p>
 
-[Contributing](CONTRIBUTING.md#english) · [Architecture](docs/architecture.md) · [Regression tests](docs/architecture.md#项目回归测试) · [Report a vulnerability](SECURITY.md#english) · [MIT License](LICENSE)
+<p align="center">
+  <a href="CONTRIBUTING.md#english">Contributing</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/architecture.md#项目回归测试">Regression tests</a> · <a href="SECURITY.md#english">Report a vulnerability</a> · <a href="LICENSE">MIT License</a>
+</p>

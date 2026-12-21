@@ -8,11 +8,11 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot import __main__ as cli
-from review_bot import paths, projects
-from review_bot.projects import Failure, Policy
-from review_bot.publication import feishu, notes
-from review_bot.review import worker
+from menderbug import __main__ as cli
+from menderbug import paths, projects
+from menderbug.projects import Failure, Policy
+from menderbug.publication import feishu, notes
+from menderbug.review import worker
 
 BASE, HEAD = "a" * 40, "b" * 40
 APP_ID = "cli_synthetic012345"
@@ -273,7 +273,7 @@ class FeishuDelivery(unittest.TestCase):
             summary="已完成修改",
             pr_url="https://github.com/team/demo/pull/15",
             pr_title="Fix #12",
-            branch="bot/issue-12",
+            branch="menderbug/issue-12",
             checks_status="Docker 测试通过",
             app_secret=APP_SECRET,
         )
@@ -305,7 +305,7 @@ class FeishuDelivery(unittest.TestCase):
         with (
             patch.object(feishu, "request", side_effect=OSError("offline")),
             patch.object(feishu.time, "sleep"),
-            self.assertLogs("review.feishu", level="ERROR") as logs,
+            self.assertLogs("menderbug.feishu", level="ERROR") as logs,
         ):
             self.assertIsNone(
                 feishu.notify_issue(
@@ -452,7 +452,7 @@ class FeishuDelivery(unittest.TestCase):
                 side_effect=[(project, "1", HEAD, path), StopIteration],
             ),
             patch.object(worker.jobs, "task_done"),
-            self.assertLogs("review", level="ERROR") as logs,
+            self.assertLogs("menderbug", level="ERROR") as logs,
         ):
             with self.assertRaises(StopIteration):
                 worker.worker()

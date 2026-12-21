@@ -1,11 +1,14 @@
 **
 !requirements.txt
-!bot
+!compose.yaml
+!compose.webhook.yaml
 !tests/test_*.py
 !examples/projects.toml
 !examples/github.toml
-!src/review_bot/**/*.py
-!docker/Bot.Dockerfile
+!examples/checks.toml
+!examples/env.example
+!src/menderbug/**/*.py
+!docker/Menderbug.Dockerfile
 !docker/Deps.Dockerfile
 !docker/Agent.Dockerfile
 !docker/install_codex.py

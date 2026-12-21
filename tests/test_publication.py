@@ -5,10 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot.github.publisher import GitHubPublisher
-from review_bot.gitlab import publisher as gitlab
-from review_bot.projects import Failure, Policy
-from review_bot.publication import delivery, notes
+from menderbug.github.publisher import GitHubPublisher
+from menderbug.gitlab import publisher as gitlab
+from menderbug.projects import Failure, Policy
+from menderbug.publication import delivery, notes
 
 BASE, HEAD = "a" * 40, "b" * 40
 ACCOUNT = {"id": 42}
@@ -61,6 +61,9 @@ class Publication(unittest.TestCase):
         self.assertTrue(self.publish().endswith("#issuecomment-8"))
         self.assertTrue(self.path.with_suffix(".sent.md").is_file())
         self.assertFalse(self.path.with_suffix(".pending.md").exists())
+        self.project.react_request.assert_called_once_with(
+            "1", "rocket", expected_sha=HEAD
+        )
         self.publish()
         writes = [c.args for c in self.project.api.call_args_list if len(c.args) > 1]
         self.assertEqual(writes, [("/issues/1/comments", {"body": summary}, "POST")])
