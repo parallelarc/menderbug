@@ -239,6 +239,36 @@ class Events(unittest.TestCase):
                 self.assertEqual(worker.jobs.handling(project, "1"), base == A)
                 self.assertFalse(worker.jobs.handling(project, "2"))
 
+    def test_gitlab_worker_rechecks_oversize_range_if_base_reverts_after_planning(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        path = worker.report_path(project, "1", B)
+        version = {"id": 1, "head_commit_sha": B, "base_commit_sha": A}
+        with (
+            patch.object(gitlab.GitLabProject, "versions", return_value=[version]),
+            patch.object(worker, "Snapshot") as snapshot,
+        ):
+            changes = snapshot.return_value.changes
+            changes.side_effect = Failure("static_diff_too_large")
+            with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+                worker.review(project, "1", B, path)
+            version["base_commit_sha"] = C
+            versions = worker.VersionChecks()
+            state = worker.plan(project, {"1": B}, {"1"}, set(), checkpoint={}, versions=versions)
+            self.assertEqual(state["pending"], [["1", B]])
+            version["base_commit_sha"] = A
+            worker.enqueue(project, "1", B, versions=versions)
+            self.assertTrue(worker.jobs.handling(project, "1"))
+            with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+                worker.review(*worker.jobs.get())
+            worker.jobs.task_done(project, "1")
+            changes.assert_called_once_with(A, B, preview=None)
+            version["base_commit_sha"] = C
+            with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+                worker.review(project, "1", B, path)
+            self.assertEqual(changes.call_count, 2)
+            changes.assert_called_with(C, B, preview=None)
+
     def test_gitlab_enqueue_checks_marker_again_without_repeating_version_lookup(self):
         policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
         project = gitlab.GitLabProject(policy, 7)

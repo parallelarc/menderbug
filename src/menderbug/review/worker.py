@@ -321,11 +321,15 @@ def review(project, iid, sha, path):
     version, previous, known = history(project, iid, sha, path)
     base = version["base_commit_sha"]
     start, mode = review_range(version, previous)
-    repo = Snapshot(project, base, start, sha)
     platform = project.policy.platform
     is_fork = str(iid) in project.policy.fork_approvals
     use_agent = project.policy.review_mode == "agent" and not is_fork
     marker = path.with_suffix(".oversize")
+    # The base or previous reviewed revision can change while this head waits.
+    # Check the actual range before fetching objects or generating a static diff.
+    if not use_agent and marker.is_file() and marker.read_text() == static_key(version, start):
+        raise Failure("static_diff_too_large")
+    repo = Snapshot(project, base, start, sha)
     try:
         changed, patch = repo.changes(
             start, sha, preview=AGENT_PATCH_PREVIEW_LIMIT if use_agent else None
