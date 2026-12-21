@@ -491,6 +491,7 @@ def start():
         raise Failure("listener must not have Docker socket access")
     if broker is not None and not args.check:
         threading.Thread(target=monitor, args=(broker,), daemon=True).start()
+        checks.BROKER.supervised = True
 
     if any(p.auto_review or p.auto_issues for p in policies):
         check_codex()

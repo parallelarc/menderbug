@@ -532,7 +532,9 @@ def resume_notes(project, skipped):
 
 def worker():
     while True:
+        checks.check_broker()
         project, iid, sha, path = jobs.get()
+        checks.check_broker()
         try:
             for attempt in range(1, 4):
                 retry_delay = 0

@@ -717,6 +717,17 @@ class IssueFlow(unittest.TestCase):
         q.task_done(project, "2")
         self.assertFalse(q.active or q.waiting or q.requeue)
 
+    def test_channel_hangup_halts_supervised_workers(self):
+        client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        pool = checks.BrokerPool([client])
+        pool.supervised = True
+        self.addCleanup(pool.close)
+        pool.check_channels()
+        server.close()
+        with patch.object(threading.Event, "wait", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                pool.check_channels()
+
     def test_cancel_after_image_wait_and_reuse_channel(self):
         client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
         pool = checks.BrokerPool([client])
