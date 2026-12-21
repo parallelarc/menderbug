@@ -47,6 +47,29 @@ class ReviewSummary(unittest.TestCase):
                 summary = self.summary(output, provider=provider)
                 self.assertIn(f"Docker 测试通过 · {count} 项通过", summary)
 
+    def test_unittest_skips_in_docker_section(self):
+        for provider, skipped, passed in (("github", 2, 3), ("gitlab", 5, 0)):
+            with self.subTest(provider=provider, skipped=skipped):
+                output = f"Ran 5 tests in 0.012s\n\nOK (skipped={skipped})"
+                summary = self.summary(output, provider=provider)
+                self.assertIn(f"Docker 测试通过 · {passed} 项通过 · {skipped} 项跳过", summary)
+
+    def test_unittest_unreliable_skips_keep_check_status(self):
+        run = "Ran 5 tests in 0.012s\n\n"
+        baseline = "Ran 9 tests in 0.012s\n\nOK (skipped=2)"
+        for result in (
+            "OK (skipped=6)",
+            "OK (skipped=-1)",
+            "OK (skipped=" + "9" * 5000 + ")",
+            "OK (skipped=2",
+            "OK (skipped=2, expected failures=1)",
+        ):
+            with self.subTest(result=result):
+                self.assertIn("Docker 检查通过", self.summary(run + result, baseline=baseline))
+        output = run + "OK (skipped=2)"
+        self.assertIn("Docker 检查失败", self.summary(output, status="失败", baseline=baseline))
+        self.assertIn("Docker 检查通过", self.summary(output, run + "OK"))
+
     def test_unittest_requires_complete_current_success(self):
         run = "Ran 5 tests in 0.012s"
         baseline = "Ran 9 tests in 0.012s\n\nOK"

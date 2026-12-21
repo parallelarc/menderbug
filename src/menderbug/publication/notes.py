@@ -137,13 +137,19 @@ def _test_summary(status, docker):
         )
 
     # checks.section indents all three unittest lines, including the blank one.
+    # Bound untrusted counts before integer conversion.
     if current.count("\n    Ran ") == 1:
         run = re.search(
-            r"(?m)^    Ran ([0-9]+) tests? in [0-9]+(?:\.[0-9]+)?s\n *\n    OK$",
+            r"(?m)^    Ran ([0-9]{1,19}) tests? in [0-9]+(?:\.[0-9]+)?s\n *\n"
+            r"    OK(?: \(skipped=([0-9]{1,19})\))?$",
             current,
         )
         if run:
-            return f"Docker 测试通过 · {run[1]} 项通过"
+            total, skipped = int(run[1]), int(run[2] or 0)
+            if skipped <= total:
+                return f"Docker 测试通过 · {total - skipped} 项通过" + (
+                    f" · {skipped} 项跳过" if skipped else ""
+                )
     return "Docker 检查通过"
 
 
