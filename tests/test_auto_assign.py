@@ -117,11 +117,29 @@ class AutoAssign(unittest.TestCase):
                 else:
                     p.state_file.unlink()
                 self.rows = [pull(1 + int(legacy))]
-                p.pages = lambda path, *args: self.rows if "state=open" in path else []
+                p.pages = lambda path, *args: self.rows if legacy or "state=open" in path else []
                 row = self.rows[0]
                 p.pull.side_effect = [row, dict(row, assignees=[ACCOUNT])]
                 p.scan(worker)
                 self.assertIn((p.id, str(row["number"])), worker.jobs.waiting)
+
+    def test_legacy_migrates_once_and_rejects_invalid_cutoffs(self):
+        import json
+        for legacy in (False, "123", -1, 10**20, float("nan"), 2000000000):
+            p = self.github()
+            p.state_file.write_text(json.dumps({"open": {}, "auto_assign_since": legacy}))
+            self.rows = [pull(1, created_at="2025-01-01T00:00:00Z")]
+            p.scan(worker)
+            p.api.assert_not_called()
+            snapshot = json.loads(p.state_file.read_text())
+            self.assertEqual(snapshot["auto_assign_through"], 1)
+            self.assertNotIn("auto_assign_since", snapshot)
+        self.rows = [pull(2, created_at="2025-01-01T00:00:00Z", draft=True)]
+        p.scan(worker)
+        self.rows[0]["draft"] = False
+        p.pull.side_effect = [pull(2), pull(2, assignees=[ACCOUNT])]
+        p.scan(worker)
+        p.api.assert_called_once()
 
     def test_retry_only_when_known_not_sent(self):
         p = self.project
