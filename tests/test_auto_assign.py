@@ -255,7 +255,7 @@ class AutoAssign(unittest.TestCase):
         self.assertFalse(worker.jobs.waiting)
 
     def test_gitlab_assigns_only_at_creation_using_verified_identity(self):
-        for enabled in (True, False):
+        for enabled, managed in ((True, True), (False, True), (True, False), (False, False)):
             policy = Policy("team/repo", 7, features=("review", "issues"),
                             review_mrs="all", auto_assign=enabled)
             project = gitlab.GitLabProject(policy, 7)
@@ -263,14 +263,20 @@ class AutoAssign(unittest.TestCase):
             mr = dict(iid=3, state="opened", draft=False, source_project_id=7,
                       target_project_id=7, source_branch="fix", target_branch="main",
                       sha=SHA, web_url=policy.request_url(3), assignees=[bot])
+            if not enabled and not managed:
+                mr["assignees"] = []
             with (
                 patch.object(gitlab.GitLabProject, "verify"),
                 patch.object(gitlab, "identity", return_value=(bot, "stub")),
                 patch.object(gitlab, "gitlab", return_value={"iid": 3, "author": bot}) as post,
                 patch.object(gitlab.GitLabProject, "get", return_value=mr) as get,
             ):
-                project.create_pull_request("Fix", "fix", "main", "body", expected_sha=SHA)
-                self.assertEqual(post.call_args.args[2].get("assignee_ids"), [99])
+                project.create_pull_request("Fix", "fix", "main", "body", expected_sha=SHA,
+                                            managed=managed)
+                if enabled or managed:
+                    self.assertEqual(post.call_args.args[2]["assignee_ids"], [99])
+                else:
+                    self.assertNotIn("assignee_ids", post.call_args.args[2])
                 get.assert_called_once_with("/3")
                 mr["assignees"] = []
                 project.verify_pull_request("3", "fix", SHA, "main")

@@ -1275,6 +1275,7 @@ def _deliver_commit(spec: DeliverySpec):
                 spec.default_branch,
                 spec.pr_body,
                 expected_sha=spec.commit_sha,
+                managed=bool(origin),
             )
         except (Failure, OSError) as exc:
             if origin and getattr(exc, "creation_rejected", False):

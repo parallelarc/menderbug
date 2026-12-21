@@ -471,7 +471,7 @@ class GitLabProject:
         return root
 
     def create_pull_request(
-        self, title, head_branch, base_branch, body, *, expected_sha=None
+        self, title, head_branch, base_branch, body, *, expected_sha=None, managed=False
     ):
         try:
             self.verify()
@@ -479,19 +479,18 @@ class GitLabProject:
         except (Failure, OSError) as exc:
             exc.creation_rejected = True
             raise
+        fields = {
+            "title": title,
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "description": body,
+        }
+        # Legacy deliveries have no local ownership record for follow-up.
+        assign = managed or self.policy.auto_assign
+        if assign:
+            fields["assignee_ids"] = [account["id"]]
         try:
-            res = gitlab(
-                f"projects/{self.id}/merge_requests",
-                token,
-                {
-                    "title": title,
-                    "source_branch": head_branch,
-                    "target_branch": base_branch,
-                    "description": body,
-                    "assignee_ids": [account["id"]],
-                },
-                "POST",
-            )
+            res = gitlab(f"projects/{self.id}/merge_requests", token, fields, "POST")
         except (Failure, OSError) as exc:
             # Only explicit rejections here. A later read-back failure cannot
             # tell us whether creation succeeded.
@@ -503,7 +502,7 @@ class GitLabProject:
         number = str(res["iid"])
         return self.verify_pull_request(
             number, head_branch, expected_sha, base_branch,
-            expected_assignee=account,
+            expected_assignee=account if assign else None,
         )
 
     def get(self, endpoint):

@@ -289,12 +289,12 @@ class Turn:
         if not p.is_assigned(row, bot=self.bot):
             if c["phase"] == "assign" and p.policy.provider == "github":
                 self.transition("assigning")
-                row, _ = self.live()
-                if row_assignees(row) and not p.is_assigned(row, bot=self.bot):
-                    self.pause("变更请求已有其他指派，请人工确认并指派机器人。", assignment=True)
-                    return
+                def still_unassigned():
+                    current, _ = self.live()
+                    return not row_assignees(current)
+
                 try:
-                    p.assign_request(self.number, self.bot)
+                    p.assign_request(self.number, self.bot, guard=still_unassigned)
                 except ERRORS:
                     # The server may have accepted the write even if the response was lost.
                     pass

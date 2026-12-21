@@ -441,7 +441,7 @@ class GitHubProject:
     def conflicted(self, row):
         return row.get("mergeable") is False or row.get("mergeable_state") == "dirty"
 
-    def assign_request(self, iid, bot):
+    def assign_request(self, iid, bot, *, guard):
         # The cycle already persisted its one allowed attempt. Do not
         # override an intervening assignment removal or incomplete history.
         for event in self.pages(f"/issues/{int(iid)}/events"):
@@ -451,7 +451,9 @@ class GitHubProject:
                 account = event.get("assignee")
                 if not isinstance(account, dict) or account.get("id") in (None, bot["id"]):
                     raise Failure("assignment_removed")
-        self.api(f"/issues/{int(iid)}/assignees", {"assignees": [bot["login"]]}, "POST")
+        # Pagination can take long enough for the Issue or PR to change.
+        if guard():
+            self.api(f"/issues/{int(iid)}/assignees", {"assignees": [bot["login"]]}, "POST")
 
     def review_base(self, row):
         base, head = sha(row["base"]["sha"]), sha(row["head"]["sha"])
@@ -490,7 +492,7 @@ class GitHubProject:
         return saved["id"]
 
     def create_pull_request(
-        self, title, head_branch, base_branch, body, *, expected_sha=None
+        self, title, head_branch, base_branch, body, *, expected_sha=None, managed=False
     ):
         try:
             self.verify()

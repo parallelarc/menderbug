@@ -259,6 +259,7 @@ class IssueCycle(unittest.TestCase):
 
     def test_gitlab_first_pass_new_head_and_close(self):
         self.create("gitlab")
+        self.assertTrue(self.p.create_pull_request.call_args.kwargs["managed"])
         self.review.return_value = verdict(decision="approve")
         self.assertEqual(self.tick(), "ready")
         self.assertEqual(self.tick(queued=False), "ready")
@@ -444,6 +445,20 @@ class IssueCycle(unittest.TestCase):
         self.review.return_value = verdict(decision="approve")
         self.assertEqual(self.tick(), "ready")
         self.assertEqual(self.row["assignees"], [BOT])
+
+    def test_issue_unassignment_during_event_pagination_stops_pr_assignment(self):
+        self.create()
+
+        def events(path):
+            self.assertEqual(path, "/issues/16/events")
+            yield {"event": "labeled"}
+            self.issue["assignees"] = []
+
+        self.p.pages.side_effect = events
+        self.tick()
+        self.p.api.assert_not_called()
+        self.review.assert_not_called()
+        self.assertEqual(self.row["assignees"], [])
 
     def test_removed_assignment_before_first_check_is_not_repeated(self):
         self.create()
