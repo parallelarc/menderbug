@@ -381,6 +381,7 @@ def scan(project):
     bot = project.identity()
     bot_id = bot["id"]
     from menderbug.issues import cycle
+    from menderbug.review import worker as reviews
 
     if not project.policy.auto_review and project.policy.provider == "gitlab":
         from menderbug import sessions
@@ -455,10 +456,13 @@ def scan(project):
         rec = linked[iid]
         try:
             trigger = cycle.poll(project, iid, rec, bot, iid in seen, live.get(iid))
-            if trigger:
-                followups.append((iid, trigger))
-            else:
+            if not trigger:
                 jobs.discard(project, iid)
+                reviews.jobs.discard(project, rec["pr_number"])
+            elif not reviews.jobs.handling(project, rec["pr_number"]):
+                # Leave all development slots available while a review owns
+                # this issue's lock. A later scan rechecks any newer revision.
+                followups.append((iid, trigger))
         except (Failure, OSError, ValueError, KeyError, TypeError):
             complete_scan = False
             log.warning("ISSUE_FOLLOWUP_UNAVAILABLE project=%s #%s", project.id, iid)

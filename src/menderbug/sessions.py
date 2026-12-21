@@ -27,7 +27,7 @@ def validate(state):
         if session_io.compact(state["name"], iter(state["rows"])) != state:
             raise ValueError("unexpected_fields")
         agent.assert_no_live_credentials(json.dumps(state, ensure_ascii=False))
-    except (KeyError, ValueError, TypeError, AttributeError, StopIteration, Failure) as exc:
+    except (KeyError, ValueError, TypeError, AttributeError, StopIteration, RecursionError, Failure) as exc:
         reason = "incompatible" if str(exc) == "session_version" else "unsafe_or_corrupt"
         raise Failure("session_" + reason + "_manual_rebuild_required") from None
 
@@ -50,6 +50,8 @@ def locked(key):
         raise Failure("invalid_session_key")
     root = directory()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise Failure("unsafe_session_directory")
     with (root / (key + ".lock")).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -65,13 +67,17 @@ def turn(pid, role, iid, guard):
         if guard:
             guard()
         marker = path.with_suffix(".started")
+        if path.is_symlink() or marker.is_symlink():
+            raise Failure("session_unsafe_path_manual_rebuild_required")
         if marker.exists() and not path.exists():
             raise Failure("session_missing_manual_rebuild_required")
         try:
+            if path.exists() and (not path.is_file() or path.stat().st_size > session_io.MAX_BYTES + 4096):
+                raise ValueError
             record = json.loads(path.read_bytes()) if path.exists() else {"key": key}
             if not isinstance(record, dict) or record["key"] != key:
                 raise ValueError
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, RecursionError):
             raise Failure("session_corrupt_manual_rebuild_required") from None
         old = record.get("checkpoint")
         if old is not None:
@@ -104,11 +110,11 @@ def sweep(project):
     """Probe at most one inactive task per scan. Retain paused/open work."""
     now = time.time()
     root = directory()
-    if not root.is_dir():
+    if not root.is_dir() or root.is_symlink():
         return
     try:
         candidates = sorted((p.stat().st_mtime, p) for p in root.glob(f"{project.id}-*.json")
-                            if KEY.fullmatch(p.stem))
+                            if KEY.fullmatch(p.stem) and not p.is_symlink())
         if not candidates or candidates[0][0] > now - RETENTION:
             return
         _, path = candidates[0]

@@ -61,6 +61,11 @@ class ReviewQueue:
         with self.changed:
             self.waiting.pop((project.id, iid), None)
 
+    def handling(self, project, iid):
+        with self.changed:
+            key = (project.id, iid)
+            return key in self.running or key in self.waiting
+
     def batch(self, project, candidates, unchecked, previous):
         limit = project.policy.queue_limit
         # For a temporarily unavailable request, keep its last observed SHA

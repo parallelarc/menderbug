@@ -356,6 +356,20 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.append.call_count, 1)
         self.assertEqual(self.review.call_count, 2)
 
+    def test_scanning_during_review_keeps_development_workers_free(self):
+        self.create()
+        worker.scan(self.p)
+        project, iid, _ = worker.jobs.get()
+        worker.process(project, iid)
+        worker.jobs.task_done(project, iid)
+        project, number, head, job = review.jobs.get()
+        worker.scan(self.p)
+        self.assertFalse(worker.jobs.waiting)
+        self.row["draft"] = True
+        job.run(project, number, head)
+        self.review.assert_not_called()
+        review.jobs.task_done(project, number)
+
     def test_legacy_pushing_records_charge_exactly_one_round(self):
         from menderbug.issues import cycle
         self.create()

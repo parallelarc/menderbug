@@ -361,7 +361,7 @@ code=$?
 rm -f /var/tmp/codex-home/auth.json
 set -e
 if [ "$code" -ne 0 ] || [ ! -s /tmp/decision.json ]; then
-    tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true
+    if [ ! -f /tmp/in/checkpoint.json ]; then tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true; fi
     exit "${code:-1}"
 fi
 """ + SESSION_END + r"""
@@ -487,7 +487,7 @@ code=$?
 rm -f /var/tmp/codex-home/auth.json
 set -e
 if [ "$code" -ne 0 ] || [ ! -s /tmp/review.json ]; then
-    tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true
+    if [ ! -f /tmp/in/checkpoint.json ]; then tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true; fi
     exit "${code:-1}"
 fi
 """ + SESSION_END + r"""
