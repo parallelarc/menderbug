@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -242,7 +243,7 @@ def trusted_comments(project, comments, bot_id, *, member_cache=None):
 def merge_record(saved, recovered):
     if not saved:
         return dict(recovered) if recovered else None
-    if not recovered:
+    if not recovered or saved.get("cycle") or saved.get("origin"):
         return dict(saved)
     if recovered.get("status") == "pr_opened":
         return {**saved, **recovered}
@@ -379,7 +380,14 @@ def scan(project):
     project.verify()
     bot = project.identity()
     bot_id = bot["id"]
+    from menderbug.issues import cycle
+
     assigned = project.assigned_issues(bot)
+    linked = {
+        iid: rec for iid, rec in load_state(project)["issues"].items()
+        if rec.get("cycle") and rec.get("status") == "pr_opened"
+    }
+    followups = []
     seen = set()
     member_cache = {}
     snapshots = {}
@@ -389,6 +397,8 @@ def scan(project):
         if not is_open_and_assigned(project, issue, bot_id):
             continue
         seen.add(iid)
+        if iid in linked:
+            continue
         try:
             comments = project.issue_comments(iid)
             recovered = recover_from_comments(project, iid, comments, bot_id)
@@ -430,9 +440,20 @@ def scan(project):
             continue
         snapshots[iid] = (issue, conv_fp, legacy_fp, trusted_author, recovered, replies)
 
+    for iid, rec in linked.items():
+        try:
+            trigger = cycle.poll(project, iid, rec, bot, iid in seen)
+            if trigger:
+                followups.append((iid, trigger))
+            else:
+                jobs.discard(project, iid)
+        except (Failure, OSError, ValueError, KeyError, TypeError):
+            complete_scan = False
+            log.warning("ISSUE_FOLLOWUP_UNAVAILABLE project=%s #%s", project.id, iid)
+
     def _merge(state):
         records = state["issues"]
-        candidates = []
+        candidates = list(followups)
         ack_targets = []
         now = time.time()
         for iid, (
@@ -952,6 +973,15 @@ def _finish_pending_comment(project, iid, bot_id, rec):
     """Verify the PR still matches the tested commit and post only the missing completion comment."""
     comments = project.issue_comments(iid)
     recovered = recover_from_comments(project, iid, comments, bot_id)
+    if rec.get("cycle"):
+        if rec["cycle"]["bot_id"] != bot_id:
+            raise Failure("bot_identity_changed")
+        recovered = next((
+            {"status": "pr_opened", "last_comment_id": str(note["id"])}
+            for note in comments
+            if project.policy.author_id(note) == bot_id
+            and comment_body(note).strip() == rec["done_body"].strip()
+        ), None)
     if recovered and recovered.get("status") == "pr_opened":
         updated = {**rec, **recovered, "failures": 0}
         for stale_key in ("done_body", "paused", "retry_after", "retry_conv_fingerprint"):
@@ -994,6 +1024,8 @@ def _finish_pending_comment(project, iid, bot_id, rec):
         "files": rec.get("files", []),
         "failures": 0,
     }
+    if rec.get("cycle"):
+        final["cycle"] = rec["cycle"]
     _save_issue_record(project, iid, final)
     try:
         live_after = project.issue(iid)
@@ -1136,6 +1168,10 @@ def _deliver_commit(spec: DeliverySpec):
     iid = turn.iid
     bot_id = turn.bot_id
     host_prefix = f"https://{project.policy.host}/"
+    saved = load_state(project)["issues"].get(iid, {})
+    origin = saved.get("origin")
+    if origin and origin["bot_id"] != bot_id:
+        raise Failure("bot_identity_changed")
     existing = _find_existing_pr(
         project, spec.branch, spec.commit_sha, spec.default_branch
     )
@@ -1159,6 +1195,15 @@ def _deliver_commit(spec: DeliverySpec):
                 turn.seen_cid,
             )
             return
+        if origin:
+            # Only recover a lost creation response for our own durable create intent.
+            row = project.pull(ex_num)
+            body = row.get("body") or row.get("description") or ""
+            if not (
+                origin.get("creating") and origin["marker"] in body
+                and project.policy.author_id(row) == bot_id
+            ):
+                raise Failure("unverified_request_creation")
         pr_num, pr_url = project.verify_pull_request(
             ex_num, spec.branch, spec.commit_sha, spec.default_branch
         )
@@ -1196,6 +1241,11 @@ def _deliver_commit(spec: DeliverySpec):
         if _reschedule_if_default_branch_changed(turn, spec.default_branch):
             return
         _verify_repo_and_bot(project, bot_id)
+        if origin:
+            if origin.get("creating"):
+                raise Failure("request_creation_unconfirmed")
+            origin["creating"] = True
+            _save_issue_record(project, iid, saved)
         pr_num, pr_url = project.create_pull_request(
             spec.pr_title,
             spec.branch,
@@ -1231,6 +1281,14 @@ def _deliver_commit(spec: DeliverySpec):
         "done_body": done_body,
         "failures": 0,
     }
+    if origin:
+        pending["cycle"] = {
+            "phase": "assign", "project": project.id, "issue": iid, "bot_id": bot_id,
+            "head": spec.commit_sha, "requirements": origin["requirements"],
+            "history": [{"role": "developer", "sha": spec.commit_sha,
+                         "summary": spec.summary, "checks": spec.checks_status}],
+            "findings": {}, "threads": {}, "round": 0, "sequence": 0,
+        }
     _save_issue_record(project, iid, pending)
     _finish_pending_comment(project, iid, bot_id, pending)
 
@@ -1305,6 +1363,13 @@ def process(project, iid, *, _attempt=None):
     iid = str(int(iid))
     folder = REPORTS / str(project.id) / f"issue-{iid}"
     with issue_lock(folder):
+        current = load_state(project)["issues"].get(iid, {})
+        if current.get("status") == "pr_opened" and current.get("cycle"):
+            from menderbug.issues import cycle
+
+            cycle.advance(project, iid, current)
+            return
+
         def _begin_attempt(state):
             cur = state["issues"].get(iid)
             if not isinstance(cur, dict):
@@ -1454,6 +1519,9 @@ def process(project, iid, *, _attempt=None):
                     return
                 _deliver_commit(_spec_from_saved_delivery(saved_turn, rec))
                 return
+            if (rec.get("origin") or {}).get("creating"):
+                # A changed head or requirement cannot authorize a second open after a lost response.
+                raise Failure("request_creation_unconfirmed")
             if not req_changed:
                 if rec.get("paused") or rec.get("retry_after", 0) > now:
                     log.info(
@@ -1775,11 +1843,14 @@ def process(project, iid, *, _attempt=None):
                     summary,
                     checks_status,
                 )
+                marker = f"<!-- menderbug-delivery:{secrets.token_hex(16)} -->"
+                pr_body = check_outbound_field(pr_body + "\n\n" + marker, project.policy.host)
                 _save_issue_record(
                     project,
                     iid,
                     {
                         "status": "delivering",
+                        "origin": {"bot_id": bot_id, "requirements": payload, "marker": marker},
                         "rounds": rounds,
                         "seen_comment_id": seen_cid,
                         "conv_fingerprint": conv_fp,

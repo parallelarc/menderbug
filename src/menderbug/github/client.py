@@ -411,6 +411,53 @@ class GitHubProject:
             raise Failure("reaction_verification_failed")
         return True
 
+    def request_source(self, row):
+        return (
+            (row["head"].get("repo") or {}).get("id"), row["head"]["ref"], row["base"]["ref"]
+        )
+
+    def conflicted(self, row):
+        return row.get("mergeable") is False or row.get("mergeable_state") == "dirty"
+
+    def assign_request(self, iid, bot):
+        self.api(f"/issues/{int(iid)}/assignees", {"assignees": [bot["login"]]}, "POST")
+
+    def review_base(self, row):
+        base, head = sha(row["base"]["sha"]), sha(row["head"]["sha"])
+        comparison = self.api(f"/compare/{base}...{head}?per_page=1")
+        return sha(comparison["merge_base_commit"]["sha"])
+
+    def request_comments(self, iid):
+        return self.issue_comments(iid)
+
+    def post_request_comment(self, iid, body, *, bot_id):
+        return self.post_issue_comment(iid, body, bot_id=bot_id)
+
+    def discuss(self, iid, bot_id, body, guard, *, root=None, finding=None):
+        path = f"/pulls/{int(iid)}/comments"
+        for note in self.pages(path):
+            if (
+                self.policy.author_id(note) == bot_id and note["body"].strip() == body
+                and note.get("in_reply_to_id") == root
+            ):
+                return note["id"]
+        if root is None:
+            data = {"commit_id": finding["sha"], "path": finding["file"], "subject_type": "file"}
+        else:
+            data = {"in_reply_to": int(root)}
+        guard()
+        created = self.api(path, {"body": body, **data}, "POST")
+        saved = self.api(f"/pulls/comments/{int(created['id'])}")
+        if (
+            self.policy.author_id(saved) != bot_id or saved["body"].strip() != body
+            or saved.get("in_reply_to_id") != root
+            or (root is None and (
+                saved.get("path") != finding["file"] or saved.get("commit_id") != finding["sha"]
+            ))
+        ):
+            raise Failure("discussion_mismatch")
+        return saved["id"]
+
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
@@ -426,6 +473,8 @@ class GitHubProject:
             },
             "POST",
         )
+        if self.policy.author_id(res) != self.identity()["id"]:
+            raise Failure("pull_request_author_mismatch")
         number = str(res["number"])
         return self.verify_pull_request(
             number, head_branch, expected_sha, base_branch

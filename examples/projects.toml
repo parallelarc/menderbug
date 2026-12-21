@@ -11,6 +11,9 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]
 # queue_limit = 10
+# With "issues", configure checks.toml for independent review before human merge.
+# issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
+# issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
 # --- Optional Feishu / Lark interactive cards (credentials in .env suffix 12345) ---

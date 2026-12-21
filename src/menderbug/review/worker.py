@@ -121,10 +121,23 @@ def read_report(path):
     return cached.read_text() if cached.is_file() else ""
 
 
+def managed_request(project, iid):
+    if not project.policy.auto_issues:
+        return False
+    from menderbug.issues.worker import load_state
+
+    return any(
+        rec.get("cycle") and rec.get("pr_number") == str(iid)
+        for rec in load_state(project)["issues"].values()
+    )
+
+
 def inspect_report(project, iid, sha, *, current=True, recovery=False):
     """Keep an unreadable report intact for retry without stopping a scan."""
     path = report_path(project, iid, sha)
     try:
+        if managed_request(project, iid):
+            return "skip"
         if recovery:
             if (
                 not project.policy.publishes(iid)
@@ -539,6 +552,8 @@ def worker():
                 with admission.EXECUTION_LOCK:
                     step = "REVIEW"
                     try:
+                        if managed_request(project, iid):
+                            break
                         # The author can switch back to draft while a job is waiting or retrying.
                         project.require_head(iid, sha)
                         review(project, iid, sha, path)

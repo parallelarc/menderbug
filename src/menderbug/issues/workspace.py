@@ -509,3 +509,22 @@ def push_branch(project, repo, commit_sha, branch):
 
 def fetch_snapshot(project, base_sha):
     return context.Snapshot(project, base_sha)
+
+
+def append_commit(project, repo, commit_sha, branch, parent):
+    """Only publish a single child of the reviewed head, with normal fast-forward checks."""
+    if not re.fullmatch(r"menderbug/issue-[1-9][0-9]*(?:-v[2-9]|-v10)?", branch):
+        raise Failure("invalid_issue_branch")
+    if repo.git("show", "-s", "--format=%P", commit_sha).strip() != parent:
+        raise Failure("unexpected_repair_parent")
+    if project.remote_branch_sha(branch) != parent:
+        raise Failure("remote_branch_changed")
+    try:
+        repo.git(
+            "push", "--quiet", remote_url(project), f"{commit_sha}:refs/heads/{branch}",
+            extra=auth_env(project),
+        )
+    except subprocess.CalledProcessError as exc:
+        raise Failure("git_push_failed") from exc
+    if project.remote_branch_sha(branch) != commit_sha:
+        raise Failure("repair_push_unconfirmed")

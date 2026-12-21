@@ -18,6 +18,14 @@ flowchart TD
     AgentBox -->|需求待确认| Clarify[回复编号澄清问题，等待成员补充]
     AgentBox -->|产出补丁| Gate[路径与凭证扫描及可选断网容器复验]
     Gate --> OpenPR[推送 menderbug/issue-N 分支，创建 PR/MR 并回复 rocket]
+    OpenPR --> Assigned[指派机器人并读回确认]
+    Assigned --> Accept[断网验证及独立只读验收]
+    Accept -->|有待处理项| Repair[开发容器逐项修复或提供反例]
+    Repair -->|验证后追加提交或一次异议| Accept
+    Accept -->|明确通过| Human[等待人工合并]
+    Human -->|新提交| Accept
+    Accept -->|冲突或无法收敛| Pause[请求人工介入]
+    Pause -->|有权限的成员确认继续| Accept
 ```
 
 ## 从哪里开始读
@@ -39,6 +47,8 @@ flowchart TD
 | 历史问题、行内定位与待发恢复 | [notes.py](../src/menderbug/publication/notes.py)、[threads.py](../src/menderbug/publication/threads.py)、[delivery.py](../src/menderbug/publication/delivery.py) |
 | 飞书 / Lark 审查与 Issue 互动卡片通知 | [feishu.py](../src/menderbug/publication/feishu.py) |
 | Issue 监听、一次性容器 Agent 与 PR/MR 交付 | [issues/](../src/menderbug/issues/) |
+
+[Issue 后续处理](../src/menderbug/issues/cycle.py)沿用有界 Issue 队列、每个 Issue 的文件锁和原子 JSON 状态。创建前保存意图，创建后记录请求编号、身份、分支、提交及脱敏需求。每次推进一轮开发或[独立验收](../src/menderbug/review/acceptance.py)。推送前保存候选提交，发布前保存待发内容，重启时核对远端分支和机器人已有回复。普通审查队列跳过这些请求。
 
 两个平台各自处理身份、字段和远端写入。修改共用的审查或 Issue 规则时，同时检查两种平台的行为。修改发布逻辑时，使用模拟接口覆盖重复事件、写入中断、提交变化和讨论状态变化。
 
