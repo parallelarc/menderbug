@@ -741,6 +741,11 @@ class IssueFlow(unittest.TestCase):
                 with self.assertRaisesRegex(Failure, "unassigned"):
                     pool.request(req, [pack.fileno()], before_send=guard)
                 execute.assert_not_called()
+                execute.return_value = {"exit": 0, "output": "\0" * 6000}
+                profiles[7]["commands"] = ["check"] * 7
+                oversized = json.loads(pool.request(req, [pack.fileno()]))
+                self.assertEqual(oversized, {"failure": "broker_response_too_large"})
+                execute.return_value = {"exit": 0}
                 self.assertEqual(json.loads(pool.request(req, [pack.fileno()]))["status"], "通过")
         finally:
             pool.close()
