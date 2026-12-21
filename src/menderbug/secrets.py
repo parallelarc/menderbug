@@ -181,7 +181,7 @@ def run_cli(argv, *, root: Path | None = None, stdin_bytes: bytes | None = None)
         return (
             "用法（仅从标准输入读取密钥，绝不在命令行参数传递明文）：\n"
             "  docker compose run --rm secret init\n"
-            "  docker compose run --rm -T secret token [--replace] github|gitlab ID < /private/token\n"
+            "  docker compose run --rm -T secret token [--replace] github|gitlab|gitlab-service ID < /private/token\n"
             "  docker compose run --rm -T secret webhook [--replace] github ID < /private/secret\n"
             "  docker compose run --rm -T secret feishu [--replace] app-id|app-secret|receive-id github|gitlab ID < /private/val"
         )
@@ -206,15 +206,17 @@ def run_cli(argv, *, root: Path | None = None, stdin_bytes: bytes | None = None)
 
     if cmd == "token":
         if len(rest) != 2:
-            raise SecretError("用法：token [--replace] github|gitlab ID")
+            raise SecretError("用法：token [--replace] github|gitlab|gitlab-service ID")
         provider, raw_id = rest
         pid = _validate_positive_id(raw_id)
         if provider == "github":
             key = f"GITHUB_TOKEN_{pid}"
         elif provider == "gitlab":
             key = f"GITLAB_BOT_TOKEN_{pid}"
+        elif provider == "gitlab-service":
+            key = f"GITLAB_SERVICE_TOKEN_{pid}"
         else:
-            raise SecretError("请选择 github 或 gitlab。")
+            raise SecretError("请选择 github、gitlab 或 gitlab-service。")
         return write_secret(
             workspace, key, raw, r"[A-Za-z0-9_.-]{16,512}", replace=replace
         )

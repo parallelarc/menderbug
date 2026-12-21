@@ -105,6 +105,7 @@ class Policy:
     feishu_receive_id_type: str | None = None
     feishu_review_mode: str = "issues"
     feishu_host: str = "open.feishu.cn"
+    gitlab_service_account_id: int | None = None
 
     def __post_init__(self):
         # Keep features and boolean capability flags strictly in sync.
@@ -274,6 +275,12 @@ class Policy:
                 ):
                     return True
             return False
+        if self.gitlab_service_account_id is not None:
+            return (
+                type(bot_id) is int
+                and bot_id == self.gitlab_service_account_id
+                and any(type(a.get("id")) is int and a["id"] == bot_id for a in assignees)
+            )
         bot_username = bot.get("username") if isinstance(bot, dict) else None
         for item in assignees:
             if isinstance(bot_id, int) and item.get("id") == bot_id:
@@ -389,6 +396,11 @@ def load(path=CONFIG):
             or type(policy.webhook) is not bool
         ):
             raise ValueError("Expected provider gitlab or github and a boolean webhook")
+        service_id = policy.gitlab_service_account_id
+        if service_id is not None and (
+            policy.provider != "gitlab" or type(service_id) is not int or service_id < 1
+        ):
+            raise ValueError("gitlab_service_account_id requires GitLab and a positive integer")
         if policy.label.casefold() in seen:
             raise ValueError(f"Duplicate project {name}")
         seen.add(policy.label.casefold())

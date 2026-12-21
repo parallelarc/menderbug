@@ -9,19 +9,23 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from menderbug.paths import DATA
-from menderbug.projects import HOST, Failure, Policy, bot_token, is_draft
+from menderbug.projects import HOST, Failure, Policy, bot_token, is_draft, secret
 
 IDENTITY_TTL = 300
 _BOT_CACHE = {}
 
 
 def gitlab(endpoint, token, payload=None, method=None):
+    return _request("/api/v4/" + endpoint, token, payload, method)
+
+
+def _request(path, token, payload=None, method=None):
     # Never follow redirects with project credentials.
     conn = http.client.HTTPSConnection(HOST, timeout=30)
     try:
         conn.request(
             method or ("GET" if payload is None else "POST"),
-            "/api/v4/" + endpoint,
+            path,
             body=None if payload is None else json.dumps(payload).encode(),
             headers={
                 "Authorization": "Bearer " + token,
@@ -38,14 +42,53 @@ def gitlab(endpoint, token, payload=None, method=None):
         conn.close()
 
 
-def identity(project):
-    token = bot_token(project.id)
-    account = gitlab("user", token)
-    if account.get("bot") is not True or not account["username"].startswith(
-        f"project_{project.id}_bot_"
+def _service_account(service_id, token):
+    # GitLab exposes the exact account type on GraphQL currentUser.
+    result = _request(
+        "/api/graphql",
+        token,
+        {"query": "query { currentUser { id username name type state } }"},
+    )
+    data = result.get("data") if isinstance(result, dict) else None
+    user = data.get("currentUser") if isinstance(data, dict) else None
+    if (
+        not isinstance(user, dict)
+        or result.get("errors")
+        or user.get("type") != "SERVICE_ACCOUNT"
+        or user.get("state") != "active"
+        or user.get("id") != f"gid://gitlab/User/{service_id}"
+        or not isinstance(user.get("username"), str)
+        or not user["username"]
     ):
-        raise Failure("bot_identity_required")
-    key = (project.id, hashlib.sha256(token.encode()).digest())
+        raise Failure("gitlab_service_account_mismatch")
+    return {**user, "id": service_id}
+
+
+def _has_access(grant, minimum):
+    return (
+        isinstance(grant, dict)
+        and type(grant.get("access_level")) is int
+        and grant["access_level"] >= minimum
+    )
+
+
+def _cache_key(project, token):
+    digest = hashlib.sha256(token.encode()).digest()
+    return project.id, project.policy.gitlab_service_account_id, digest
+
+
+def identity(project):
+    token = project.token
+    service_id = project.policy.gitlab_service_account_id
+    if service_id is not None:
+        account = _service_account(service_id, token)
+    else:
+        account = gitlab("user", token)
+        if account.get("bot") is not True or not account["username"].startswith(
+            f"project_{project.id}_bot_"
+        ):
+            raise Failure("bot_identity_required")
+    key = _cache_key(project, token)
     _BOT_CACHE[key] = (time.monotonic() + IDENTITY_TTL, account)
     return account, token
 
@@ -55,10 +98,15 @@ class GitLabProject:
     policy: Policy
     id: int
 
+    @property
+    def token(self):
+        service_id = self.policy.gitlab_service_account_id
+        if service_id is not None:
+            return secret(f"GITLAB_SERVICE_TOKEN_{service_id}")
+        return bot_token(self.id)
+
     def verify(self):
-        info = gitlab(
-            "projects/" + quote(self.policy.path, safe=""), bot_token(self.id)
-        )
+        info = gitlab("projects/" + quote(self.policy.path, safe=""), self.token)
         if info["id"] != self.id:
             raise Failure("configured project ID does not match path")
         if (
@@ -66,6 +114,15 @@ class GitLabProject:
             or type(info["id"]) is not int
         ):
             raise Failure("unexpected project identity")
+        if self.policy.gitlab_service_account_id is not None:
+            self.bot_account()
+            minimum = 30 if self.policy.auto_issues else 20
+            permissions = info.get("permissions")
+            if not isinstance(permissions, dict) or not any(
+                _has_access(permissions.get(role), minimum)
+                for role in ("project_access", "group_access")
+            ):
+                raise Failure("gitlab_service_account_access")
         return self
 
     @property
@@ -84,19 +141,14 @@ class GitLabProject:
         self.get("?state=opened&per_page=1")
         identity(self)
         if self.policy.auto_issues:
-            gitlab(f"projects/{self.id}/issues?state=opened&per_page=1", bot_token(self.id))
+            gitlab(f"projects/{self.id}/issues?state=opened&per_page=1", self.token)
 
     def identity(self):
         account, _ = identity(self)
         return account
 
     def bot_account(self):
-        try:
-            token = bot_token(self.id)
-        except Failure:
-            account, _ = identity(self)
-            return account
-        key = (self.id, hashlib.sha256(token.encode()).digest())
+        key = _cache_key(self, self.token)
         cached = _BOT_CACHE.get(key)
         if cached is not None and time.monotonic() < cached[0]:
             return cached[1]
@@ -108,13 +160,13 @@ class GitLabProject:
         return self.policy.is_assigned(row, bot=resolved)
 
     def default_branch(self):
-        info = gitlab(f"projects/{self.id}", bot_token(self.id))
+        info = gitlab(f"projects/{self.id}", self.token)
         branch = info.get("default_branch")
         if not isinstance(branch, str) or not branch:
             raise Failure("gitlab_default_branch_missing")
         ref = gitlab(
             f"projects/{self.id}/repository/branches/{quote(branch, safe='')}",
-            bot_token(self.id),
+            self.token,
         )
         head = (ref.get("commit") or {}).get("id", "")
         if not isinstance(head, str) or len(head) != 40:
@@ -126,7 +178,7 @@ class GitLabProject:
         try:
             blob = gitlab(
                 f"projects/{self.id}/repository/files/uv.lock?ref={head}",
-                bot_token(self.id),
+                self.token,
             )
         except Failure as exc:
             if str(exc) == "gitlab_http_404":
@@ -139,7 +191,7 @@ class GitLabProject:
         try:
             ref = gitlab(
                 f"projects/{self.id}/repository/branches/{quote(branch, safe='')}",
-                bot_token(self.id),
+                self.token,
             )
             head = (ref.get("commit") or {}).get("id", "")
             return head if isinstance(head, str) and len(head) == 40 else None
@@ -175,7 +227,7 @@ class GitLabProject:
         self, branch, *, expected_sha=None, target_branch=None, open_only=False
     ):
         state = "opened" if open_only else "all"
-        token = bot_token(self.id)
+        token = self.token
         page = 1
         while True:
             rows = gitlab(
@@ -205,7 +257,7 @@ class GitLabProject:
 
     def assigned_issues(self, bot):
         bot_id = int(bot["id"])
-        token = bot_token(self.id)
+        token = self.token
         result = []
         page = 1
         while True:
@@ -226,13 +278,13 @@ class GitLabProject:
             page += 1
 
     def issue(self, iid):
-        row = gitlab(f"projects/{self.id}/issues/{int(iid)}", bot_token(self.id))
+        row = gitlab(f"projects/{self.id}/issues/{int(iid)}", self.token)
         if row.get("iid") != int(iid):
             raise Failure("gitlab_issue_mismatch")
         return row
 
     def issue_comments(self, iid):
-        token = bot_token(self.id)
+        token = self.token
         result = []
         page = 1
         while True:
@@ -260,23 +312,19 @@ class GitLabProject:
             return False
         try:
             member = gitlab(
-                f"projects/{self.id}/members/all/{uid}", bot_token(self.id)
+                f"projects/{self.id}/members/all/{uid}", self.token
             )
         except Failure as exc:
             if str(exc) == "gitlab_http_404":
                 return False
             raise
-        return (
-            isinstance(member, dict)
-            and isinstance(member.get("access_level"), int)
-            and member["access_level"] >= 20
-        )
+        return _has_access(member, 20)
 
     def post_issue_comment(self, iid, body, *, bot_id=None):
         self.verify()
-        if bot_id is not None and self.identity()["id"] != bot_id:
+        account, token = identity(self)
+        if bot_id is not None and account["id"] != bot_id:
             raise Failure("bot_identity_changed")
-        token = bot_token(self.id)
         res = gitlab(
             f"projects/{self.id}/issues/{int(iid)}/notes",
             token,
@@ -296,7 +344,11 @@ class GitLabProject:
         return cid, ""
 
     def react_issue(self, iid, emoji="eyes", *, comment_id=None):
-        token = bot_token(self.id)
+        if self.policy.gitlab_service_account_id is not None:
+            self.verify()
+            _, token = identity(self)
+        else:
+            token = self.token
         path = (
             f"projects/{self.id}/issues/{int(iid)}/notes/{int(comment_id)}/award_emoji"
             if comment_id is not None
@@ -346,10 +398,10 @@ class GitLabProject:
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
         self.verify()
-        self.identity()
+        _, token = identity(self)
         res = gitlab(
             f"projects/{self.id}/merge_requests",
-            bot_token(self.id),
+            token,
             {
                 "title": title,
                 "source_branch": head_branch,
@@ -364,9 +416,7 @@ class GitLabProject:
         )
 
     def get(self, endpoint):
-        return gitlab(
-            f"projects/{self.id}/merge_requests{endpoint}", bot_token(self.id)
-        )
+        return gitlab(f"projects/{self.id}/merge_requests{endpoint}", self.token)
 
     def pages(self, endpoint):
         sep = "&" if "?" in endpoint else "?"

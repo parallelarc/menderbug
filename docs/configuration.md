@@ -11,9 +11,13 @@
 
 ## GitLab
 
+在 `.env` 设置 `GITLAB_HOST` 为主机名，不含协议、端口或路径。各项目可独立选择以下两种身份。
+
+### 项目机器人（默认）
+
 在项目中创建具有 Reporter 角色和 `api` 范围的项目访问令牌（若同时开启 `"issues"`，角色需为 Developer 并勾选 `api` 与 `write_repository`）。每个项目使用自己的令牌，仅在目标实例允许时才能编辑、解决和重新打开讨论。
 
-在 `.env` 设置 `GITLAB_HOST` 为主机名，不含协议、端口或路径，并通过断网 `secret` 服务导入令牌（后缀替换为实际数字项目编号）：
+通过断网 `secret` 服务导入令牌（后缀替换为实际数字项目编号）：
 
 ```sh
 docker compose run --rm -T secret token gitlab 12345 < /private/path/gitlab-token
@@ -27,6 +31,36 @@ path = "example-group/example-project"
 project_id = 12345
 features = ["review"] # 可选: "review", "issues", "feishu"
 ```
+
+### 多个项目共用服务账号
+
+1. 请管理员或获授权的群组 Owner 创建 [GitLab 群组或实例服务账号](https://docs.gitlab.com/user/profile/service_accounts/)。仅将账号邀请到指定项目，审查需要 Reporter，处理 Issue 需要 Developer。为账号签发带 `api` 的个人访问令牌，处理 Issue 时另加 `write_repository`。
+2. 在各项目的 `[[projects]]` 表中添加相同的 `gitlab_service_account_id`，填服务账号的数字用户 ID。各项目仍使用自己的 `project_id`、功能和发布范围。
+3. 通过断网容器按用户 ID 导入一次令牌。更换时参见[令牌轮换](operations.md#更新服务)。
+
+```toml
+[[projects]]
+path = "example-group/repo-a"
+project_id = 12345
+gitlab_service_account_id = 24680
+features = ["review"]
+
+[[projects]]
+path = "example-group/repo-b"
+project_id = 12346
+gitlab_service_account_id = 24680
+features = ["review"]
+```
+
+```sh
+docker compose run --rm -T secret token gitlab-service 24680 < /private/path/service-token
+```
+
+配置后只读取 `GITLAB_SERVICE_TOKEN_24680`，不会回退到项目令牌。GitLab GraphQL 必须能返回 `currentUser.type = SERVICE_ACCOUNT`、活跃状态及匹配的用户 ID。普通用户、项目机器人和群组访问令牌机器人均无法通过此校验。共享令牌的权限覆盖该账号可访问的项目，请限制成员范围。
+
+迁移时先等待在途任务完成，再预检并重建服务。核对每个项目输出的指派用户名，按需将未完成的 MR 和 Issue 重新指派给新账号。已有评论归原账号所有，切换身份不会迁移指派或取得旧评论的编辑权。确认所有项目都已就绪后再撤销旧令牌。
+
+### 事件订阅
 
 服务通过出站 WebSocket 订阅流水线、差异和备注事件，并每 20 秒同步一次。无需修改仓库 CI 或开放公网入口。
 

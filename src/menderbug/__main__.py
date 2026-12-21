@@ -221,6 +221,11 @@ def check_projects(policies, profiles):
                 hint = f"核对项目路径、编号、GITHUB_TOKEN_{policy.project_id} 和 github_bot_login"
                 if policy.webhook:
                     hint += f"，以及 GITHUB_WEBHOOK_SECRET_{policy.project_id}"
+            elif policy.gitlab_service_account_id is not None:
+                hint = (
+                    "核对 GITLAB_HOST、项目路径、编号、成员角色、gitlab_service_account_id "
+                    f"和 GITLAB_SERVICE_TOKEN_{policy.gitlab_service_account_id}"
+                )
             else:
                 hint = f"核对 GITLAB_HOST、项目路径、编号和项目令牌 GITLAB_BOT_TOKEN_{policy.project_id}"
             print(f"{policy.label} 检查失败 ({reason})，请{hint}。", file=sys.stderr)

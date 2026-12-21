@@ -9,15 +9,13 @@ import subprocess
 from pathlib import PurePosixPath
 
 from menderbug.paths import DATA
-from menderbug.projects import Failure, bot_token
+from menderbug.projects import Failure
 
 
 def git_auth_env(project):
     host = project.policy.host
-    if project.policy.provider == "github":
-        username, token = "x-access-token", project.token
-    else:
-        username, token = "oauth2", bot_token(project.id)
+    username = "x-access-token" if project.policy.provider == "github" else "oauth2"
+    token = project.token
     extra = {
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "http.followRedirects",

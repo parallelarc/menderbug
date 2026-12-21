@@ -33,6 +33,7 @@ docker compose run --rm --build preflight && \
 ```sh
 docker compose run --rm -T secret token --replace github 67890 < /private/path/new-github-token
 docker compose run --rm -T secret token --replace gitlab 12345 < /private/path/new-gitlab-token
+docker compose run --rm -T secret token --replace gitlab-service 24680 < /private/path/new-service-token
 docker compose run --rm -T secret webhook --replace github 67890 < /private/path/new-webhook-secret
 docker compose run --rm -T secret feishu --replace app-secret github 67890 < /private/path/new-feishu-secret
 ```
@@ -48,6 +49,7 @@ docker compose logs --tail=50 menderbug
 - 按[验收步骤](../INSTALL.md#验收)确认 `menderbug` 容器处于 `healthy` 状态并逐个核对仓库。排错时只提取相关状态和错误类型，避免把完整日志或凭证送入聊天。
 - `preflight`（`--check`）检查配置文件权限、仓库身份和请求读取。开启 `"review"` 或 `"issues"` 时还会校验内置技能与本地 Codex 登录状态；开启 `"issues"` 时会额外拉起一次性断网自检容器核验 Codex 运行时（`codex`、`codex-code-mode-host`、`rg`）与目录权限；配置了 `use_uv_lock = true` 的仓库若默认分支 `uv.lock` 缺少对应依赖镜像会输出提示命令。预检不会启动常驻监听、调用模型、执行目标仓库测试或发布评论。
 - 如果构建技能失败，检查 Docker 构建环境能否访问 `raw.githubusercontent.com`，不要跳过摘要校验。若登录文件缺失或不可读，确认 `CODEX_AUTH_FILE` 指向有效的登录文件（默认 `~/.codex/auth.json`）。模型代理通过 `CODEX_HTTPS_PROXY` 配置。
+- 共享服务账号的令牌按用户 ID 轮换一次，所有引用该账号的项目会一起切换。遇到 `gitlab_service_account_mismatch` 时，核对 GitLab GraphQL 的 `currentUser.type`、账号状态和 `gitlab_service_account_id`。遇到 `gitlab_service_account_access` 时，检查该账号在报错项目中的角色。
 - 若仓库检查失败，核对项目路径、数字编号、`github_bot_login`、`GITLAB_HOST`、令牌变量后缀和账号权限。确认 `.env`、`projects.toml` 与 `checks.toml` 归当前用户独占且无符号链接或硬链接，必要时执行 `chmod 600 .env projects.toml checks.toml`。
 - 指派后若未开始工作，确认已将该开放、非草稿请求指派（Assign）给预检输出显示的机器人账号，并检查 `logs/events.log` 中是否有 `DRAFT_SKIPPED`、`UNASSIGNED_SKIPPED` 或 `SOURCE_SKIPPED`。
 - `publication_busy` 表示等待同一请求的发布锁超过 180 秒。异常退出可能留下 `.publishing`。停止服务，确认无发布任务后，仅用 `rmdir` 移除该请求目录下的空锁目录，再重启并核对评论。
