@@ -46,6 +46,8 @@ The first review checks the full diff from the merge base, and follow-up pushes 
 >
 > **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new check returns `None` before division.
 
+Each review refreshes reviewer feedback, developer replies and discussions from explicitly linked issues in the same repository. Codex checks these claims against the current code and tests, cites discussions that affect its findings and avoids repeating existing feedback. Comments alone do not trigger a review.
+
 Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and write a **local Markdown report** by default. For **fully trusted repositories (such as projects you built from scratch)**, you can optionally set [`review_mode = "agent"`](docs/configuration.md#自动审查与发布) so Codex explores callers, history, and targeted tests inside a disposable container without repository tokens (note that temporary Codex API credentials and outbound network access are present during the run). With [publishing enabled](docs/configuration.md#自动审查与发布), Menderbug maintains one summary per PR or MR, records verified fixes in the original inline threads, and resolves discussions when permitted.
 
 <br clear="right">
@@ -90,7 +92,7 @@ Never ask for secrets in chat.
 Verify each repo and show the bot account and report paths.
 ```
 
-**What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
+**What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings, selected discussion excerpts and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
 
 **Where’s my first report?** The first sync records a baseline. Assign an open non-draft PR or MR from the same repository to the bot account (you can use [`docs/assets/menderbug-avatar.png`](docs/assets/menderbug-avatar.png) as your bot or Feishu app avatar): Menderbug reacts with `👀` when queued, then writes the report under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
 

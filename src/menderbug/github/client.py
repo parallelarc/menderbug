@@ -38,6 +38,15 @@ def sha(value):
     return value
 
 
+class Page(list):
+    """Only carry a page number. Never follow a response-provided URL."""
+
+    def __init__(self, rows, links):
+        super().__init__(rows)
+        match = re.search(r'<[^>]*[?&]page=(\d+)(?:&[^>]*)?>;\s*rel="last"', links)
+        self.last = int(match[1]) if match else None
+
+
 def request(token, path, payload=None, method=None, cache=None):
     quota = hashlib.sha256(token.encode()).digest()
     if BACKOFF.get(quota, 0) > time.time():
@@ -95,6 +104,8 @@ def request(token, path, payload=None, method=None, cache=None):
         if not 200 <= res.status < 300:
             raise Failure(f"github_http_{res.status}")
         data = json.load(res)
+        if isinstance(data, list) and isinstance(links := res.getheader("Link"), str):
+            data = Page(data, links)
         if cache is not None and res.getheader("ETag"):
             if path in cache:
                 cache.pop(path, None)
@@ -449,7 +460,9 @@ class GitHubProject:
         return pr
 
     def require_head(self, iid, head):
-        self.policy.require_head(iid, head, self.pull(iid), bot=self.bot_account())
+        row = self.pull(iid)
+        self.policy.require_head(iid, head, row, bot=self.bot_account())
+        return row
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.

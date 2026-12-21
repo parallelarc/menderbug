@@ -193,12 +193,17 @@ def assert_no_live_credentials(
 
 def redact_sensitive(text, *, auth_bytes=None, proxy=""):
     """Strip credential patterns, live secrets, and host home paths before logging or model input."""
+    return redact_known(text, collect_live_secrets(auth_bytes=auth_bytes, proxy=proxy))
+
+
+def redact_known(text, secrets):
+    """Reuse one snapshot of live secrets when cleaning many fields."""
     if not isinstance(text, str):
         return ""
     cleaned = _redact_pem_blocks(text)
     for pat in SENSITIVE_PATTERNS:
         cleaned = pat.sub("[REDACTED]", cleaned)
-    for secret_val in collect_live_secrets(auth_bytes=auth_bytes, proxy=proxy):
+    for secret_val in secrets:
         if secret_val in cleaned:
             cleaned = cleaned.replace(secret_val, "[REDACTED]")
     return cleaned
@@ -952,7 +957,15 @@ def validate_review_result(parsed, *, auth_bytes=None, proxy=""):
                 "detail": clean_detail,
             }
         )
-    return {"issues": cleaned_issues, "limits": limits}
+    refs = parsed.get("open_discussion_refs", [])
+    if not isinstance(refs, list):
+        raise Failure("invalid_review_agent_output")
+    refs = [
+        ref for ref in refs
+        if isinstance(ref, str)
+        and re.fullmatch(r"(?:review|reviewer|inline|note|comment|issue)-[1-9][0-9]{0,19}", ref)
+    ]
+    return {"issues": cleaned_issues, "limits": limits, "open_discussion_refs": refs}
 
 
 def build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, out_file):

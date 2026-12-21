@@ -134,9 +134,9 @@ class GitLabProject:
         return self.pages(f"/{iid}/versions")
 
     def require_head(self, iid, head):
-        self.policy.require_head(
-            iid, head, self.get(f"/{iid}"), bot=self.bot_account()
-        )
+        row = self.get(f"/{iid}")
+        self.policy.require_head(iid, head, row, bot=self.bot_account())
+        return row
 
     def check(self):
         self.get("?state=opened&per_page=1")
@@ -428,11 +428,15 @@ class GitLabProject:
     def get(self, endpoint):
         return gitlab(f"projects/{self.id}/merge_requests{endpoint}", self.token)
 
-    def pages(self, endpoint):
+    def pages(self, endpoint, *, issue=None):
         sep = "&" if "?" in endpoint else "?"
         page = 1
         while True:
-            rows = self.get(f"{endpoint}{sep}per_page=100&page={page}")
+            path = f"{endpoint}{sep}per_page=100&page={page}"
+            if issue is None:
+                rows = self.get(path)
+            else:
+                rows = gitlab(f"projects/{self.id}/issues/{int(issue)}{path}", self.token)
             if not isinstance(rows, list):
                 raise Failure("unexpected GitLab response")
             yield from rows
