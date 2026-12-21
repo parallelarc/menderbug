@@ -29,25 +29,33 @@ ACK_EMOJI = "eyes"
 jobs = admission.ReviewQueue()
 
 
-def history(project, iid, sha, path):
-    versions = sorted(
-        project.versions(iid, sha), key=lambda v: int(v["id"]), reverse=True
-    )
+def comparison_versions(project, iid, sha, path):
+    versions = list(project.versions(iid, sha))
+    for row in versions:
+        if (not isinstance(row, dict)
+                or not re.fullmatch(r"[0-9]+", str(row.get("id")))
+                or not isinstance(row.get("head_commit_sha"), str)
+                or not re.fullmatch(r"[a-f0-9]{40}", row["head_commit_sha"])):
+            raise ReviewError("invalid_review_version")
+    versions.sort(key=lambda v: int(v["id"]), reverse=True)
     current = next((v for v in versions if v["head_commit_sha"] == sha), None)
-    if not current or not current.get("base_commit_sha"):
+    if not current or not re.fullmatch(r"[a-f0-9]{40}", str(current.get("base_commit_sha"))):
         raise ReviewError("version_not_ready")
     earlier = []
     for v in versions:
         old = v["head_commit_sha"]
-        if (
-            int(v["id"]) >= int(current["id"])
-            or old == sha
-            or not re.fullmatch("[a-f0-9]{40}", old)
-        ):
+        if int(v["id"]) >= int(current["id"]) or old == sha:
             continue
         report = preferred(path.parent / f"{old}.md")
         if report.is_file() and report.stat().st_size:
+            if not re.fullmatch(r"[a-f0-9]{40}", str(v.get("base_commit_sha"))):
+                raise ReviewError("version_not_ready")
             earlier.append((v, report))
+    return current, earlier
+
+
+def history(project, iid, sha, path):
+    current, earlier = comparison_versions(project, iid, sha, path)
     issues = {}
     for version, current_report in reversed(earlier):
         # Rechecking the same SHA cannot prove that older findings were fixed.
@@ -121,7 +129,7 @@ def read_report(path):
     return cached.read_text() if cached.is_file() else ""
 
 
-def managed_request(project, iid):
+def managed_request(project, iid, sha=None):
     if not project.policy.auto_issues:
         return False
     from menderbug.issues.worker import load_state
@@ -131,7 +139,7 @@ def managed_request(project, iid):
         if rec.get("cycle") and rec.get("pr_number") == str(iid):
             return True
         origin = rec.get("origin") or {}
-        if not origin.get("creating"):
+        if not origin.get("creating") or (sha is not None and rec.get("commit_sha") != sha):
             continue
         if row is None:
             row = project.pull(iid)
@@ -150,7 +158,7 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False):
     """Keep an unreadable report intact for retry without stopping a scan."""
     path = report_path(project, iid, sha)
     try:
-        if managed_request(project, iid):
+        if managed_request(project, iid, sha):
             return "skip"
         if recovery:
             if (
@@ -159,19 +167,22 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False):
                 or path.with_suffix(".sent.md").is_file()
             ):
                 return "skip"
-        elif not needs_work(project, iid, sha, current=current):
-            return "skip"
+        else:
+            status = work_status(project, iid, sha, current=current)
+            if status != "ready":
+                return status
         read_report(path)
         return "ready"
-    except (OSError, UnicodeError) as exc:
-        log.error(
-            "REPORT_UNREADABLE project=%s mr=%s sha=%s reason=%s",
+    except (Failure, ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
+            OverflowError, RecursionError) as exc:
+        log.warning(
+            "REVIEW_INSPECTION_DEFERRED project=%s mr=%s sha=%s reason=%s",
             project.id,
             iid,
             sha,
             type(exc).__name__,
         )
-        return "unreadable"
+        return "deferred"
 
 
 def _redact_verification_run(run):
@@ -476,7 +487,11 @@ def acknowledge_review(project, iid, sha):
 
 
 def needs_work(project, iid, sha, *, current=True):
-    """Retain scan retries until the report and any note are durable."""
+    return work_status(project, iid, sha, current=current) == "ready"
+
+
+def work_status(project, iid, sha, *, current):
+    """Keep blocked comparisons in the scan checkpoint without taking queue slots."""
     path = report_path(project, iid, sha)
     policy = project.policy
     if (
@@ -485,27 +500,25 @@ def needs_work(project, iid, sha, *, current=True):
         and path.with_suffix(".feishu.deferred").is_file()
         and not path.with_suffix(".feishu.json").is_file()
     ):
-        return True
+        return "ready"
     if path.with_suffix(".sent.md").is_file():
-        return False
+        return "skip"
     marker = path.with_suffix(".oversize")
     if marker.is_file() and (
         policy.review_mode != "agent" or str(iid) in policy.fork_approvals
     ):
-        try:
-            version, previous, _ = history(project, iid, sha, path)
-        except (ReviewError, Failure):
-            return False  # The next scan rechecks the comparison.
-        start, _ = review_range(version, previous)
+        version, earlier = comparison_versions(project, iid, sha, path)
+        start, _ = review_range(version, earlier[0][0] if earlier else None)
         if marker.read_text() == static_key(version, start):
-            return False
+            return "deferred"
     if not preferred(path).is_file():
-        return True
+        return "ready"
     if policy.provider != "github" or not current:
-        return False
-    return (
+        return "skip"
+    publish = (
         policy.publish == "queue" or policy.publishes(iid)
     ) and not path.with_suffix(".pending.md").is_file()
+    return "ready" if publish else "skip"
 
 
 def recheck_missing(project, pending, observed, skipped, after):
@@ -560,15 +573,15 @@ def plan(project, pending, observed, skipped, *, checkpoint):
     )
     for iid in skipped:
         jobs.discard(project, iid, ordinary_only=True)
-    candidates, unreadable = [], {}
+    candidates, blocked = [], {}
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
         status = inspect_report(project, iid, sha, current=iid in observed)
-        if status in ("skip", "unreadable"):
+        if status != "ready":
             jobs.discard(project, iid, ordinary_only=True)
-            if status == "unreadable":
-                unreadable[iid] = sha
+            if status == "deferred":
+                blocked[iid] = sha
             continue
         candidates.append([iid, sha])
     waiting, deferred = jobs.batch(
@@ -579,7 +592,7 @@ def plan(project, pending, observed, skipped, *, checkpoint):
         skipped.update(unchecked)
         state["recheck_after"] = after
         deferred.update(unchecked)
-    deferred.update(unreadable)
+    deferred.update(blocked)
     if deferred:
         state["deferred"] = deferred
     return state
@@ -596,7 +609,7 @@ def enqueue(project, iid, sha, *, recovery=False):
         return
     path = report_path(project, iid, sha)
     status = inspect_report(project, iid, sha, recovery=recovery)
-    if status in ("unreadable", "skip"):
+    if status != "ready":
         if not recovery:
             jobs.discard(project, iid, ordinary_only=True)
         return
@@ -631,12 +644,12 @@ def worker():
                 retry_delay = 0
                 step = "REVIEW"
                 try:
-                    if managed_request(project, iid):
+                    if managed_request(project, iid, sha):
                         break
                     # The author can switch back to draft while a job is waiting or retrying.
                     project.require_head(iid, sha)
                     review(project, iid, sha, path)
-                    if managed_request(project, iid):
+                    if managed_request(project, iid, sha):
                         break
                     comment_url = None
                     can_notify = True

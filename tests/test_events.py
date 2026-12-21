@@ -9,6 +9,7 @@ from menderbug import paths
 from menderbug.github import client as github
 from menderbug.gitlab import client as gitlab
 from menderbug.gitlab import listener
+from menderbug.issues import worker as issues
 from menderbug.projects import Failure, Policy
 from menderbug.review import worker
 from menderbug.review.admission import ReviewQueue
@@ -101,6 +102,66 @@ class Events(unittest.TestCase):
                     self.assertEqual(
                         self.scan(provider, [request(provider, sha)]), [("1", sha)]
                     )
+
+    def test_broken_version_data_does_not_block_other_requests(self):
+        for provider, client in (("github", github.GitHubProject), ("gitlab", gitlab.GitLabProject)):
+            with self.subTest(provider=provider), patch.object(worker, "jobs", ReviewQueue()):
+                self.scan(provider, [])
+                rows = [request(provider, B)]
+                self.assertEqual(self.scan(provider, rows), [("1", B)])
+                project, iid, sha, path = worker.jobs.get()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.with_suffix(".oversize").write_text(f"{A} {A} 8388608")
+                worker.jobs.task_done(project, iid)
+                rows.append(request(provider, C, number=2))
+                with patch.object(client, "versions") as versions:
+                    for invalid in ([{}], [None], ValueError("invalid JSON")):
+                        if isinstance(invalid, Exception):
+                            versions.side_effect = invalid
+                        else:
+                            versions.return_value = invalid
+                        self.assertEqual(self.scan(provider, rows), [("2", C)])
+                    versions.side_effect = None
+                    versions.return_value = [{"id": 1, "head_commit_sha": B, "base_commit_sha": C}]
+                    self.assertCountEqual(self.scan(provider, rows), [("1", B), ("2", C)])
+
+    def test_unconfirmed_delivery_lookup_failure_only_defers_matching_head(self):
+        with (
+            patch.object(issues, "DATA", paths.DATA),
+            patch.object(issues, "scan") as scan_issues,
+            patch.object(github.GitHubProject, "pull", side_effect=Failure("github_http_404")) as pull,
+        ):
+            self.scan("github", [], auto_issues=True)
+            policy = Policy("team/demo", 7, provider="github", auto_issues=True)
+            project = Mock(id=policy.key, policy=policy)
+            def lost_response(state):
+                state["issues"]["15"] = {"origin": {"creating": True, "bot_id": 42},
+                                         "commit_sha": B}
+            issues.update_state(project, lost_response)
+            rows = [request("github", B), request("github", C, number=2)]
+            scan_issues.reset_mock()
+            self.assertEqual(self.scan("github", rows, auto_issues=True), [("2", C)])
+            scan_issues.assert_called_once()
+            pull.assert_called_once_with("1")
+            issues.update_state(project, lambda state: state["issues"].clear())
+            self.assertCountEqual(self.scan("github", rows, auto_issues=True), [("1", B), ("2", C)])
+
+    def test_oversize_request_survives_repeated_scans_and_restart(self):
+        self.scan("github", [])
+        rows = [request("github", B)]
+        self.assertEqual(self.scan("github", rows), [("1", B)])
+        project, iid, sha, path = worker.jobs.get()
+        versions = [{"id": 1, "head_commit_sha": B, "base_commit_sha": A}]
+        with patch.object(github.GitHubProject, "versions", return_value=versions):
+            with patch.object(worker, "Snapshot") as repo:
+                repo.return_value.changes.side_effect = Failure("static_diff_too_large")
+                with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+                    worker.review(project, iid, sha, path)
+            worker.jobs.task_done(project, iid)
+            for _ in range(2):
+                self.assertEqual(self.scan("github", rows), [])
+            with patch.object(worker, "jobs", ReviewQueue()):
+                self.assertEqual(self.scan("github", rows, review_mode="agent"), [("1", B)])
 
     def test_unassigned_requests_are_ignored_until_assigned_and_immediately_react_eyes(self):
         for provider in PROVIDERS:
