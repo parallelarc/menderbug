@@ -53,7 +53,8 @@ class AutoAssign(unittest.TestCase):
         project.bot_account = Mock(return_value=ACCOUNT)
         project.verify = Mock()
         project.react_request = Mock(return_value=True)
-        project.api = Mock(return_value={"number": 1})
+        project.identity = Mock(return_value=ACCOUNT)
+        project.api = Mock(return_value={"number": 1, "user": ACCOUNT})
         project.pages = lambda path, *args: self.events if path.endswith("/events") else self.rows
         project.pull = Mock(side_effect=[pull(), pull(assignees=[OTHER, ACCOUNT])])
         return project
@@ -214,7 +215,7 @@ class AutoAssign(unittest.TestCase):
             with (
                 patch.object(gitlab.GitLabProject, "verify"),
                 patch.object(gitlab, "identity", return_value=(bot, "stub")),
-                patch.object(gitlab, "gitlab", return_value={"iid": 3}) as post,
+                patch.object(gitlab, "gitlab", return_value={"iid": 3, "author": bot}) as post,
                 patch.object(gitlab.GitLabProject, "get", return_value=mr) as get,
             ):
                 project.create_pull_request("Fix", "fix", "main", "body", expected_sha=SHA)

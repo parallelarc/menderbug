@@ -1,0 +1,503 @@
+"""Durable, one-turn-at-a-time handoff between Issue development and acceptance review."""
+
+import logging
+import subprocess
+import time
+
+from menderbug.issues import agent, worker, workspace
+from menderbug.issues.messages import check_outbound_field, safe_outbound_text
+from menderbug.projects import Failure, is_draft, row_assignees
+from menderbug.review import acceptance, checks, codex, context
+
+log = logging.getLogger("menderbug.issues")
+ERRORS = (Failure, codex.ReviewError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
+TERMINAL = ("merged", "closed")
+
+
+class Stale(Exception):
+    """Eligibility or revision changed. Discard the turn without consuming a retry."""
+
+
+def _request(project, iid, rec, bot):
+    cycle = rec["cycle"]
+    if (
+        not project.policy.auto_issues or not project.policy.listen
+        or cycle["project"] != project.id or cycle["issue"] != iid
+        or cycle["bot_id"] != bot["id"]
+    ):
+        raise Stale
+    number = rec["pr_number"]
+    row = project.pull(number)
+    head = project.policy.request_head(row)
+    if (
+        project.policy.author_id(row) != bot["id"]
+        or not project.policy.trusted(number, head, row)
+        or project.request_source(row) != (project.policy.project_id, rec["branch"], rec["default_branch"])
+    ):
+        raise Stale
+    return row, head
+
+
+def _terminal(row):
+    if row.get("merged_at") or row.get("merged") is True or row.get("state") == "merged":
+        return "merged"
+    if row.get("state") == "closed":
+        return "closed"
+    return None
+
+
+def _resume(project, iid, cycle):
+    if cycle.get("watermark", 0) is None:
+        return None
+    for note in reversed(project.issue_comments(iid)):
+        if (
+            int(note["id"]) > cycle.get("watermark", 0)
+            and worker.comment_body(note).strip().splitlines()[:1] == ["继续修复"]
+            and (
+                project.is_trusted_commenter(note, cycle["bot_id"])
+                or (
+                    project.policy.provider == "github"
+                    and project.policy.author_id(note) == cycle["bot_id"]
+                    and note.get("author_association") == "OWNER"
+                    and note["body"].strip() == "继续修复"
+                )
+            )
+        ):
+            return note
+    return None
+
+
+def poll(project, iid, rec, bot, assigned):
+    """Poll linked requests even after platform auto-close removes the assigned Issue."""
+    cycle = rec["cycle"]
+    phase = cycle["phase"]
+    if phase in TERMINAL and not cycle.get("outbox"):
+        return None
+    try:
+        row, head = _request(project, iid, rec, bot)
+    except Stale:
+        return None
+    terminal = _terminal(row)
+    if not terminal and phase == "ready" and head != cycle["head"]:
+        # Revoke the decision during discovery, even if the queue is full or the PR is now a draft.
+        def revoke(state):
+            current = state["issues"].get(iid, {}).get("cycle")
+            if current == cycle:
+                current.update(phase="superseded", outbox=[])
+
+        worker.update_state(project, revoke)
+    if not assigned:
+        if terminal:
+            def finish(state):
+                current = state["issues"].get(iid, {}).get("cycle")
+                if current == cycle:
+                    current.update(phase=terminal, head=head, outbox=[])
+            worker.update_state(project, finish)
+        return None
+    if not terminal:
+        if row.get("state") != project.policy.open_state or is_draft(row):
+            return None
+        if phase not in ("assign", "assigning", "assignment_failed") and not project.is_assigned(row, bot=bot):
+            return None
+        if phase == "assignment_failed" and not cycle.get("outbox") and not project.is_assigned(row, bot=bot):
+            return None
+        if head == cycle["head"]:
+            if phase == "ready" and not cycle.get("outbox") and not project.conflicted(row):
+                return None
+            if phase in ("paused", "assignment_failed") and not cycle.get("outbox") and not _resume(project, iid, cycle):
+                return None
+            if cycle.get("retry_after", 0) > time.time():
+                return None
+    return f"cycle:{phase}:{head}:{cycle['sequence']}"
+
+
+def _open(findings):
+    return {key: row for key, row in findings.items() if row["status"] != "fixed"}
+
+
+def _verified(proof, sha):
+    return (
+        proof.get("sha") == sha and proof.get("status") == "通过"
+        and bool(proof.get("runs")) and all(run.get("exit") == 0 for run in proof["runs"])
+    )
+
+
+class Turn:
+    def __init__(self, project, iid, rec):
+        self.project = project
+        self.iid = iid
+        self.rec = rec
+        self.number = rec["pr_number"]
+        self.c = rec["cycle"]
+        self.bot = {"id": self.c["bot_id"]}
+
+    def save(self):
+        worker._save_issue_record(self.project, self.iid, self.rec)
+
+    def live(self, *, initial=False):
+        p = self.project
+        p.verify()
+        self.bot = p.identity()
+        row, head = _request(p, self.iid, self.rec, self.bot)
+        if not worker.is_open_and_assigned(p, p.issue(self.iid), self.c["bot_id"]):
+            raise Stale
+        if not initial and head != self.c["head"]:
+            raise Stale
+        terminal = _terminal(row)
+        if terminal:
+            if initial or self.c["phase"] == terminal:
+                return row, head
+            raise Stale
+        if (
+            row.get("state") != p.policy.open_state or is_draft(row)
+            or self.c["phase"] in TERMINAL
+            or (self.c["phase"] not in ("assign", "assigning", "assignment_failed")
+                and not p.is_assigned(row, bot=self.bot))
+        ):
+            raise Stale
+        if p.remote_branch_sha(self.rec["branch"]) != head:
+            raise Stale
+        if not initial and p.conflicted(row) and self.c["phase"] in ("review", "repair", "ready", "pushing"):
+            raise Stale
+        return row, head
+
+    def text(self, value):
+        return safe_outbound_text(value, self.project.policy.host)
+
+    def transition(self, phase, notes=()):
+        c = self.c
+        # Rebuilding a candidate after a failed push is still the same repair step.
+        rebuilding = (c["phase"], phase) in (("repair", "pushing"), ("pushing", "repair"))
+        if not rebuilding:
+            c["failures"] = 0
+        c.update(phase=phase, sequence=c["sequence"] + 1, outbox=list(notes))
+        c.pop("retry_after", None)
+        self.save()
+
+    def react(self, emoji):
+        if emoji in self.c.get("reactions", []):
+            return
+        self.live()
+        try:
+            self.project.react_request(self.number, emoji)
+        except ERRORS:
+            log.warning("ISSUE_REACTION_FAILED project=%s #%s", self.project.id, self.iid)
+            return
+        self.c.setdefault("reactions", []).append(emoji)
+        self.save()
+
+    def flush(self):
+        """Persist the entire decision before posting. Reconcile lost responses by author and body."""
+        c, p = self.c, self.project
+        while c.get("outbox"):
+            target, message = c["outbox"][0]
+            if c.get("watermark", 0) is None:
+                c["watermark"] = max((int(n["id"]) for n in p.issue_comments(self.iid)), default=0)
+                self.save()
+            marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{c['sequence']}:{target} -->"
+            body = check_outbound_field(
+                f"{message}\n\n提交 `{c['head']}` · 第 {c['round']} 轮\n\n{marker}", p.policy.host
+            )
+            self.live()
+            if target in ("issue", "request"):
+                issue = target == "issue"
+                number = self.iid if issue else self.number
+                read = p.issue_comments if issue else p.request_comments
+                post = p.post_issue_comment if issue else p.post_request_comment
+                if not any(
+                    p.policy.author_id(note) == c["bot_id"] and note["body"].strip() == body
+                    for note in read(number)
+                ):
+                    self.live()
+                    post(number, body, bot_id=c["bot_id"])
+            else:
+                root = c["threads"].get(target)
+                note_id = p.discuss(
+                    self.number, c["bot_id"], body, self.live,
+                    root=root, finding=c["findings"][target],
+                )
+                if root is None:
+                    c["threads"][target] = note_id
+            self.live()
+            if target != "issue":
+                self.react("rocket")
+            c["outbox"].pop(0)
+            self.save()
+
+    def pause(self, reason, *, assignment=False, discussions=()):
+        c = self.c
+        try:
+            notes = self.project.issue_comments(self.iid)
+            c["watermark"] = max((int(note["id"]) for note in notes), default=0)
+        except ERRORS:
+            # Establish the reply watermark before delivering the notice once reads recover.
+            c["watermark"] = None
+        attempts = [
+            f"- {item['sha'][:12]} · {self.text(item['summary'])[:400]}"
+            for item in c["history"][-5:] if item["role"] != "maintainer"
+        ]
+        pending = "、".join(_open(c["findings"])) or "无"
+        body = (
+            f"### 已暂停自动修复\n\n{self.text(reason)}\n\n待核对项 {pending}。已尝试的工作如下。\n"
+            + "\n".join(attempts)
+            + "\n\n请确认处理方案、修复阻塞并保持两处指派，再由项目成员在本 Issue 新评论首行写“继续修复”，可在后续行补充决定。"
+        )
+        self.transition("assignment_failed" if assignment else "paused", [("issue", body), *discussions])
+
+    def assign(self, row):
+        p, c = self.project, self.c
+        if not p.is_assigned(row, bot=self.bot):
+            if c["phase"] == "assign":
+                self.transition("assigning")
+                row, _ = self.live()
+                if row_assignees(row) and not p.is_assigned(row, bot=self.bot):
+                    self.pause("变更请求已有其他指派，请人工确认并指派机器人。", assignment=True)
+                    return
+                try:
+                    p.assign_request(self.number, self.bot)
+                except ERRORS:
+                    # The server may have accepted the write even if the response was lost.
+                    pass
+                row, _ = self.live()
+            if not p.is_assigned(row, bot=self.bot):
+                self.pause("无法确认变更请求的机器人指派，请人工指派并检查权限。", assignment=True)
+                return
+        self.transition("review")
+
+    def review(self, row):
+        c, p, head = self.c, self.project, self.c["head"]
+        base = p.review_base(row)
+        repo = context.Snapshot(p, base, head)
+        self.live()
+        proof = checks.verify(repo, p.id, head, before_send=self.live)
+        self.live()
+        if not _verified(proof, head):
+            raise Failure("verification_unavailable_or_failed")
+        result, changed = acceptance.review(repo, base, c, worker._redact_proof(proof), self.live)
+        self.live()
+        findings, updates = acceptance.reconcile(result, changed, c, p.policy.host)
+        prior = _open(c["findings"])
+        pending = _open(findings)
+        notes = []
+        for key, item in updates.items():
+            label = "已核实解决" if item["status"] == "fixed" else "待处理"
+            message = (
+                f"**独立审查 {key} · {label}** {self.text(item['file'])} 第 {item['line']} 行"
+                f"（{item['side']}）\n\n验收依据：{self.text(item['criterion'])}\n\n{self.text(item['detail'])}"
+            )
+            notes.append((key, message))
+        c["findings"] = findings
+        c["history"].append({
+            "role": "reviewer", "sha": head, "summary": result["summary"], "updates": updates,
+            "verdict": result["verdict"], "checks": proof["status"],
+        })
+        if result["verdict"] == "blocked" or (not pending and result["verdict"] != "approve"):
+            self.pause("独立审查需要人工确认。" + result["summary"], discussions=notes)
+        elif pending:
+            if c.get("dispute") == head:
+                self.pause("独立复核仍有争议，请决定是否接受反例或调整实现。", discussions=notes)
+            elif c["round"] >= p.policy.issue_repair_rounds:
+                self.pause("已达修复轮次上限，请决定剩余问题的处理方式。", discussions=notes)
+            elif prior and prior.keys() == pending.keys() and c.get("stalled"):
+                self.pause("连续两次修复未减少相同的待处理项，请确认修改方案。", discussions=notes)
+            else:
+                c["stalled"] = bool(prior and prior.keys() == pending.keys())
+                self.transition("repair", notes)
+                return
+        else:
+            fixed = "\n".join(
+                f"- {key} · {self.text(item['criterion'])[:200]} · `{item['sha'][:12]}`"
+                for key, item in findings.items()
+            ) or "首轮无待处理项。"
+            body = (
+                f"### 独立审查通过，待人工合并 {p.policy.mr_kind} {self.number}（Issue #{self.iid}）\n\n"
+                f"{self.text(result['summary'])}\n\n断网验证通过（{len(proof['runs'])} 项）。已核实解决：\n{fixed}"
+                "\n\n仅适用于下列提交。请人工核对并合并。"
+            )
+            self.transition("ready", [*notes, ("request", body), ("issue", body)])
+
+    def complete_repair(self, proposal):
+        c = self.c
+        c.pop("proposal", None)
+        c["head"] = proposal["sha"]
+        c["round"] += 1
+        c["history"].append(proposal)
+        notes = [
+            (key, f"**开发回复 {key} · {proposal['checks']}**\n\n{self.text(evidence)}")
+            for key, evidence in proposal["responses"].items()
+        ]
+        self.transition("review", notes)
+
+    def repair(self):
+        c, p, head = self.c, self.project, self.c["head"]
+        if c["round"] >= p.policy.issue_repair_rounds:
+            self.pause("已达修复轮次上限，请确认剩余问题的处理方案。")
+            return
+        pending = _open(c["findings"])
+        payload = {
+            **c["requirements"], "base_sha": head,
+            "repair": {"request": self.number, "findings": pending, "history": c["history"]},
+        }
+        repo = workspace.fetch_snapshot(p, head)
+        self.live()
+        outcome = worker._run_agent(p, repo, head, payload, before_send=self.live)
+        self.live()
+        result = outcome["result"]
+        decision = result["decision"]
+        if decision in ("clarify", "blocked"):
+            self.pause(result.get("blocked_reason") or " ".join(result.get("questions") or [result["summary"]]))
+            return
+        responses = {
+            row["id"]: check_outbound_field(row["evidence"], p.policy.host)
+            for row in result["responses"]
+        }
+        if (
+            responses.keys() != pending.keys() or len(responses) != len(result["responses"])
+            or not all(value.strip() for value in responses.values())
+        ):
+            raise Failure("incomplete_repair_evidence")
+        proposal = {
+            "role": "developer", "sha": head, "responses": responses,
+            "summary": check_outbound_field(result["summary"], p.policy.host),
+        }
+        if decision == "dispute":
+            if head in c.get("disputed_heads", []) or outcome.get("patch"):
+                self.pause("同一提交已提出异议，请人工判定。")
+                return
+            c["dispute"] = head
+            c.setdefault("disputed_heads", []).append(head)
+            proposal["checks"] = "异议，未改代码"
+            self.complete_repair(proposal)
+            return
+        if decision != "implement":
+            raise Failure("invalid_repair_decision")
+        message = check_outbound_field(result["commit_message"], p.policy.host)
+        with workspace.candidate_commit(repo, head, outcome["patch"], message, self.bot) as candidate:
+            git, sha, files = candidate
+            self.live()
+            proof = checks.verify(git, p.id, sha, before_send=self.live)
+            self.live()
+            if not _verified(proof, sha):
+                c["history"].append({
+                    **proposal, "sha": sha, "checks": worker._redact_proof(proof),
+                    "summary": "修复候选未通过验证，未推送。" + proposal["summary"],
+                })
+                self.save()
+                raise Failure("verification_unavailable_or_failed")
+            proposal.update(sha=sha, files=files, checks="断网验证通过")
+            c["proposal"] = proposal
+            self.transition("pushing")
+            self.live()
+            workspace.append_commit(p, git, sha, self.rec["branch"], head)
+            row, current = self.live(initial=True)
+            if current != sha or _terminal(row):
+                raise Stale
+            self.complete_repair(proposal)
+
+    def run(self):
+        c, p = self.c, self.project
+        row, head = self.live(initial=True)
+        terminal = _terminal(row)
+        if terminal:
+            if c["phase"] != terminal:
+                c["head"] = head
+                message = "已合并，后续关闭由平台关联机制处理。" if terminal == "merged" else "变更请求未合并即关闭，已停止自动修复。"
+                self.transition(terminal, [("issue", f"{p.policy.mr_kind} {self.number} {message}")])
+            self.flush()
+            return
+        if head == c["head"] and c.get("retry_after", 0) > time.time():
+            return
+        if c["phase"] == "pushing" and head == c["proposal"]["sha"]:
+            self.complete_repair(c["proposal"])
+        elif head != c["head"] or c["phase"] == "superseded":
+            was_ready = c["phase"] in ("ready", "superseded")
+            c["head"] = head
+            c.pop("proposal", None)
+            c["stalled"] = False
+            if c["phase"] in ("paused", "assignment_failed"):
+                # Never bind an old review or a reply to a new revision.
+                c["outbox"] = [item for item in c.get("outbox", []) if item[0] == "issue"]
+                self.save()
+            elif c["phase"] in ("assign", "assigning"):
+                self.pause("指派前分支已有更新，请人工核对归属并指派。", assignment=True)
+            else:
+                notes = []
+                if was_ready:
+                    body = "检测到新提交，旧版通过结论已失效，正在重新审查。请暂缓合并。"
+                    notes = [("request", body), ("issue", body)]
+                self.transition("review", notes)
+        elif c["phase"] == "pushing":
+            # A crash before the push left the reviewed parent intact. Never replay a stale push.
+            c.pop("proposal")
+            self.transition("repair")
+        if c["phase"] in ("assign", "assigning"):
+            self.assign(row)
+        if c["phase"] in ("paused", "assignment_failed"):
+            self.flush()
+            note = _resume(p, self.iid, c)
+            if not note or not p.is_assigned(row, bot=self.bot):
+                return
+            c["history"].append({
+                "role": "maintainer", "sha": head, "comment_id": note["id"],
+                "summary": agent.redact_sensitive(note["body"])[:worker.MAX_COMMENT_CHARS],
+            })
+            c.pop("dispute", None)
+            c.update(round=0, stalled=False, watermark=int(note["id"]))
+            self.transition("review")
+        if p.conflicted(row):
+            self.pause("源分支与目标分支冲突，请先解决冲突。")
+        self.flush()
+        if c["phase"] in ("review", "repair"):
+            if c["phase"] == "review":
+                self.react("eyes")
+                latest, _ = self.live()
+                self.review(latest)
+            else:
+                self.live()
+                self.repair()
+            self.flush()
+
+
+def advance(project, iid, record):
+    turn = Turn(project, iid, record)
+    try:
+        turn.run()
+    except Stale:
+        return
+    except ERRORS as error:
+        # Reload the last committed transition, never a partial model decision.
+        rec = worker.load_state(project)["issues"][iid]
+        turn = Turn(project, iid, rec)
+        c = turn.c
+        c["failures"] = c.get("failures", 0) + 1
+        reason = str(error) if isinstance(error, Failure) else type(error).__name__
+        log.warning("ISSUE_CYCLE_FAILED project=%s #%s phase=%s reason=%s", project.id, iid, c["phase"], reason)
+        # A lost push response or a superseding human commit must be reconciled
+        # before charging the retry budget or pausing a different revision.
+        try:
+            row, head = turn.live(initial=True)
+            if head != c["head"] or (_terminal(row) and c["phase"] not in TERMINAL):
+                return
+        except Stale:
+            return
+        except ERRORS:
+            pass
+        if c["failures"] <= project.policy.issue_retry_limit:
+            delay = worker.RETRY_BACKOFF_SECONDS[min(c["failures"] - 1, len(worker.RETRY_BACKOFF_SECONDS) - 1)]
+            c["retry_after"] = time.time() + delay
+            turn.save()
+            return
+        if c["phase"] in (*TERMINAL, "paused", "assignment_failed"):
+            c["outbox"] = []
+            turn.save()
+            return
+        message = (
+            "断网验证未通过或测试环境不可用，请检查测试配置及失败原因。"
+            if reason == "verification_unavailable_or_failed"
+            else "审查、修复或发布未能完成，请核对平台权限、分支和验证环境。"
+        )
+        try:
+            turn.pause(message, assignment=c["phase"] in ("assign", "assigning"))
+            turn.flush()
+        except (Stale, *ERRORS):
+            log.warning("ISSUE_CYCLE_NOTICE_PENDING project=%s #%s", project.id, iid)

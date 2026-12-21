@@ -405,6 +405,66 @@ class GitLabProject:
             raise Failure("reaction_verification_failed")
         return True
 
+    def pull(self, iid):
+        row = self.get(f"/{int(iid)}")
+        if row.get("iid") != int(iid) or row.get("target_project_id") != self.id:
+            raise Failure("gitlab_mr_mismatch")
+        return row
+
+    def request_source(self, row):
+        return row.get("source_project_id"), row["source_branch"], row["target_branch"]
+
+    def conflicted(self, row):
+        return row.get("has_conflicts") is True or row.get("detailed_merge_status") == "conflict"
+
+    def assign_request(self, iid, bot):
+        gitlab(
+            f"projects/{self.id}/merge_requests/{int(iid)}",
+            self.token, {"assignee_ids": [bot["id"]]}, "PUT",
+        )
+
+    def review_base(self, row):
+        refs = row.get("diff_refs") or {}
+        if refs.get("head_sha") != row["sha"] or not refs.get("base_sha"):
+            raise Failure("diff_not_ready")
+        return refs["base_sha"]
+
+    def request_comments(self, iid):
+        return self.pages(f"/{int(iid)}/notes")
+
+    def post_request_comment(self, iid, body, *, bot_id):
+        path = f"projects/{self.id}/merge_requests/{int(iid)}/notes"
+        created = gitlab(path, self.token, {"body": body}, "POST")
+        saved = gitlab(f"{path}/{int(created['id'])}", self.token)
+        if self.policy.author_id(saved) != bot_id or saved["body"].strip() != body.strip():
+            raise Failure("request_comment_mismatch")
+        return saved["id"], ""
+
+    def discuss(self, iid, bot_id, body, guard, *, root=None, finding=None):
+        suffix = f"/{int(iid)}/discussions"
+        for discussion in self.pages(suffix):
+            if root is not None and discussion["id"] != root:
+                continue
+            if any(
+                self.policy.author_id(note) == bot_id and note["body"].strip() == body
+                for note in discussion["notes"]
+            ):
+                return discussion["id"]
+        path = f"projects/{self.id}/merge_requests{suffix}"
+        guard()
+        if root is None:
+            created = gitlab(path, self.token, {"body": body}, "POST")
+            root = created["id"]
+        else:
+            gitlab(f"{path}/{quote(root, safe='')}/notes", self.token, {"body": body}, "POST")
+        saved = gitlab(f"{path}/{quote(root, safe='')}", self.token)
+        if saved["id"] != root or not any(
+            self.policy.author_id(note) == bot_id and note["body"].strip() == body
+            for note in saved["notes"]
+        ):
+            raise Failure("discussion_mismatch")
+        return root
+
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
@@ -419,6 +479,8 @@ class GitLabProject:
         if self.policy.auto_assign:
             payload["assignee_ids"] = [account["id"]]
         res = gitlab(f"projects/{self.id}/merge_requests", token, payload, "POST")
+        if self.policy.author_id(res) != account["id"]:
+            raise Failure("pull_request_author_mismatch")
         number = str(res["iid"])
         return self.verify_pull_request(
             number, head_branch, expected_sha, base_branch,

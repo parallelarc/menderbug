@@ -110,6 +110,9 @@ class Policy:
     gitlab_service_account_id: int | None = None
     auto_assign: bool = False
 
+    issue_repair_rounds: int = 4
+    issue_retry_limit: int = 2
+
     def __post_init__(self):
         # Keep features and boolean capability flags strictly in sync.
         names = list(self.features)
@@ -411,6 +414,10 @@ def load(path=CONFIG):
             raise ValueError(f"{name}: project_id must be a positive integer")
         if type(policy.queue_limit) is not int or policy.queue_limit <= 0:
             raise ValueError(f"{name}: queue_limit must be a positive integer")
+        for setting in ("issue_repair_rounds", "issue_retry_limit"):
+            value = getattr(policy, setting)
+            if type(value) is not int or not 0 <= value <= 20:
+                raise ValueError(f"{name}: {setting} must be an integer from 0 to 20")
         if not isinstance(policy.fork_approvals, dict) or not all(
             re.fullmatch("[1-9][0-9]*", iid)
             and isinstance(head, str)

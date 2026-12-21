@@ -29,7 +29,6 @@ BOT_GL = {"id": 99, "username": "project_7_bot_abc", "name": "Project Bot"}
 
 
 def init_sample_repo(root):
-    repo = root / "origin.git"
     work = root / "seed"
     work.mkdir()
     env = {
@@ -56,9 +55,8 @@ def init_sample_repo(root):
     git(work, "add", "AGENTS.md", "app.py")
     git(work, "commit", "-q", "-m", "init")
     base_sha = git(work, "rev-parse", "HEAD")
-    git(root, "init", "--bare", "-q", str(repo))
-    git(work, "push", "-q", str(repo), "main:main")
-    return workspace.CandidateRepo(repo), base_sha
+    # The snapshot reader needs only the local objects, even with all Git transports disabled.
+    return workspace.CandidateRepo(work), base_sha
 
 
 def make_patch(old_line="return 'hi'", new_line="return 'hello'"):
