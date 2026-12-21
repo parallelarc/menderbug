@@ -147,6 +147,24 @@ class Events(unittest.TestCase):
                     detail.assert_called_once_with(iid)
                     self.assertEqual(self.scan(provider, rows, review_mode="agent"), [("1", B)])
 
+    def test_gitlab_final_head_supersedes_oversize_checkpoint_and_empty_head_retires(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs=(1, 2, 3))
+        project = gitlab.GitLabProject(policy, 7)
+        path = worker.report_path(project, "1", B)
+        path.parent.mkdir(parents=True)
+        path.with_suffix(".oversize").write_text(f"{A} {A} 8388608")
+        worker.enqueue(project, "2", B)
+        rows = {
+            "1": dict(request("gitlab", C), state="merged"),
+            "2": dict(request("gitlab", None, number=2, assigned=False), state="closed"),
+            "3": request("gitlab", None, number=3),
+        }
+        with patch.object(gitlab.GitLabProject, "pull", side_effect=rows.__getitem__):
+            state = worker.plan(project, dict.fromkeys(rows, B), set(), set(), checkpoint={})
+        self.assertEqual(state["pending"], [["1", C]])
+        self.assertEqual(state["deferred"], {"3": B})
+        self.assertFalse(worker.jobs.handling(project, "2"))
+
     def test_gitlab_merged_oversize_in_recent_updates_cannot_restart_agent_review(self):
         self.scan("gitlab", [])
         row = request("gitlab", B)
@@ -170,6 +188,36 @@ class Events(unittest.TestCase):
         with patch.object(gitlab.GitLabProject, "pull") as detail:
             self.assertEqual(self.scan("gitlab", [], review_mode="agent"), [])
             detail.assert_not_called()
+
+    def test_gitlab_unreadable_final_marker_defers_only_that_request(self):
+        self.scan("gitlab", [])
+        self.scan("gitlab", [request("gitlab", B)])
+        project, iid, sha, path = worker.jobs.get()
+        worker.jobs.task_done(project, iid)
+        merged = dict(request("gitlab", C), state="merged")
+        opened = request("gitlab", A, number=2)
+        marker = path.with_name(C + ".oversize")
+        is_file = Path.is_file
+
+        def partially_unreadable(candidate):
+            if candidate == marker:
+                raise PermissionError
+            return is_file(candidate)
+
+        def pages(query):
+            return [merged, opened] if "state=all" in query else [opened]
+
+        with (
+            patch.object(Path, "is_file", partially_unreadable),
+            patch.object(gitlab.GitLabProject, "pages", side_effect=pages),
+        ):
+            session = listener.Listener(Mock(), project)
+            session.refresh("connect")
+            session.reconcile()
+        self.assertTrue(worker.jobs.handling(project, "2"))
+        self.assertFalse(worker.jobs.handling(project, "1"))
+        with patch.object(gitlab.GitLabProject, "pull", return_value=merged):
+            self.assertCountEqual(self.scan("gitlab", [opened]), [("1", C), ("2", A)])
 
     def test_unconfirmed_delivery_lookup_failure_only_defers_matching_head(self):
         with (

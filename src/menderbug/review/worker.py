@@ -159,10 +159,12 @@ def managed_request(project, iid, sha=None):
     return False
 
 
-def inspect_report(project, iid, sha, *, current=True, recovery=False):
+def inspect_report(project, iid, sha, *, current=True, recovery=False, closed=False):
     """Keep an unreadable report intact for retry without stopping a scan."""
     path = report_path(project, iid, sha)
     try:
+        if closed and path.with_suffix(".oversize").is_file():
+            return "skip"
         if managed_request(project, iid, sha):
             return "skip"
         if recovery:
@@ -525,11 +527,7 @@ def work_status(project, iid, sha, *, current):
     return "ready" if publish else "skip"
 
 
-def oversize_request(project, iid, sha):
-    return bool(_valid_sha(sha) and report_path(project, iid, sha).with_suffix(".oversize").is_file())
-
-
-def recheck_missing(project, pending, observed, skipped, after):
+def recheck_missing(project, pending, observed, skipped, after, terminal):
     # Most of these requests have already closed. Limit detail requests per
     # scan and remember progress even if the provider asks us to back off.
     missing = sorted(pending.keys() - observed, key=lambda i: (int(i) <= after, int(i)))
@@ -538,19 +536,22 @@ def recheck_missing(project, pending, observed, skipped, after):
         after = int(iid)
         try:
             row = project.pull(iid)
-            # A merged PR can still have its former assignees. Retire it
-            # even when deletion of the source branch removed its head.
-            closed = row["state"] in ("closed", "merged") or row.get("merged_at") or row.get("merged") is True
+            closed = (
+                row["state"] in ("closed", "merged")
+                or row.get("merged_at")
+                or row.get("merged") is True
+            )
+            if not closed and row["state"] != project.policy.open_state:
+                raise Failure("unknown_request_state")
+            head = project.policy.request_head(row)
+            # GitLab can close between scans after one last push. Only the
+            # actual final head matters, not the previous deferred revision.
             if closed:
-                # GitLab also records the last revision of short-lived MRs.
-                # Preserve that behavior for previously unreviewed changes.
-                if project.policy.provider == "github" or oversize_request(project, iid, pending[iid]):
+                if project.policy.provider == "github" or not _valid_sha(head):
                     unchecked.pop(iid)
                     skipped.add(iid)
                     continue
-            elif row["state"] != project.policy.open_state:
-                raise Failure("unknown_request_state")
-            head = project.policy.request_head(row)
+                terminal.add(iid)
             if not _valid_sha(head):
                 raise Failure("invalid_request_head")
             allowed = (
@@ -583,11 +584,12 @@ def recheck_missing(project, pending, observed, skipped, after):
     return unchecked, after
 
 
-def plan(project, pending, observed, skipped, *, checkpoint):
+def plan(project, pending, observed, skipped, *, checkpoint, closed=()):
     """Build the next checkpoint, including a bounded batch for the worker."""
     pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
+    terminal = set(closed)
     unchecked, after = recheck_missing(
-        project, pending, observed, skipped, checkpoint.get("recheck_after", 0)
+        project, pending, observed, skipped, checkpoint.get("recheck_after", 0), terminal
     )
     for iid in skipped:
         jobs.discard(project, iid, ordinary_only=True)
@@ -595,7 +597,9 @@ def plan(project, pending, observed, skipped, *, checkpoint):
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
-        status = inspect_report(project, iid, sha, current=iid in observed)
+        status = inspect_report(
+            project, iid, sha, current=iid in observed, closed=iid in terminal
+        )
         if status != "ready":
             jobs.discard(project, iid, ordinary_only=True)
             if status == "deferred":

@@ -110,7 +110,7 @@ class Listener:
         closed_after_draft = set()
         closed_after_unassigned = set()
         blocked = set()
-        retired = set()
+        closed = set()
         for row in updated:
             iid = str(row["iid"])
             if is_draft(row):
@@ -121,14 +121,11 @@ class Listener:
             ):
                 unassigned.add(iid)
                 continue
-            if not self.project.policy.trusted(iid, row["sha"], row):
+            if not self.project.policy.trusted(iid, row.get("sha"), row):
                 blocked.add(iid)
                 continue
-            if row.get("state") in ("closed", "merged") and worker.oversize_request(
-                self.project, iid, row["sha"]
-            ):
-                retired.add(iid)
-                continue
+            if row.get("state") in ("closed", "merged"):
+                closed.add(iid)
             if (
                 iid in drafts
                 or iid in previous_drafts
@@ -174,7 +171,7 @@ class Listener:
                 blocked.add(iid)
             elif iid in pending or mr["sha"] != mr["baseline"]:
                 pending[iid] = mr["sha"]
-        skipped = drafts | unassigned | blocked | (retired - self.state.keys())
+        skipped = drafts | unassigned | blocked
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
         state = worker.plan(
             self.project,
@@ -182,6 +179,7 @@ class Listener:
             observed,
             skipped,
             checkpoint=snapshot,
+            closed=closed - self.state.keys(),
         )
         # Keep in-scope draft/unassigned transitions even if the MR leaves the open list
         # before the first project-wide scan. Only that scan advances "since".
