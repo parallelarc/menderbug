@@ -1262,7 +1262,7 @@ def review_in_container(
     auth_path = Path.home() / ".codex" / "auth.json"
     envelope = {"prompt": prompt_text, "schema": schema, "effort": effort}
     with (
-        (sessions.turn(pid, "review", iid, before_send) if iid else nullcontext()) as packet,
+        (sessions.turn(pid, "review", iid, before_send, head_sha) if iid else nullcontext()) as packet,
         auth_path.open("rb") as auth_file,
         tempfile.TemporaryFile() as payload_file,
         tempfile.TemporaryFile() as result_file,

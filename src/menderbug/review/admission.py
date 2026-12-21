@@ -57,9 +57,14 @@ class ReviewQueue:
             self.unsaved.add(project.id)
             log.error("ROTATION_SAVE_FAILED project=%s", project.id)
 
-    def discard(self, project, iid):
+    def discard(self, project, iid, *, ordinary_only=False):
         with self.changed:
-            self.waiting.pop((project.id, iid), None)
+            key = (project.id, iid)
+            if ordinary_only and key in self.waiting:
+                from menderbug.review.acceptance import Job
+                if isinstance(self.waiting[key][3], Job):
+                    return
+            self.waiting.pop(key, None)
 
     def handling(self, project, iid):
         with self.changed:

@@ -60,8 +60,36 @@ def locked(key):
         yield root / (key + ".json")
 
 
+def review_history(state, start, revision):
+    """Retain only versioned decisions. Never replay revocable discussion
+    text, including quotations in the model answer. Each new review gets
+    the current authorized evidence and findings from the platform/worker.
+    """
+    for row in state["rows"][start:]:
+        item = row["payload"]
+        if item["role"] == "user":
+            text = "review " + revision + " (historical evidence omitted)"
+        else:
+            summary = {"revision": revision}
+            try:
+                answer = json.loads(item["content"][-1]["text"])
+            except ValueError:
+                answer = None
+            if isinstance(answer, dict):
+                if answer.get("verdict") in ("approve", "changes", "blocked"):
+                    summary["verdict"] = answer["verdict"]
+                if isinstance(answer.get("issues"), list):
+                    summary["findings"] = len(answer["issues"])
+                    summary["statuses"] = [r["status"] for r in answer["issues"]
+                                           if isinstance(r, dict) and r.get("status") in
+                                           ("new", "unchanged", "fixed", "worse", "regressed")]
+            text = json.dumps(summary)
+        kind = "input_text" if item["role"] == "user" else "output_text"
+        item["content"] = [{"type": kind, "text": text}]
+
+
 @contextmanager
-def turn(pid, role, iid, guard):
+def turn(pid, role, iid, guard, revision=""):
     key = f"{pid}-{role}-{iid}"
     with locked(key) as path:
         if guard:
@@ -102,6 +130,10 @@ def turn(pid, role, iid, guard):
         if old and (new["name"] != old["name"] or len(new["rows"]) <= len(old["rows"])
                     or new["rows"][:len(old["rows"])] != old["rows"]):
             raise Failure("session_resume_mismatch_manual_rebuild_required")
+        if role == "review":
+            if revision and not re.fullmatch("[a-f0-9]{40}", revision):
+                raise Failure("invalid_session_revision")
+            review_history(new, len(old["rows"]) if old else 1, revision)
         save(path, {"key": key, "checkpoint": new})
         log.info("SESSION_SAVED task=%s resumed=%s", key, bool(old))
 
@@ -122,7 +154,13 @@ def sweep(project):
             if not path.exists() or path.stat().st_mtime > now - RETENTION:
                 return
             _, role, number = path.stem.rsplit("-", 2)
-            row = project.issue(number) if role == "issue" else project.pull(number)
+            try:
+                row = project.issue(number) if role == "issue" else project.pull(number)
+            except (Failure, OSError, ValueError, TypeError, KeyError):
+                # Give other expired records a turn. Retry in one day.
+                retry = now - RETENTION + 86400
+                os.utime(path, (retry, retry))
+                raise
             if row.get("state") in ("closed", "merged"):
                 path.unlink()
                 path.with_suffix(".started").unlink(missing_ok=True)

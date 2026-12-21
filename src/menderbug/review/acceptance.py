@@ -71,7 +71,7 @@ def review(repo, base, cycle, proof, guard, project, number, row):
     guard()
     result = runner.run_structured(
         prompt, SCHEMA, effort=codex.EFFORT,
-        session=(project.id, "review", number), guard=guard,
+        session=(project.id, "review", number), guard=guard, revision=head,
     )
     guard()
     notice = discussions.report_header(evidence, {})

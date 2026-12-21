@@ -54,7 +54,7 @@ class Sessions(unittest.TestCase):
             for role in ("issue", "review"):
                 prior, sid = self.step(pid, role, "next")
                 self.assertIn(sid, ids)
-                self.assertEqual(prior["rows"][1]["payload"]["content"][0]["text"], role)
+                self.assertTrue(prior["rows"][1]["payload"]["content"][0]["text"].startswith(role))
         self.assertEqual(len(ids), 4)
         self.assertEqual(self.guard.call_count, 20)
 
@@ -89,6 +89,24 @@ class Sessions(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "manual_rebuild"):
             self.step(7, "issue", "ghp_0123456789abcdef")
         self.assertNotIn("ghp_", (sessions.directory() / "7-issue-9.json").read_text())
+
+    def test_previous_discussion_cannot_reappear_after_visibility_changes(self):
+        self.step(7, "review", "removed sensitive discussion")
+        prior, _ = self.step(7, "review", "next")
+        self.assertNotIn("removed sensitive discussion", str(prior))
+        self.assertNotIn("answer", str(prior))
+
+    def test_failed_cleanup_does_not_starve_later_tasks(self):
+        project = Mock(id=7)
+        project.issue.side_effect = Failure("unavailable")
+        project.pull.return_value = {"state": "closed"}
+        for role in ("issue", "review"):
+            self.step(7, role, role)
+            os.utime(sessions.directory() / f"7-{role}-9.json", (0, 0))
+        with self.assertLogs("menderbug", "WARNING"):
+            sessions.sweep(project)
+        sessions.sweep(project)
+        self.assertFalse((sessions.directory() / "7-review-9.json").exists())
 
     def test_cleanup_only_terminal_tasks(self):
         project = Mock(id=7)

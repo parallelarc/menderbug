@@ -125,7 +125,8 @@ def run_codex(data, *, session=None, guard=None):
     # Keep import local so docker/Menderbug.Dockerfile's standalone skill stage can import constants from codex.py.
     from menderbug import runner
 
-    prompt = review_prompt(data)
+    from menderbug.issues import agent
+    prompt = agent.redact_sensitive(review_prompt(data))
     log.info(
         "REVIEW_SKILL openai/codex review-agent rev=%s effort=%s", SKILL_REV, EFFORT
     )
@@ -134,7 +135,7 @@ def run_codex(data, *, session=None, guard=None):
         SCHEMA,
         effort=EFFORT,
         error_cls=ReviewError,
-        session=session, guard=guard,
+        session=session, guard=guard, revision=data.get("head_sha", ""),
         empty_error="empty_output",
     )
 
@@ -147,7 +148,7 @@ def run_agent_codex(
     from menderbug.issues import agent
     from menderbug.review import context
 
-    prompt = agent_review_prompt(data)
+    prompt = agent.redact_sensitive(agent_review_prompt(data))
     log.info(
         "REVIEW_SKILL openai/codex review-agent rev=%s effort=%s mode=agent",
         SKILL_REV,

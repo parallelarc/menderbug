@@ -126,10 +126,24 @@ def managed_request(project, iid):
         return False
     from menderbug.issues.worker import load_state
 
-    return any(
-        rec.get("cycle") and rec.get("pr_number") == str(iid)
-        for rec in load_state(project)["issues"].values()
-    )
+    row = None
+    for rec in load_state(project)["issues"].values():
+        if rec.get("cycle") and rec.get("pr_number") == str(iid):
+            return True
+        origin = rec.get("origin") or {}
+        if not origin.get("creating"):
+            continue
+        if row is None:
+            row = project.pull(iid)
+        if (project.policy.author_id(row) == origin["bot_id"]
+                and project.request_source(row) == (
+                    project.policy.project_id, rec["branch"], rec["default_branch"])
+                and project.policy.request_head(row) == rec["commit_sha"]
+                and origin["marker"] in (row.get("body") or row.get("description") or "")):
+            # A local delivery intent may be waiting for creation read-back.
+            # Defer ordinary review, without granting write access.
+            return True
+    return False
 
 
 def inspect_report(project, iid, sha, *, current=True, recovery=False):
@@ -334,6 +348,7 @@ def review(project, iid, sha, path):
         else:
             data = {
                 "verification": verification,
+                "head_sha": sha,
                 "mr": label,
                 "mode": mode,
                 "changed": changed,
@@ -511,14 +526,14 @@ def plan(project, pending, observed, skipped, *, checkpoint):
         project, pending, observed, skipped, checkpoint.get("recheck_after", 0)
     )
     for iid in skipped:
-        jobs.discard(project, iid)
+        jobs.discard(project, iid, ordinary_only=True)
     candidates, unreadable = [], {}
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
         status = inspect_report(project, iid, sha, current=iid in observed)
         if status in ("skip", "unreadable"):
-            jobs.discard(project, iid)
+            jobs.discard(project, iid, ordinary_only=True)
             if status == "unreadable":
                 unreadable[iid] = sha
             continue
@@ -550,7 +565,7 @@ def enqueue(project, iid, sha, *, recovery=False):
     status = inspect_report(project, iid, sha, recovery=recovery)
     if status in ("unreadable", "skip"):
         if not recovery:
-            jobs.discard(project, iid)
+            jobs.discard(project, iid, ordinary_only=True)
         return
     accepted = jobs.submit(project, iid, sha, path, recovery=recovery)
     if accepted and not recovery:
@@ -588,6 +603,8 @@ def worker():
                     # The author can switch back to draft while a job is waiting or retrying.
                     project.require_head(iid, sha)
                     review(project, iid, sha, path)
+                    if managed_request(project, iid):
+                        break
                     comment_url = None
                     can_notify = True
                     if project.policy.publish == "queue" or project.policy.publishes(iid):

@@ -59,7 +59,11 @@ prompt = "verify again" if previous else role
 subprocess.run(cmd + ["-"], input=prompt, env=dict(os.environ, CODEX_HOME=str(home)),
                text=True, timeout=45, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 assert json.loads(Path("result").read_text()) == {"ok": True}
-assert role.encode() in seen[-1] and other.encode() not in seen[-1]
+assert other.encode() not in seen[-1]
+if previous and role == "review-sentinel":
+    assert b"b" * 40 in seen[-1] and role.encode() not in seen[-1]
+else:
+    assert role.encode() in seen[-1]
 assert b"json_schema" in seen[-1]
 state = session_io.capture(home)
 sessions.validate(state)
@@ -67,6 +71,9 @@ if previous:
     assert previous["name"] == state["name"]
     assert previous["rows"] == state["rows"][:len(previous["rows"])]
     assert len(state["rows"]) > len(previous["rows"])
+if role == "review-sentinel":
+    sessions.review_history(state, len(previous["rows"]) if previous else 1, "b" * 40)
+    sessions.validate(state)
 print(json.dumps(state))
 PY
 echo null > "$work/dev"

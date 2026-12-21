@@ -100,7 +100,7 @@ class IssueCycle(unittest.TestCase):
         self.author = "user" if self.github else "author"
         policy = Policy(
             "team/repo", 7, provider=provider, github_bot_login="bot" if self.github else None,
-            features=("review", "issues"), review_mrs="all", **limits,
+            features=("review", "issues"), review_mrs=limits.pop("review_mrs", "all"), **limits,
         )
         cls = GitHubProject if self.github else gitlab.GitLabProject
         self.p = p = Mock(policy=policy, id=policy.key)
@@ -164,9 +164,11 @@ class IssueCycle(unittest.TestCase):
             with self.assertRaisesRegex(Failure, "response_lost"):
                 self.tick()
             for wrong in ({"body": "Closes #15"}, {self.author: {"id": 99}}):
-                with patch.dict(self.row, wrong), self.assertRaisesRegex(Failure, "unverified_request_creation"):
-                    self.tick()
-                self.assertFalse(review.managed_request(p, 16))
+                with patch.dict(self.row, wrong):
+                    with self.assertRaisesRegex(Failure, "unverified_request_creation"):
+                        self.tick()
+                    self.assertFalse(review.managed_request(p, 16))
+            self.assertTrue(review.managed_request(p, 16))
         self.assertEqual(self.tick(), "assign" if self.github and not (policy.auto_assign and policy.allows("16")) else "assigning")
         self.assertTrue(review.managed_request(p, 16))
 
@@ -365,6 +367,8 @@ class IssueCycle(unittest.TestCase):
         project, iid, _ = worker.jobs.get()
         worker.process(project, iid)
         worker.jobs.task_done(project, iid)
+        review.plan(self.p, {"16": FIRST}, {"16"}, set(), checkpoint={})
+        self.assertTrue(review.jobs.waiting)
         project, number, head, job = review.jobs.get()
         worker.scan(self.p)
         self.assertFalse(worker.jobs.waiting)
@@ -419,6 +423,12 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.tick(), "assignment_failed")
         self.p.api.assert_not_called()
         self.review.assert_not_called()
+
+    def test_limited_review_scope_still_assigns_delivered_request(self):
+        self.create(auto_assign=True, review_mrs=(99,))
+        self.review.return_value = verdict(decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.row["assignees"], [BOT])
 
     def test_removed_assignment_before_first_check_is_not_repeated(self):
         self.create()

@@ -21,11 +21,12 @@ def run_structured(
     empty_error="empty_output",
     session=None,
     guard=None,
+    revision="",
 ):
     """Run Codex CLI in a read-only, shell-disabled sandbox and return parsed JSON."""
     with (
         tempfile.TemporaryDirectory() as tmp,
-        (sessions.turn(*session, guard) if session else nullcontext()) as packet,
+        (sessions.turn(*session, guard, revision) if session else nullcontext()) as packet,
     ):
         output = Path(tmp) / "output.json"
         schema_path = Path(tmp) / "schema.json"
