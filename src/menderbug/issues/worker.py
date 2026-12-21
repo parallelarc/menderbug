@@ -625,6 +625,10 @@ def scan(project):
         for old_iid in known_ids:
             if old_iid not in seen:
                 jobs.discard(project, old_iid)
+    if len(batch) < len(keys) or not complete_scan:
+        # Partial protection only applies to tasks that we could not check.
+        for inactive in snapshots.keys() - {iid for iid, _ in candidates}:
+            jobs.discard(project, inactive)
     accepted_iids = set()
     queued = jobs.submit_batch(
         project,
