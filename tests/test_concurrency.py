@@ -30,6 +30,20 @@ class Concurrency(unittest.TestCase):
         path = reviews.report_path(self.project, iid, sha)
         return self.queue.submit(self.project, iid, sha, path, recovery=recovery)
 
+    def test_disk_scratch_cleanup_and_parallel_archives(self):
+        self.enterContext(patch.object(paths, "SCRATCH", None))
+        paths.prepare_scratch(paths.DATA)
+        with tempfile.TemporaryDirectory(dir=paths.SCRATCH, prefix="issue-apply-") as folder:
+            archives = [self.enterContext(tempfile.TemporaryFile(dir=paths.SCRATCH)) for _ in range(8)]
+            for archive in archives:
+                archive.truncate(400 * 1024 * 1024)
+            self.assertEqual(Path(folder).parent, paths.DATA / "scratch")
+        stale = paths.SCRATCH / "issue-apply-crashed"
+        stale.mkdir()
+        paths.prepare_scratch(paths.DATA)
+        self.assertFalse(stale.exists())
+        self.assertEqual(paths.SCRATCH.stat().st_mode & 0o777, 0o700)
+
     def test_latest_head_waits_for_same_pr_without_blocking_other_prs(self):
         q = self.queue
         a, b, c = ("a" * 40, "b" * 40, "c" * 40)

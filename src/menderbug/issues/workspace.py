@@ -16,6 +16,7 @@ from menderbug.issues.agent import (
     decode_patch_bytes,
     validate_changed_paths,
 )
+from menderbug import paths
 from menderbug.projects import Failure
 from menderbug.review import context
 
@@ -392,8 +393,8 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
     author_login = bot.get("login") or bot.get("username") or "menderbug"
     author_email = f"{author_login}@users.noreply.local"
     with (
-        tempfile.TemporaryDirectory(prefix="issue-apply-") as tmp_dir,
-        tempfile.TemporaryFile() as pack,
+        tempfile.TemporaryDirectory(prefix="issue-apply-", dir=paths.SCRATCH) as tmp_dir,
+        tempfile.TemporaryFile(dir=paths.SCRATCH) as pack,
     ):
         pack_commit(snapshot, base_sha, pack)
         repo = CandidateRepo(tmp_dir)
