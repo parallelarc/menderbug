@@ -60,31 +60,44 @@ def locked(key):
         yield root / (key + ".json")
 
 
-def review_history(state, start, revision):
-    """Retain only versioned decisions. Never replay revocable discussion
-    text, including quotations in the model answer. Each new review gets
-    the current authorized evidence and findings from the platform/worker.
+def _review_summary(raw, revision):
+    try:
+        answer = json.loads(raw)
+    except (ValueError, RecursionError):
+        answer = None
+    if not isinstance(answer, dict):
+        answer = {}
+    if revision is None:
+        saved = answer.get("revision")
+        revision = saved if isinstance(saved, str) and re.fullmatch("[a-f0-9]{40}", saved) else ""
+    summary = {"revision": revision}
+    if answer.get("verdict") in ("approve", "changes", "blocked"):
+        summary["verdict"] = answer["verdict"]
+    issues = answer.get("issues")
+    statuses = answer.get("statuses")
+    if isinstance(issues, list):
+        statuses = [r.get("status") for r in issues if isinstance(r, dict)]
+    if isinstance(statuses, list):
+        safe = [s for s in statuses if s in ("new", "unchanged", "fixed", "worse", "regressed")]
+        summary.update(findings=len(safe), statuses=safe)
+    return json.dumps(summary)
+
+
+def review_history(state, start, revision=None):
+    """Reduce new and legacy turns to versioned decisions before any replay.
+    Reapplying this projection preserves earlier summaries and drops quotations.
     """
     for row in state["rows"][start:]:
         item = row["payload"]
+        raw = item["content"][-1]["text"]
         if item["role"] == "user":
-            text = "review " + revision + " (historical evidence omitted)"
+            kind = "input_text"
+            previous = re.fullmatch(r"review ([a-f0-9]{40}) \(historical evidence omitted\)", raw)
+            sha = previous[1] if revision is None and previous else revision or ""
+            text = "review " + sha + " (historical evidence omitted)"
         else:
-            summary = {"revision": revision}
-            try:
-                answer = json.loads(item["content"][-1]["text"])
-            except ValueError:
-                answer = None
-            if isinstance(answer, dict):
-                if answer.get("verdict") in ("approve", "changes", "blocked"):
-                    summary["verdict"] = answer["verdict"]
-                if isinstance(answer.get("issues"), list):
-                    summary["findings"] = len(answer["issues"])
-                    summary["statuses"] = [r["status"] for r in answer["issues"]
-                                           if isinstance(r, dict) and r.get("status") in
-                                           ("new", "unchanged", "fixed", "worse", "regressed")]
-            text = json.dumps(summary)
-        kind = "input_text" if item["role"] == "user" else "output_text"
+            kind = "output_text"
+            text = _review_summary(raw, revision)
         item["content"] = [{"type": kind, "text": text}]
 
 
@@ -110,6 +123,9 @@ def turn(pid, role, iid, guard, revision=""):
         old = record.get("checkpoint")
         if old is not None:
             validate(old)
+            if role == "review":
+                review_history(old, 1)
+                validate(old)
         elif marker.exists() and not record.get("dirty"):
             raise Failure("session_missing_manual_rebuild_required")
         if record.get("dirty"):
@@ -134,6 +150,7 @@ def turn(pid, role, iid, guard, revision=""):
             if revision and not re.fullmatch("[a-f0-9]{40}", revision):
                 raise Failure("invalid_session_revision")
             review_history(new, len(old["rows"]) if old else 1, revision)
+            validate(new)
         save(path, {"key": key, "checkpoint": new})
         log.info("SESSION_SAVED task=%s resumed=%s", key, bool(old))
 

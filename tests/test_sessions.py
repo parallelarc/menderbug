@@ -96,6 +96,29 @@ class Sessions(unittest.TestCase):
         self.assertNotIn("removed sensitive discussion", str(prior))
         self.assertNotIn("answer", str(prior))
 
+    def test_legacy_discussions_removed_before_first_resume_and_after_crash(self):
+        path = sessions.directory() / "7-review-9.json"
+        path.parent.mkdir()
+        old = checkpoint(text="now private")
+        old["rows"][-1]["payload"]["content"][0]["text"] = json.dumps({
+            "summary": "quotes now private", "verdict": "changes",
+            "issues": [{"status": "new", "detail": "now private"}],
+        })
+        path.write_text(json.dumps({"key": path.stem, "checkpoint": old}))
+        with self.assertRaises(TimeoutError), self.assertLogs("menderbug", "WARNING"):
+            with sessions.turn(7, "review", 9, self.guard) as packet:
+                self.assertNotIn("now private", str(packet["checkpoint"]))
+                raise TimeoutError
+        self.assertNotIn("now private", path.read_text())
+        with self.assertLogs("menderbug", "WARNING"):
+            prior, sid = self.step(7, "review", "second")
+        self.assertEqual(prior["name"], old["name"])
+        self.assertIn("changes", str(prior))
+        self.assertIn("new", str(prior))
+        again, same = self.step(7, "review", "third")
+        self.assertEqual(sid, same)
+        self.assertEqual(again["rows"][:3], prior["rows"])
+
     def test_failed_cleanup_does_not_starve_later_tasks(self):
         project = Mock(id=7)
         project.issue.side_effect = Failure("unavailable")
