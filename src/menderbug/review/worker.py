@@ -163,23 +163,39 @@ def _rate_limited(exc):
     return bool(getattr(exc, "retry_seconds", 0)) or str(exc) == "gitlab_http_429"
 
 
+class VersionChecks:
+    """Share only comparison keys and rate limits for one scan of one project."""
+
+    def __init__(self):
+        self.limited = False
+        self._keys = {}
+
+    def blocked(self, project, iid, sha, path):
+        if path not in self._keys:
+            if self.limited:
+                return True
+            version, earlier = comparison_versions(project, iid, sha, path)
+            start, _ = review_range(version, earlier[0][0] if earlier else None)
+            self._keys[path] = static_key(version, start)
+        # A worker may have updated this marker after planning.
+        return path.with_suffix(".oversize").read_text() == self._keys[path]
+
+
 def inspect_report(
-    project, iid, sha, *, current=True, recovery=False, closed=False, since=None, limited=False
+    project, iid, sha, *, current=True, recovery=False, closed=False, since=None, versions=None
 ):
     """Keep an unreadable report intact for retry without stopping a scan."""
+    versions = versions or VersionChecks()
     path = report_path(project, iid, sha)
     try:
         if closed:
             if path.with_suffix(".oversize").is_file():
                 return "skip"
             if since is not None:
-                if limited:
+                if versions.limited:
                     return "deferred"
                 if not project.recent_version(iid, sha, since):
                     return "skip"
-        elif limited and path.with_suffix(".oversize").is_file():
-            # Re-checking a blocked comparison would also fetch versions.
-            return "deferred"
         if managed_request(project, iid, sha):
             return "skip"
         if recovery:
@@ -190,7 +206,7 @@ def inspect_report(
             ):
                 return "skip"
         else:
-            status = work_status(project, iid, sha, current=current)
+            status = work_status(project, iid, sha, current=current, versions=versions)
             if status != "ready":
                 return status
         read_report(path)
@@ -204,7 +220,9 @@ def inspect_report(
             sha,
             type(exc).__name__,
         )
-        return "limited" if _rate_limited(exc) else "deferred"
+        if _rate_limited(exc):
+            versions.limited = True
+        return "deferred"
 
 
 def _redact_verification_run(run):
@@ -511,7 +529,7 @@ def needs_work(project, iid, sha, *, current=True):
     return work_status(project, iid, sha, current=current) == "ready"
 
 
-def work_status(project, iid, sha, *, current):
+def work_status(project, iid, sha, *, current, versions=None):
     """Keep blocked comparisons in the scan checkpoint without taking queue slots."""
     path = report_path(project, iid, sha)
     policy = project.policy
@@ -528,9 +546,7 @@ def work_status(project, iid, sha, *, current):
     if marker.is_file() and (
         policy.review_mode != "agent" or str(iid) in policy.fork_approvals
     ):
-        version, earlier = comparison_versions(project, iid, sha, path)
-        start, _ = review_range(version, earlier[0][0] if earlier else None)
-        if marker.read_text() == static_key(version, start):
+        if (versions or VersionChecks()).blocked(project, iid, sha, path):
             return "deferred"
     if not preferred(path).is_file():
         return "ready"
@@ -542,12 +558,11 @@ def work_status(project, iid, sha, *, current):
     return "ready" if publish else "skip"
 
 
-def recheck_missing(project, pending, observed, skipped, after, terminal, locked):
+def recheck_missing(project, pending, observed, skipped, after, terminal, locked, versions):
     # Most of these requests have already closed. Limit detail requests per
     # scan and remember progress even if the provider asks us to back off.
     missing = sorted(pending.keys() - observed, key=lambda i: (int(i) <= after, int(i)))
     unchecked = {iid: pending[iid] for iid in missing}
-    limited = False
     for iid in missing[: project.policy.queue_limit]:
         after = int(iid)
         try:
@@ -592,7 +607,7 @@ def recheck_missing(project, pending, observed, skipped, after, terminal, locked
                 str(exc) if isinstance(exc, Failure) else type(exc).__name__,
             )
             if _rate_limited(exc):
-                limited = True
+                versions.limited = True
                 break
             continue
         unchecked.pop(iid)
@@ -600,17 +615,22 @@ def recheck_missing(project, pending, observed, skipped, after, terminal, locked
             pending[iid] = head
         else:
             skipped.add(iid)
-    return unchecked, after, limited
+    return unchecked, after
 
 
-def plan(project, pending, observed, skipped, *, checkpoint, closed=(), locked=(), recent_since=None):
+def plan(
+    project, pending, observed, skipped, *, checkpoint, closed=(), locked=(),
+    recent_since=None, versions=None,
+):
     """Build the next checkpoint, including a bounded batch for the worker."""
     pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
     terminal = set(closed)
     locked = set(locked)
     cutoffs = recent_since or {}
-    unchecked, after, limited = recheck_missing(
-        project, pending, observed, skipped, checkpoint.get("recheck_after", 0), terminal, locked
+    versions = versions or VersionChecks()
+    unchecked, after = recheck_missing(
+        project, pending, observed, skipped, checkpoint.get("recheck_after", 0),
+        terminal, locked, versions,
     )
     for iid in skipped:
         jobs.discard(project, iid, ordinary_only=True)
@@ -622,11 +642,8 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=(), locked=(
         # original eligibility window without reviewing it mid-transition.
         status = "deferred" if iid in locked else inspect_report(
             project, iid, sha, current=iid in observed, closed=iid in terminal,
-            since=cutoffs.get(iid), limited=limited,
+            since=cutoffs.get(iid), versions=versions,
         )
-        if status == "limited":
-            limited = True
-            status = "deferred"
         if status != "ready":
             jobs.discard(project, iid, ordinary_only=True)
             if status == "deferred":
@@ -655,7 +672,7 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=(), locked=(
     return state
 
 
-def enqueue(project, iid, sha, *, recovery=False):
+def enqueue(project, iid, sha, *, recovery=False, versions=None):
     iid = str(iid)
     if (
         not re.fullmatch("[1-9][0-9]*", iid)
@@ -665,7 +682,7 @@ def enqueue(project, iid, sha, *, recovery=False):
     ):
         return
     path = report_path(project, iid, sha)
-    status = inspect_report(project, iid, sha, recovery=recovery)
+    status = inspect_report(project, iid, sha, recovery=recovery, versions=versions)
     if status != "ready":
         if not recovery:
             jobs.discard(project, iid, ordinary_only=True)

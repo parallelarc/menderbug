@@ -210,6 +210,53 @@ class Events(unittest.TestCase):
             self.assertFalse(worker.jobs.handling(project, "1"))
         self.assertEqual(self.scan("gitlab", [request("gitlab", C)]), [("1", C)])
 
+    def test_gitlab_enqueue_reuses_verified_comparison_after_another_mr_is_limited(self):
+        self.scan("gitlab", [])
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        opened = request("gitlab", B)
+        archived = dict(request("gitlab", C, number=2), state="merged")
+        marker = worker.report_path(project, "1", B).with_suffix(".oversize")
+        marker.parent.mkdir(parents=True)
+        marker.write_text(f"{C} {C} 8388608")
+        calls = []
+
+        def pages(query):
+            if query.startswith("/"):
+                calls.append(query)
+                if query == "/2/versions":
+                    raise Failure("gitlab_http_429")
+                return [{"id": 1, "head_commit_sha": B, "base_commit_sha": base}]
+            return [opened, archived] if "state=all" in query else [opened]
+
+        with patch.object(gitlab.GitLabProject, "pages", side_effect=pages):
+            session = listener.Listener(Mock(), project)
+            session.refresh("connect")
+            for base in (A, C):
+                calls.clear()
+                session.reconcile()
+                self.assertEqual(calls, ["/1/versions", "/2/versions"])
+                self.assertEqual(worker.jobs.handling(project, "1"), base == A)
+                self.assertFalse(worker.jobs.handling(project, "2"))
+
+    def test_gitlab_enqueue_checks_marker_again_without_repeating_version_lookup(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        path = worker.report_path(project, "1", B)
+        marker = path.with_suffix(".oversize")
+        marker.parent.mkdir(parents=True)
+        marker.write_text(f"{C} {C} 8388608")
+        current = {"id": 1, "head_commit_sha": B, "base_commit_sha": A}
+        versions = worker.VersionChecks()
+        with patch.object(gitlab.GitLabProject, "versions", return_value=[current]) as lookup:
+            state = worker.plan(project, {"1": B}, {"1"}, set(), checkpoint={}, versions=versions)
+            self.assertEqual(state["pending"], [["1", B]])
+            marker.write_text(worker.static_key(current, A))
+            worker.enqueue(project, "1", B, versions=versions)
+            lookup.assert_called_once_with("1", B)
+            self.assertFalse(worker.jobs.handling(project, "1"))
+            self.gl_react.assert_not_called()
+
     def test_gitlab_rate_limit_stops_version_lookups_and_resumes_after_restart(self):
         policy = Policy("team/demo", 7, provider="gitlab", auto_review=True,
                         review_mrs="all", queue_limit=40)

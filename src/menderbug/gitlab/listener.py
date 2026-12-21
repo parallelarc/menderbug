@@ -188,6 +188,7 @@ class Listener:
                 cutoffs[iid] = recent_since[iid]
         skipped = drafts | unassigned | blocked
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
+        versions = worker.VersionChecks()
         state = worker.plan(
             self.project,
             pending,
@@ -197,6 +198,7 @@ class Listener:
             closed=closed - self.state.keys(),
             locked=locked - self.state.keys(),
             recent_since=cutoffs,
+            versions=versions,
         )
         # Keep in-scope draft/unassigned transitions even if the MR leaves the open list
         # before the first project-wide scan. Only that scan advances "since".
@@ -216,7 +218,7 @@ class Listener:
         from menderbug import sessions
         sessions.sweep(self.project)
         for iid, sha in state["pending"]:
-            worker.enqueue(self.project, iid, sha)
+            worker.enqueue(self.project, iid, sha, versions=versions)
         worker.resume_notes(self.project, skipped)
         now = time.monotonic()
         if (
