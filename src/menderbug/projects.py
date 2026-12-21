@@ -43,6 +43,7 @@ def row_assignees(row):
 ENV_FILE = Path.home() / ".env"
 WEBHOOK_SECRET_PATTERN = r"[!-~]{16,512}"
 FEATURES = ("review", "issues", "feishu")
+REVIEW_MODES = ("static", "agent")
 FEISHU_HOSTS = ("open.feishu.cn", "open.larksuite.com")
 FEISHU_RECEIVE_ID_TYPES = ("chat_id", "open_id", "user_id", "union_id", "email")
 FEISHU_REVIEW_MODES = ("issues", "all")
@@ -105,6 +106,7 @@ class Policy:
     feishu_receive_id_type: str | None = None
     feishu_review_mode: str = "issues"
     feishu_host: str = "open.feishu.cn"
+    review_mode: str = "static"
     gitlab_service_account_id: int | None = None
 
     def __post_init__(self):
@@ -464,6 +466,14 @@ def load(path=CONFIG):
             for x in (policy.listen, policy.auto_review, policy.auto_issues)
         ):
             raise ValueError(f"{name}: switches must be booleans")
+        if policy.review_mode not in REVIEW_MODES:
+            raise ValueError(
+                f"{name}: review_mode must be one of " + ", ".join(REVIEW_MODES)
+            )
+        if policy.review_mode == "agent" and not policy.auto_review:
+            raise ValueError(
+                f'{name}: review_mode = "agent" requires "review" in features'
+            )
         if (
             policy.feishu_receive_id_type is not None
             and policy.feishu_receive_id_type not in FEISHU_RECEIVE_ID_TYPES

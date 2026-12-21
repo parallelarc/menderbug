@@ -10,7 +10,7 @@ flowchart TD
     GH[GitHub ETag 条件轮询或 Webhook 唤醒] --> Policy
     Policy -->|PR / MR 审查| AckPR[立即回复 eyes 表情并按仓库排队]
     Policy -->|Issue 处理| AckIss[立即回复 eyes 表情并校验协作者上下文]
-    AckPR -->|未配置测试| Review[bwrap 只读沙箱 Codex 审查]
+    AckPR -->|未配置测试| Review[只读沙箱或可信仓库一次性容器 Codex 审查]
     AckPR -->|配置了测试| Checks[断网临时容器验证]
     Checks --> Review
     Review --> Report[保存本地报告，允许发布时更新汇总与行内讨论并回复 rocket]
@@ -33,7 +33,7 @@ flowchart TD
 | 服务启动、监听重连、日志与健康检查 | [service.py](../src/menderbug/service.py) |
 | 本机配置、凭证、审查范围和 Fork 授权 | [projects.py](../src/menderbug/projects.py) 与 [paths.py](../src/menderbug/paths.py) |
 | GitHub 的 PR/Issue 同步、Webhook 和评论 | [github/](../src/menderbug/github/) |
-| GitLab 的 MR/Issue 订阅、补查和讨论 | [gitlab/](../src/menderbug/gitlab/) |
+| GitLab 项目机器人和共享服务账号校验、MR/Issue 订阅、补查和讨论 | [gitlab/](../src/menderbug/gitlab/) |
 | 排队、去重、轮转与重启恢复 | [admission.py](../src/menderbug/review/admission.py) 与 [worker.py](../src/menderbug/review/worker.py) |
 | Git 快照、检查与只读模型执行器 | [context.py](../src/menderbug/review/context.py)、[checks.py](../src/menderbug/review/checks.py)、[codex.py](../src/menderbug/review/codex.py)、[runner.py](../src/menderbug/runner.py) |
 | 历史问题、行内定位与待发恢复 | [notes.py](../src/menderbug/publication/notes.py)、[threads.py](../src/menderbug/publication/threads.py)、[delivery.py](../src/menderbug/publication/delivery.py) |

@@ -1,18 +1,27 @@
 """One local, context-aware Codex review per authorized project, MR and head."""
 
+import hashlib
 import logging
 import re
 import subprocess
 import threading
 import time
 from datetime import datetime
+from pathlib import PurePosixPath
 
 from menderbug.paths import REPORTS
 from menderbug.projects import Failure, is_draft
 from menderbug.publication import delivery, feishu
 from menderbug.publication.notes import preferred
 from menderbug.review import admission, checks
-from menderbug.review.codex import EFFORT, SKILL_REV, ReviewError, run_codex
+from menderbug.review.codex import (
+    AGENT_PATCH_PREVIEW_LIMIT,
+    EFFORT,
+    SKILL_REV,
+    ReviewError,
+    run_agent_codex,
+    run_codex,
+)
 from menderbug.review.context import Snapshot
 
 log = logging.getLogger("menderbug")
@@ -138,6 +147,73 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False):
         return "unreadable"
 
 
+def _redact_verification_run(run):
+    from menderbug.issues import agent
+
+    cleaned = {
+        key: value
+        for key, value in run.items()
+        if key not in ("runs", "comparison")
+    }
+    if "runs" in run:
+        cleaned["runs"] = [
+            {
+                "command": agent.redact_sensitive(str(step.get("command") or ""))[:200],
+                "exit": step.get("exit", 1),
+                "seconds": step.get("seconds", 0),
+                "output": agent.redact_sensitive(str(step.get("output") or ""))[-4000:],
+            }
+            for step in (run.get("runs") or [])
+        ]
+    if isinstance(run.get("comparison"), dict):
+        cleaned["comparison"] = _redact_verification_run(run["comparison"])
+    return cleaned
+
+
+def _collect_base_rules(repo, base_sha, changed):
+    from menderbug.issues import agent
+
+    base_files = repo.files(base_sha)
+    candidates = {
+        str(parent / "AGENTS.md")
+        for file_path in changed
+        for parent in PurePosixPath(file_path).parents
+    }
+    rules = {}
+    budget = 30000
+    for name in sorted(candidates, key=lambda n: (n.count("/"), n)):
+        if budget <= 0 or name not in base_files:
+            continue
+        text = repo.read(base_sha, name)
+        if not text:
+            continue
+        cleaned = agent.redact_sensitive(text)[: min(15000, budget)]
+        rules[f"base/{name}"] = cleaned
+        budget -= len(cleaned)
+    return rules
+
+
+def _agent_review_context(project, repo, sha):
+    from menderbug.issues import agent
+
+    digest = None
+    commands = []
+    try:
+        profile = checks.local_checks(project.id) if checks.CONFIG.is_file() else None
+    except (OSError, ValueError):
+        profile = None
+    if profile:
+        commands = [
+            agent.redact_sensitive(c)[:200] for c in profile.get("commands") or []
+        ]
+        if profile.get("use_uv_lock") and repo.git(
+            "ls-tree", sha, "--", "uv.lock"
+        ).startswith(("100644 ", "100755 ")):
+            lock_bytes = repo.git("show", f"{sha}:uv.lock").encode("utf-8")
+            digest = hashlib.sha256(lock_bytes).hexdigest()
+    return digest, commands
+
+
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     if "## Docker 验证" in read_report(path):
@@ -160,14 +236,20 @@ def review(project, iid, sha, path):
     repo = Snapshot(project, base, start, sha)
     platform = project.policy.platform
     changed, patch = repo.changes(start, sha)
-    docs, omitted = repo.context(base, sha, changed)
+    is_fork = str(iid) in project.policy.fork_approvals
+    use_agent = project.policy.review_mode == "agent" and not is_fork
+    if project.policy.review_mode == "agent" and is_fork:
+        log.info("REVIEW_AGENT_FORK_FALLBACK %s sha=%s", label, sha)
+    docs, omitted = ({}, []) if use_agent else repo.context(base, sha, changed)
+    effective_mode = "agent" if use_agent else "static"
     project.require_head(iid, sha)
     acknowledge_review(project, iid, sha)
     log.info(
-        "REVIEW_START %s sha=%s mode=%s from=%s files=%d context=%d history=%d",
+        "REVIEW_START %s sha=%s mode=%s review_mode=%s from=%s files=%d context=%d history=%d",
         label,
         sha,
         mode,
+        effective_mode,
         start,
         len(changed),
         len(docs),
@@ -196,22 +278,59 @@ def review(project, iid, sha, path):
     if changed:
         # Docker checks may finish long after the job was dequeued.
         project.require_head(iid, sha)
-        data = {
-            "verification": verification,
-            "mr": label,
-            "mode": mode,
-            "changed": changed,
-            "patch": patch,
-            "context": docs,
-            "limited_context": omitted,
-            "history": known,
-        }
-        result = run_codex(data)
+        if use_agent:
+            digest, check_commands = _agent_review_context(project, repo, sha)
+            patch_truncated = len(patch) > AGENT_PATCH_PREVIEW_LIMIT
+            agent_data = {
+                "verification": _redact_verification_run(verification),
+                "mr": label,
+                "mode": mode,
+                "base_sha": base,
+                "start_sha": start,
+                "head_sha": sha,
+                "cards_dir": project.policy.cards_dir,
+                "base_rules": _collect_base_rules(repo, base, changed),
+                "changed": changed,
+                "patch": patch[:AGENT_PATCH_PREVIEW_LIMIT],
+                "patch_truncated": patch_truncated,
+                "history": known,
+            }
+            if check_commands:
+                agent_data["check_commands"] = check_commands
+            result = run_agent_codex(
+                repo,
+                project.id,
+                base,
+                start,
+                sha,
+                digest,
+                agent_data,
+                before_send=lambda: project.require_head(iid, sha),
+            )
+            engine = (
+                f"OpenAI Codex review-agent · {SKILL_REV[:12]} · "
+                f"effort={EFFORT} · mode=agent"
+            )
+            refs_line = "容器内完整工作区自由检索 (refs/review/base..head)"
+        else:
+            data = {
+                "verification": verification,
+                "mr": label,
+                "mode": mode,
+                "changed": changed,
+                "patch": patch,
+                "context": docs,
+                "limited_context": omitted,
+                "history": known,
+            }
+            result = run_codex(data)
+            engine = f"OpenAI Codex review-agent · {SKILL_REV[:12]} · effort={EFFORT}"
+            refs_line = ", ".join(docs) or "无"
         body = render(result, known, changed, version["id"])
-        engine = f"OpenAI Codex review-agent · {SKILL_REV[:12]} · effort={EFFORT}"
     else:
         engine = "无净变化，未调用模型"
         body = "两个提交间无文件净变化，未调用模型。"
+        refs_line = "无" if use_agent else (", ".join(docs) or "无")
     kind = "PR" if platform == "GitHub" else "MR"
     header = (
         f"# {label} · {sha[:12]}\n\n"
@@ -220,7 +339,7 @@ def review(project, iid, sha, path):
         f"- 比较 `{start}` → `{sha}`，{kind} 基准 `{base}`\n"
         f"- 审查方式 {engine}\n"
         f"- 关联历史问题 {len(known)} 项。Docker 验证{proof['status']}。\n"
-        f"- 参考文件 {', '.join(docs) or '无'}\n"
+        f"- 参考文件 {refs_line}\n"
     )
     if omitted:
         header += f"- 受上下文长度限制，截取或略过 {', '.join(omitted)}\n"

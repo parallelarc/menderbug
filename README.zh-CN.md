@@ -44,7 +44,7 @@
 >
 > **已修复 · [`33333333`](docs/review-example.md#修复提交)**　遇到空列表时，函数会在执行除法前返回 `None`。
 
-审查在只读沙箱中运行，默认只生成**本地 Markdown 报告**。开启[自动发布](docs/configuration.md#自动审查与发布)后，每个请求保留一条汇总评论，具体问题标在对应代码行；核实修复后在原讨论补充提交与依据，权限允许时自动解决讨论。
+审查默认（`review_mode = "static"`）在禁用 Shell 的只读沙箱中运行，只生成**本地 Markdown 报告**；对于**完全信任的仓库（如自己从零开始搭建的项目）**，也可开启 [`review_mode = "agent"`](docs/configuration.md#自动审查与发布)，在无仓库令牌的一次性隔离容器内允许 Codex 自由检索全库调用方与验证边界。开启[自动发布](docs/configuration.md#自动审查与发布)后，每个请求保留一条汇总评论，具体问题标在对应代码行；核实修复后在原讨论补充提交与依据，权限允许时自动解决讨论。
 
 <br clear="right">
 
@@ -118,6 +118,8 @@ Codex 使用 [review-agent 技能](https://github.com/openai/codex/blob/6b5312b8
 <summary><strong>一定要先配令牌吗？</strong></summary>
 
 GitHub 公开仓库支持匿名读取（仅保存本地报告）。GitHub 私有仓库、表情反馈、评论发布、Issue 处理和 GitLab 项目都需要[访问令牌](docs/configuration.md)。
+
+多个 GitLab 项目可以在各自的配置中填写相同的 `gitlab_service_account_id`，共用一个[服务账号](docs/configuration.md#gitlab)。令牌只需导入一次，各项目独立判断指派、审查和发布范围。省略该项时继续使用项目机器人。
 
 </details>
 

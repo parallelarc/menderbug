@@ -82,6 +82,7 @@ class Report:
     count: int
     tests: str
     changes: list
+    review_mode: str = "static"
 
 
 def parse(project, iid, sha, body):
@@ -171,6 +172,7 @@ def parse(project, iid, sha, body):
         int(version[3]),
         tests,
         entries,
+        "agent" if " · mode=agent\n" in header else "static",
     )
 
 
@@ -257,11 +259,16 @@ def summarize_findings(items, report, current_sha):
     if "检查失败" in report.tests:
         headline = "Docker 检查失败 · " + headline
     elif "环境不可用" in report.tests:
-        headline = (
-            ("未执行测试" if not report.count else "仅静态审查，未执行测试")
-            + " · "
-            + headline
+        unavailable_label = (
+            "未执行测试"
+            if not report.count
+            else (
+                "预设容器测试未执行（已完成 Agent 探索审查）"
+                if report.review_mode == "agent"
+                else "仅静态审查，未执行测试"
+            )
         )
+        headline = unavailable_label + " · " + headline
     changes = [
         f"{kind} {sum(f.kind == kind for f in report.changes)} 项"
         for kind in ("新增", "已修复", "复发", "风险加重")
