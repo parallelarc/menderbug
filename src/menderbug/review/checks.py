@@ -24,6 +24,15 @@ CONFIG = APP / "checks.toml"
 ACTIVE_PROFILES = None
 
 
+RECHECK = b"recheck"
+
+
+def confirm_start(channel):
+    channel.sendall(RECHECK)
+    if channel.recv(16) != b"ok":
+        raise Failure("cancelled_before_start")
+
+
 class BrokerPool:
     """Reserve a private request/response channel through the entire RPC."""
 
@@ -39,7 +48,18 @@ class BrokerPool:
             if before_send is not None:
                 before_send()
             socket.send_fds(channel, [request], fds)
-            return channel.recv(limit)
+            response = channel.recv(limit)
+            while response == RECHECK:
+                try:
+                    if before_send is not None:
+                        before_send()
+                except BaseException:
+                    channel.sendall(b"cancel")
+                    channel.recv(limit)  # drain this RPC before reusing the channel
+                    raise
+                channel.sendall(b"ok")
+                response = channel.recv(limit)
+            return response
         finally:
             self.available.put(channel)
 
@@ -275,14 +295,18 @@ def verify(repo, pid, sha, *, before_send=None):
         return result
 
 
-def run_checks(pid, sha, digest, profile, archive):
+def run_checks(pid, sha, digest, profile, archive, *, recheck=None):
     try:
         with IMAGE_LOCK:
             image = image_for(pid, digest)
     except (Failure, OSError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
         return {"status": "环境不可用", "sha": sha, "reason": reason}
-    runs = [execute(image, archive, cmd, sha) for cmd in profile["commands"]]
+    runs = []
+    for cmd in profile["commands"]:
+        if recheck:
+            recheck()
+        runs.append(execute(image, archive, cmd, sha))
     return {
         "sha": sha,
         "image": image,

@@ -807,7 +807,7 @@ def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy=""):
     return {"result": result, "patch": patch, "files": files}
 
 
-def run_agent(pid, sha, digest, pack_file, payload_file, auth_file, result_file, *, proxy=""):
+def run_agent(pid, sha, digest, pack_file, payload_file, auth_file, result_file, *, proxy="", recheck=None):
     """Broker-side entry point: select/build agent image, run disposable container, write result."""
     payload_file.seek(0)
     payload = json.loads(payload_file.read().decode("utf-8"))
@@ -815,6 +815,8 @@ def run_agent(pid, sha, digest, pack_file, payload_file, auth_file, result_file,
     auth_bytes = auth_file.read()
     with checks.IMAGE_LOCK:
         image = agent_image_for(pid, digest)
+    if recheck:
+        recheck()
     outcome = execute_agent(image, pack_file, payload, auth_bytes, sha, proxy=proxy)
     encoded = json.dumps(outcome, ensure_ascii=False).encode("utf-8")
     result_file.seek(0)
@@ -1103,6 +1105,7 @@ def run_review_agent(
     result_file,
     *,
     proxy="",
+    recheck=None,
 ):
     """Broker-side entry point: select/build agent image, run disposable review container, write result."""
     payload_file.seek(0)
@@ -1115,6 +1118,8 @@ def run_review_agent(
     auth_bytes = auth_file.read()
     with checks.IMAGE_LOCK:
         image = agent_image_for(pid, digest, fallback_base=True)
+    if recheck:
+        recheck()
     outcome = execute_review_agent(
         image,
         pack_file,

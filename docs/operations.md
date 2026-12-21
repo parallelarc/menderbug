@@ -16,7 +16,7 @@
 
 Linux 上请先以配置文件所属的普通用户创建可写目录，确保容器用户能访问对应的挂载。不要让两个实例共用同一 `state/` 目录同时运行。
 
-开发和审查各有 4 个并发名额。日志中的 `ISSUE_WORKERS_STARTED` 和 `REVIEW_WORKERS_STARTED` 会显示各自启动的线程数。常驻服务的内存上限为 3 GiB，包含按需使用的 2 GiB 临时目录，最多允许 384 个进程和线程。一次性容器另计资源。多个大仓库同时测试时可用 `docker stats` 查看实际占用。
+开发和审查各有 4 个并发名额。日志中的 `ISSUE_WORKERS_STARTED` 和 `REVIEW_WORKERS_STARTED` 会显示各自启动的线程数。常驻服务的内存上限为 4 GiB，包含按需使用的 3 GiB 临时目录，最多允许 384 个进程和线程。一次性容器另计资源。多个大仓库同时测试时可用 `docker stats` 查看实际占用。
 
 ## 更新服务
 
@@ -55,4 +55,4 @@ docker compose logs --tail=50 menderbug
 - 若仓库检查失败，核对项目路径、数字编号、`github_bot_login`、`GITLAB_HOST`、令牌变量后缀和账号权限。确认 `.env`、`projects.toml` 与 `checks.toml` 归当前用户独占且无符号链接或硬链接，必要时执行 `chmod 600 .env projects.toml checks.toml`。
 - 指派后若未开始工作，确认已将该开放、非草稿请求指派（Assign）给预检输出显示的机器人账号，并检查 `logs/events.log` 中是否有 `DRAFT_SKIPPED`、`UNASSIGNED_SKIPPED` 或 `SOURCE_SKIPPED`。
 - `publication_busy` 表示等待同一请求的发布锁超过 180 秒。异常退出可能留下 `.publishing`。停止服务，确认无发布任务后，仅用 `rmdir` 移除该请求目录下的空锁目录，再重启并核对评论。
-- 常驻容器上限为 1 CPU、1 GiB 内存，每个临时测试或 Issue 容器上限为 3 CPU、4 GiB 内存。建议在 Mac mini 上开启 Docker 运行环境的登录自启，服务按 `unless-stopped` 策略恢复。手动停掉（`docker compose stop menderbug`）后需重新执行 `up` 启动。
+- 常驻容器上限为 1 CPU、4 GiB 内存（含按需使用的 3 GiB 临时目录，供打包、候选工作区和测试归档共享），每个临时测试或 Issue 容器上限为 3 CPU、4 GiB 内存。建议在 Mac mini 上开启 Docker 运行环境的登录自启，服务按 `unless-stopped` 策略恢复。手动停掉（`docker compose stop menderbug`）后需重新执行 `up` 启动。
