@@ -190,9 +190,13 @@ class IssueQueue:
             self.requeue.pop(key, None)
             self._prune_order()
 
-    def get(self):
-        with self.cond:
-            while True:
+    def get(self, slots=None):
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: bool(self.order))
+            if slots:
+                slots.acquire()
+            with self.cond:
                 while self.order:
                     key = self.order.popleft()
                     item = self.waiting.pop(key, None)
@@ -205,7 +209,8 @@ class IssueQueue:
                         rot.append(iid)
                         self._save_rotation(pid, rot)
                         return item
-                self.cond.wait()
+            if slots:
+                slots.release()
 
     def is_active(self, project, iid):
         with self.cond:

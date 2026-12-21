@@ -1959,11 +1959,10 @@ def record_failure(project, iid, reason, *, attempted_fp=None):
 
 def run_worker():
     while True:
-        project, iid, _ = jobs.get()
+        project, iid, _ = jobs.get(admission.EXECUTION_SLOTS)
         attempt_ctx = {}
         try:
-            with admission.EXECUTION_SLOTS:
-                process(project, iid, _attempt=attempt_ctx)
+            process(project, iid, _attempt=attempt_ctx)
         except (
             Failure,
             OSError,
@@ -1989,6 +1988,7 @@ def run_worker():
                     type(book_exc).__name__,
                 )
         finally:
+            admission.EXECUTION_SLOTS.release()
             jobs.task_done(project, iid)
 
 

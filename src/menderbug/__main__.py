@@ -26,6 +26,9 @@ def serve(
     review_projects=frozenset(),
     proxy="",
 ):
+    def recheck():
+        checks.confirm_start(channel)
+
     while True:
         data, fds, flags, _ = socket.recv_fds(channel, 4096, 4)
         if not data:
@@ -95,6 +98,7 @@ def serve(
                         auth_file,
                         result_file,
                         proxy=proxy,
+                        recheck=recheck,
                     )
             elif isinstance(msg, dict) and msg.get("op") == "solve":
                 if len(fds) != 4:
@@ -132,6 +136,7 @@ def serve(
                         auth_file,
                         result_file,
                         proxy=proxy,
+                        recheck=recheck,
                     )
             else:
                 if len(fds) != 1:
@@ -151,7 +156,7 @@ def serve(
                 if not stat.S_ISREG(os.fstat(fds[0]).st_mode):
                     raise Failure("invalid pack")
                 with os.fdopen(fds[0], "rb", closefd=False) as pack:
-                    result = checks.run_checks(pid, sha, digest, profile, pack)
+                    result = checks.run_checks(pid, sha, digest, profile, pack, recheck=recheck)
         except Failure as exc:
             result = {"failure": str(exc)}
         except (
@@ -177,13 +182,25 @@ def serve_channels(channels, profiles, **options):
         try:
             with channel:
                 serve(channel, profiles, **options)
+        except OSError:
+            pass  # Peer disconnected or another channel is shutting down.
         finally:
             # A lost channel must stop the broker so the service can restart.
             stopped.set()
 
-    for channel in channels:
-        threading.Thread(target=run, args=(channel,), daemon=True).start()
+    threads = [threading.Thread(target=run, args=(channel,)) for channel in channels]
+    for thread in threads:
+        thread.start()
     stopped.wait()
+    # Stop admission, wake blocked reads and let in-flight Docker calls
+    # finish their normal timeout/cleanup path before the broker exits.
+    for channel in channels:
+        try:
+            channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    for thread in threads:
+        thread.join()
 
 
 def monitor(pid):

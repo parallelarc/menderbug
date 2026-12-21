@@ -717,6 +717,27 @@ class IssueFlow(unittest.TestCase):
         q.task_done(project, "2")
         self.assertFalse(q.active or q.waiting or q.requeue)
 
+    def test_cancel_after_image_wait_and_reuse_channel(self):
+        client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        pool = checks.BrokerPool([client])
+        profiles = {7: {"use_uv_lock": False, "commands": ["check"]}}
+        broker = threading.Thread(target=cli.serve_channels, args=([server], profiles), daemon=True)
+        broker.start()
+        try:
+            with (tempfile.TemporaryFile() as pack,
+                  patch.object(checks, "image_for", return_value="img"),
+                  patch.object(checks, "execute", return_value={"exit": 0}) as execute):
+                req = json.dumps([7, "a" * 40, None]).encode()
+                guard = Mock(side_effect=[None, Failure("unassigned")])
+                with self.assertRaisesRegex(Failure, "unassigned"):
+                    pool.request(req, [pack.fileno()], before_send=guard)
+                execute.assert_not_called()
+                self.assertEqual(json.loads(pool.request(req, [pack.fileno()]))["status"], "通过")
+        finally:
+            pool.close()
+            broker.join(3)
+        self.assertFalse(broker.is_alive())
+
     def test_release_channel_after_live_check_failure_and_broker_error(self):
         client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
         pool = checks.BrokerPool([client])
@@ -775,11 +796,11 @@ class IssueFlow(unittest.TestCase):
         get = worker.jobs.get
         local = threading.local()
 
-        def one_job():
+        def one_job(*args):
             if getattr(local, "done", False):
                 raise SystemExit
             local.done = True
-            return get()
+            return get(*args)
 
         try:
             with (

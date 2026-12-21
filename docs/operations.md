@@ -53,4 +53,4 @@ docker compose logs --tail=50 menderbug
 - 若仓库检查失败，核对项目路径、数字编号、`github_bot_login`、`GITLAB_HOST`、令牌变量后缀和账号权限。确认 `.env`、`projects.toml` 与 `checks.toml` 归当前用户独占且无符号链接或硬链接，必要时执行 `chmod 600 .env projects.toml checks.toml`。
 - 指派后若未开始工作，确认已将该开放、非草稿请求指派（Assign）给预检输出显示的机器人账号，并检查 `logs/events.log` 中是否有 `DRAFT_SKIPPED`、`UNASSIGNED_SKIPPED` 或 `SOURCE_SKIPPED`。
 - `publication_busy` 表示等待同一请求的发布锁超过 180 秒。异常退出可能留下 `.publishing`。停止服务，确认无发布任务后，仅用 `rmdir` 移除该请求目录下的空锁目录，再重启并核对评论。
-- 常驻容器上限为 1 CPU、1 GiB 内存，每个临时测试或 Issue 容器上限为 3 CPU、4 GiB 内存。建议在 Mac mini 上开启 Docker 运行环境的登录自启，服务按 `unless-stopped` 策略恢复。手动停掉（`docker compose stop menderbug`）后需重新执行 `up` 启动。
+- 常驻容器上限为 1 CPU、2 GiB 内存（含按需使用的 1 GiB 临时目录，供打包、候选工作区和测试归档共享），每个临时测试或 Issue 容器上限为 3 CPU、4 GiB 内存。建议在 Mac mini 上开启 Docker 运行环境的登录自启，服务按 `unless-stopped` 策略恢复。手动停掉（`docker compose stop menderbug`）后需重新执行 `up` 启动。
