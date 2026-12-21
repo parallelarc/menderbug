@@ -137,7 +137,7 @@ class DiscussionReview(unittest.TestCase):
             )
             if endpoint.endswith("page=1"):
                 return [root] * 100
-            return [dict(row, in_reply_to_id=4) for row in self.replies]
+            return [dict(row, in_reply_to_id=4, pull_request_review_id=2) for row in self.replies]
         if path == "/issues/1/comments":
             return [note(6, ATTACK)]
         if path == "/issues/5":
@@ -263,7 +263,7 @@ class DiscussionReview(unittest.TestCase):
                     else:
                         self.assertEqual((root["head_sha"], root["old_line"]), (OLD, 7))
                         self.assertEqual(reply["thread"], "thread")
-                        self.assertEqual(self.calls.count("projects/7/issues/5"), 2)
+                        self.assertEqual(self.calls.count("projects/7/issues/5"), 4)
                     verdicts = {r["author"]: r for r in sources["整体审查"]}
                     if provider == "gitlab":
                         self.assertEqual(
@@ -359,6 +359,14 @@ class DiscussionReview(unittest.TestCase):
         self.assertIn("Issue \\#5 comment-8", summary)
         self.assertNotIn("note-999", summary)
         self.assertNotIn(OPINION, summary)
+        from menderbug.publication import feishu
+        self.assertEqual(feishu._headline(plan)[1], "orange")
+        new = "c" * 40 if HEAD != "c" * 40 else "d" * 40
+        self.versions.append({"id": 2, "head_commit_sha": new, "base_commit_sha": BASE})
+        self.repo.changes.return_value = ([], "")
+        latest = path.parent / f"{new}.md"
+        worker.review(project, "1", new, latest)
+        self.assertIn("仍有讨论需要核实", notes.Plan(project, 1, new, latest).summary())
 
     def test_gitlab_denied_issue_discussions_preserve_description_and_mr(self):
         project = self.project("gitlab", "agent")
@@ -377,13 +385,40 @@ class DiscussionReview(unittest.TestCase):
         )
         data, path = self.review(project, HEAD, "diff")
         self.assertCountEqual(
-            data["discussion"]["missing"], ["行内讨论状态", "整体审查", "Issue #5"]
+            data["discussion"]["missing"], ["行内讨论状态", "行内讨论", "整体审查", "Issue #5"]
         )
-        self.assertIn(OPINION, str(data))
+        self.assertNotIn(OPINION, str(data))
         summary = notes.Plan(project, "1", HEAD, path).summary()
         self.assertIn("未能完整读取", summary)
         self.assertIn("行内讨论状态", summary)
         self.assertNotIn("private failure", summary)
+
+    def test_gitlab_issue_becomes_confidential(self):
+        project = self.project("gitlab", "agent")
+        issue = project.issue(5)
+        with patch.object(type(project), "issue", side_effect=[issue, dict(issue, confidential=True)]):
+            result = discussions.collect(project, 1, {})
+        self.assertNotIn("Issue #5", result["sources"])
+        self.assertIn("Issue #5", result["missing"])
+
+    def test_latest_pages_without_following_link(self):
+        from menderbug.github.discussions import recent
+        project = self.project("github", "static")
+        reader = discussions.Evidence(project)
+        first = github.Page(list(range(100)), '<https://example.invalid/?page=12>; rel="last"')
+        with patch.object(project, "api", side_effect=[first, [1200], [1100]]) as api:
+            self.assertEqual(list(recent(project, "/x", reader, "test")), [1200, 1100])
+            self.assertEqual(api.call_args_list[1].args[0], "/x?per_page=100&page=12")
+        self.assertIn("test", reader.limited)
+
+    def test_visible_reply_survives_internal_tail_and_old_edits(self):
+        from menderbug.gitlab.discussions import add_thread
+        reader = discussions.Evidence(self.project("gitlab", "agent"))
+        rows = [note(1, "root"), note(2, "old", updated_at="2030"), note(3, "new")]
+        rows.extend(note(i, "hidden", internal=True) for i in range(4, 21))
+        add_thread(reader, {"id": "thread", "notes": rows})
+        items = reader.result({})["sources"]["普通评论"]
+        self.assertEqual([n["body"] for n in items], ["root", "old", "new"])
 
     def test_scope_is_rechecked_after_reading_feedback(self):
         project = self.project("github", "static")

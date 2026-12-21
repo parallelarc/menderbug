@@ -104,7 +104,7 @@ class Evidence:
     def select(self, scope, threads):
         # Keep the root and latest response together, then fill in earlier replies.
         def activity(item):
-            return item.get("updated_at") or item.get("created_at") or ""
+            return item.get("created_at") or item.get("updated_at") or ""
 
         budget = 16000 if scope == "行内讨论" else 8000
         pairs, rest = [], []

@@ -272,7 +272,7 @@ def _headline(summary):
         template = "red" if high else "orange"
     elif high:
         template = "red"
-    elif active:
+    elif active or r.open_discussions:
         template = "orange"
     else:
         template = "green"
@@ -297,6 +297,7 @@ def build_card(summary, *, comment_url=None, app_secret=None):
     overview = (
         f"**{mode}** · `{r.start[:8]} → {summary.sha[:8]}` · {r.count} 个文件 · {delta}\n"
         f"发布状态：{pub_state}"
+        + (f"\n待核实讨论 {card_text(r.open_discussions)}" if r.open_discussions else "")
     )
 
     elements = [{"tag": "div", "text": {"tag": "lark_md", "content": overview}}]

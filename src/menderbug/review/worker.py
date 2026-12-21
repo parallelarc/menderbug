@@ -335,6 +335,12 @@ def review(project, iid, sha, path):
         body = render(result, known, changed, version["id"])
         discussion_header = discussions.report_header(discussion, result)
     else:
+        if previous:
+            prior = read_report(path.parent / f"{start}.md").partition("\n\n## ")[0]
+            discussion_header = "".join(
+                line + "\n" for line in prior.splitlines()
+                if line.startswith(("- 待核实讨论 ", "- 讨论范围 "))
+            )
         engine = "无净变化，未调用模型"
         body = "两个提交间无文件净变化，未调用模型。"
         refs_line = "无" if use_agent else (", ".join(docs) or "无")

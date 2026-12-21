@@ -12,6 +12,7 @@ def add_thread(evidence, discussion, scope=None):
     scope = scope or (
         "行内讨论" if position or root.get("type") == "DiffNote" else "普通评论"
     )
+    notes = [root, *(n for n in notes[1:] if visible(n))]
     if len(notes) > 16:
         evidence.limited.add(scope)
         notes = [root, *notes[-15:]]
@@ -91,5 +92,17 @@ def read(project, iid, evidence):
                     body=row["title"] + "\n" + (row.get("description") or ""),
                 )
                 threads = project.pages("/discussions", issue=issue)
-                for thread in evidence.rows(scope, threads):
-                    add_thread(evidence, thread, scope)
+                try:
+                    for thread in evidence.rows(scope, threads):
+                        add_thread(evidence, thread, scope)
+                finally:
+                    # Discard even partial reads if visibility changed or
+                    # the final issue lookup failed during pagination.
+                    group = evidence.groups.pop(scope, None)
+                    current = project.issue(issue)
+                    if (current.get("project_id") == project.id
+                            and current.get("confidential") is False and visible(current)):
+                        if group:
+                            evidence.groups[scope] = group
+                    else:
+                        evidence.missing.add(scope)

@@ -42,13 +42,39 @@ def connection(project, iid, query, key, evidence, scope):
     evidence.limited.add(scope)
 
 
+def recent(project, endpoint, evidence, scope):
+    # Reviews and issue comments are ascending-only. Discover the tail
+    # from the first response, then spend the remaining budget there.
+    def page(n):
+        rows = project.api(f"{endpoint}?per_page=100&page={n}")
+        if not isinstance(rows, list):
+            raise ValueError("invalid page")
+        return rows
+
+    first = page(1)
+    last = getattr(first, "last", None)
+    if last and last > MAX_PAGES:
+        evidence.limited.add(scope)
+        for index in range(last, last - MAX_PAGES + 1, -1):
+            yield from page(index)
+        return
+    yield from first
+    for index in range(2, MAX_PAGES + 1):
+        if (last and index > last) or len(first) < 100:
+            return
+        first = page(index)
+        yield from first
+    if len(first) == 100 and not last:
+        evidence.limited.add(scope)
+
+
 def read(project, iid, evidence):
-    pending = set()
+    submitted = set()
     with evidence.source("整体审查"):
-        for row in evidence.rows("整体审查", project.pages(f"/pulls/{iid}/reviews")):
-            if row.get("state") == "PENDING":
-                pending.add(number(row["id"]))
+        for row in recent(project, f"/pulls/{iid}/reviews", evidence, "整体审查"):
+            if row.get("state") not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"):
                 continue
+            submitted.add(number(row["id"]))
             evidence.add(
                 "整体审查",
                 f"review-{number(row['id'])}",
@@ -73,7 +99,8 @@ def read(project, iid, evidence):
     with evidence.source("行内讨论"):
         rows = project.pages(f"/pulls/{iid}/comments?sort=created&direction=desc")
         for row in evidence.rows("行内讨论", rows):
-            if row.get("pull_request_review_id") in pending:
+            if row.get("pull_request_review_id") not in submitted:
+                evidence.missing.add("行内讨论")
                 continue
             parent = row.get("in_reply_to_id")
             evidence.add(
@@ -117,5 +144,4 @@ def read(project, iid, evidence):
 
 
 def comments(project, iid, evidence, scope):
-    rows = project.pages(f"/issues/{iid}/comments?sort=created&direction=desc")
-    return evidence.rows(scope, rows)
+    return recent(project, f"/issues/{iid}/comments", evidence, scope)
