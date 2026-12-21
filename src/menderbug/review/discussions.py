@@ -104,7 +104,7 @@ class Evidence:
     def select(self, scope, threads):
         # Keep the root and latest response together, then fill in earlier replies.
         def activity(item):
-            return item.get("created_at") or item.get("updated_at") or ""
+            return item.get("updated_at") or item.get("created_at") or ""
 
         budget = 16000 if scope == "行内讨论" else 8000
         pairs, rest = [], []
@@ -113,7 +113,7 @@ class Evidence:
             if first is None:
                 self.missing.add(scope)
             replies = sorted(
-                (n for key, n in notes.items() if key != root), key=activity
+                (n for key, n in notes.items() if key != root), key=lambda n: n.get("created_at") or activity(n)
             )
             pair = ([first] if first else []) + replies[-1:]
             pairs.append(pair)
@@ -142,7 +142,7 @@ class Evidence:
         for note in sorted(rest, key=activity, reverse=True):
             if note["reply_to"] in selected:
                 include([note])
-        return sorted(selected.values(), key=activity)
+        return sorted(selected.values(), key=lambda n: n.get("created_at") or activity(n))
 
     def result(self, request):
         items = {key: self.select(key, value) for key, value in self.groups.items()}

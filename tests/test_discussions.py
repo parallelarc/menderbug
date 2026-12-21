@@ -407,7 +407,7 @@ class DiscussionReview(unittest.TestCase):
         reader = discussions.Evidence(project)
         first = github.Page(list(range(100)), '<https://example.invalid/?page=12>; rel="last"')
         with patch.object(project, "api", side_effect=[first, [1200], [1100]]) as api:
-            self.assertEqual(list(recent(project, "/x", reader, "test")), [1200, 1100])
+            self.assertEqual(list(recent(project, "/x", reader, "test")), [*range(100), 1200, 1100])
             self.assertEqual(api.call_args_list[1].args[0], "/x?per_page=100&page=12")
         self.assertIn("test", reader.limited)
 

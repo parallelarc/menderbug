@@ -349,7 +349,9 @@ def review(project, iid, sha, path):
         discussion_header = discussions.report_header(discussion, result)
     else:
         if previous:
-            prior = read_report(path.parent / f"{start}.md").partition("\n\n## ")[0]
+            old = previous["head_commit_sha"]
+            prior = read_report(path.parent / f"{old}.md").partition("\n- 参考文件 ")[0]
+            prior = prior.partition("\n\n## ")[0]
             discussion_header = "".join(
                 line + "\n" for line in prior.splitlines()
                 if line.startswith(("- 待核实讨论 ", "- 讨论范围 "))

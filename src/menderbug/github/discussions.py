@@ -55,6 +55,7 @@ def recent(project, endpoint, evidence, scope):
     last = getattr(first, "last", None)
     if last and last > MAX_PAGES:
         evidence.limited.add(scope)
+        yield from first
         for index in range(last, last - MAX_PAGES + 1, -1):
             yield from page(index)
         return
