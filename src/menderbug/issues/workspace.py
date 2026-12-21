@@ -48,7 +48,7 @@ def pack_commit(repo_wrapper, sha, out_file):
     out_file.seek(0)
     out_file.truncate(0)
     subprocess.run(
-        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
+        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet", "--threads=1", "--window-memory=32m"],
         input=(sha + "\n" + root + objects).encode("utf-8"),
         cwd=repo_wrapper.repo,
         stdout=out_file,
