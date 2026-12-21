@@ -35,9 +35,26 @@ def prose(value):
     return text.replace("/", "／", 1) if text.startswith("/") else text
 
 
+def _has_local_home(body, host):
+    # Only exempt syntactically relative paths and repository blob links.
+    # An absolute path, command flag or file URI still requires inspection.
+    if not re.search(r"(?i)[/／](?:Users|home)/", body):
+        return False
+    for token in re.split(r"[\s\x60'\"<>()\[\]，。；、：]+", body):
+        if not re.search(r"(?i)[/／](?:Users|home)/", token):
+            continue
+        if host and re.fullmatch(
+            rf"https://{re.escape(host)}/[\w./-]+/blob/{SHA}/[^?#]+#L[0-9]+", token
+        ):
+            continue
+        if not re.fullmatch(r"\w[\w.-]*(?:/\w[\w.-]*)+(?::[0-9]+)?", token, re.ASCII):
+            return True
+    return False
+
+
 def checked(body, host=HOST):
-    if len(body) > 30000 or re.search(
-        rf"(?i)glpat-|github_pat_|gh[pousr]_[A-Za-z0-9]{{12,}}|-----BEGIN [A-Z ]*PRIVATE KEY|/(?:Users|home)/|https?://(?!{re.escape(host)}/)",
+    if len(body) > 30000 or _has_local_home(body, host) or re.search(
+        rf"(?i)glpat-|github_pat_|gh[pousr]_[A-Za-z0-9]{{12,}}|-----BEGIN [A-Z ]*PRIVATE KEY|https?://(?!{re.escape(host)}/)",
         body,
     ):
         raise Failure("review_note_requires_manual_check")

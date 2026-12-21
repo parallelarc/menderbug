@@ -46,6 +46,19 @@ class Publication(unittest.TestCase):
     def publish(self):
         return delivery.publish(self.project, 1, HEAD, self.path)
 
+    def test_relative_home_component_does_not_block_current_or_historical_notes(self):
+        path = "src/home/components.tsx"
+        item = notes.Finding("P2", "V1-1", "路径", "新增", path,
+                             7, False, f"改动涉及 {path}，请核对。", HEAD, BASE)
+        self.report.changes.append(item)
+        plan = notes.Plan(self.project, 1, HEAD, self.path)
+        self.assertIn(path, item.message())
+        self.assertIn(path, plan.summary(fallback=[item]))
+        for value in ("/home/alice/file", "/Users/alice/test", "file:///home/alice",
+                      "src/home/index;/home/alice", "检查/home/alice/secret", "-I/home/alice", "https://other.invalid/src/home/file"):
+            with self.subTest(value=value), self.assertRaisesRegex(Failure, "manual_check"):
+                notes.checked(value, "github.com")
+
     def test_readback_failure_retries_without_posting_a_second_summary(self):
         summary = self.plan.summary()
         self.assertNotIn("codex", summary.lower())
