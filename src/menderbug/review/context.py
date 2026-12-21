@@ -56,7 +56,7 @@ def pack_commits(repo_wrapper, commits, out_file):
     out_file.seek(0)
     out_file.truncate(0)
     subprocess.run(
-        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
+        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet", "--threads=1", "--window-memory=32m"],
         input=("".join(obj_id + "\n" for obj_id in seen_objects)).encode("utf-8"),
         cwd=repo_wrapper.repo,
         stdout=out_file,
