@@ -1,6 +1,7 @@
 """Linux container entry point. Only a dedicated test broker has the Docker group."""
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -174,9 +175,15 @@ def serve(
         # SOCK_SEQPACKET has a per-message ceiling. JSON escaping can
         # expand bounded command output sixfold. Fail just this request.
         response = json.dumps(result, ensure_ascii=False).encode()
-        if len(response) > 64 * 1024:
-            response = b'{"failure":"broker_response_too_large"}'
-        channel.sendall(response)
+        limit = 256 * 1024 if "runs" in result else 64 * 1024
+        if len(response) <= limit:
+            try:
+                channel.sendall(response)
+                continue
+            except OSError as exc:
+                if exc.errno != errno.EMSGSIZE:
+                    raise
+        channel.sendall(b'{"failure":"broker_response_too_large"}')
 
 
 def serve_channels(channels, profiles, **options):

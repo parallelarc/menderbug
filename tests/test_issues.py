@@ -744,11 +744,13 @@ class IssueFlow(unittest.TestCase):
                     pool.request(req, [pack.fileno()], before_send=guard)
                 execute.assert_not_called()
                 execute.return_value = {"exit": 0, "output": "\0" * 6000}
-                profiles[7]["commands"] = ["check"] * 7
+                profiles[7]["commands"] = ["check"] * 11
                 oversized = json.loads(pool.request(req, [pack.fileno()]))
                 self.assertEqual(oversized, {"failure": "broker_response_too_large"})
-                execute.return_value = {"exit": 0}
-                self.assertEqual(json.loads(pool.request(req, [pack.fileno()]))["status"], "通过")
+                execute.return_value = {"exit": 0, "output": "a" * 6000}
+                raw = pool.request(req, [pack.fileno()], limit=256 * 1024)
+                self.assertGreater(len(raw), 65536)
+                self.assertEqual(json.loads(raw)["status"], "通过")
         finally:
             pool.close()
             broker.join(3)
