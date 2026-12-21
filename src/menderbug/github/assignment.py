@@ -1,7 +1,6 @@
 """One-shot self-assignment for new, in-scope GitHub pull requests."""
 
 import logging
-from datetime import datetime
 
 from menderbug.projects import Failure, is_draft
 
@@ -22,7 +21,7 @@ def _eligible(policy, row, iid, head, bot):
     )
 
 
-def assign_new(project, row, bot, *, since=None):
+def assign_new(project, row, bot):
     """Return a verified live row on success. Never infer assignment from a write."""
     policy = project.policy
     iid = str(row["number"])
@@ -30,10 +29,6 @@ def assign_new(project, row, bot, *, since=None):
     try:
         if not policy.auto_assign or not _eligible(policy, row, iid, head, bot):
             return row
-        if since is not None:
-            created = datetime.fromisoformat(row["created_at"])
-            if created.tzinfo is None or created.timestamp() <= since:
-                return row
         # Delivery and polling can discover the same PR concurrently. Keep the
         # claim across restarts, new commits, closure/reopen and manual removal.
         marker = project.state_file.parent / f"{project.id}-pr-{iid}.auto-assign"
@@ -64,9 +59,14 @@ def assign_new(project, row, bot, *, since=None):
         except FileExistsError:
             return row
         # POST is additive. Do not resubmit after an ambiguous network failure.
-        project.api(
-            f"/issues/{iid}/assignees", {"assignees": [policy.github_bot_login]}, "POST"
-        )
+        try:
+            project.api(
+                f"/issues/{iid}/assignees", {"assignees": [policy.github_bot_login]}, "POST"
+            )
+        except (Failure, OSError) as exc:
+            if getattr(exc, "before_send", False):
+                marker.unlink(missing_ok=True)
+            raise
         verified = project.pull(iid)
         if not _eligible(policy, verified, iid, head, bot) or not project.is_assigned(
             verified, bot=bot

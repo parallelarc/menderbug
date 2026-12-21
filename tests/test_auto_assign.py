@@ -78,7 +78,7 @@ class AutoAssign(unittest.TestCase):
 
     def test_old_foreign_draft_fork_and_disabled_requests_are_skipped(self):
         self.rows = [
-            pull(1, created_at="2020-01-01T00:00:00Z"), pull(2, user=OTHER),
+            pull(2, user=OTHER),
             pull(3, draft=True), pull(4, source=8), pull(5, state="closed"),
             pull(6, user={"login": "owner"}), pull(7, assignees=[ACCOUNT]),
         ]
@@ -91,6 +91,35 @@ class AutoAssign(unittest.TestCase):
         disabled = self.github(False)
         disabled.scan(worker)
         disabled.api.assert_not_called()
+
+    def test_baseline_uses_numbers_and_resets_in_issue_only_mode(self):
+        self.rows = [pull()]
+        with patch("menderbug.issues.worker.scan"):
+            disabled = self.github(False)
+            object.__setattr__(disabled.policy, "features", ("issues",))
+            disabled.scan(worker)
+        p = self.github()
+        p.scan(worker)
+        p.scan(worker)
+        p.api.assert_not_called()
+        self.rows.append(pull(2))
+        p.pull.side_effect = [pull(2), pull(2, assignees=[ACCOUNT])]
+        p.scan(worker)
+        p.api.assert_called_once_with("/issues/2/assignees", {"assignees": ["owner"]}, "POST")
+
+    def test_retry_only_when_known_not_sent(self):
+        p = self.project
+        self.rows = [pull()]
+        p.pull.side_effect = [pull(), pull(), pull(assignees=[ACCOUNT])]
+        def refused(*args):
+            with patch.object(github.http.client.HTTPSConnection, "connect", side_effect=ConnectionRefusedError):
+                github.request("stub", *args)
+        p.api.side_effect = refused
+        with self.assertLogs("menderbug.github", "WARNING"):
+            p.scan(worker)
+        p.api.side_effect = None
+        p.scan(worker)
+        self.assertEqual(p.api.call_count, 2)
 
     def test_manual_removal_before_first_poll_is_respected(self):
         self.events = [{"event": "unassigned", "assignee": ACCOUNT}]
@@ -148,8 +177,7 @@ class AutoAssign(unittest.TestCase):
         project.pull.side_effect = live
         project.api.side_effect = lambda *args: written.set()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            tasks = [pool.submit(assign_new, project, pull(), ACCOUNT, since=since)
-                     for since in (None, 1700000000)]
+            tasks = [pool.submit(assign_new, project, pull(), ACCOUNT) for _ in range(2)]
             results = [task.result() for task in tasks]
         project.api.assert_called_once()
         self.assertEqual(sum(project.is_assigned(r, bot=ACCOUNT) for r in results), 1)
