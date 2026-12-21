@@ -6,6 +6,9 @@ import os
 import posixpath
 import re
 import subprocess
+import tempfile
+
+from menderbug import paths
 from pathlib import PurePosixPath
 
 from menderbug.paths import DATA
@@ -146,11 +149,27 @@ class Snapshot:
             stderr=subprocess.DEVNULL,
         ).stdout.decode("utf-8", "replace")
 
-    def changes(self, start, head):
+    def changes(self, start, head, *, preview=None):
         args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames")
         paths = self.git(*args, "--name-only", "-z", start, head, "--").split("\0")[:-1]
-        patch = self.git(*args, "--unified=5", start, head, "--")
-        return paths, patch
+        return paths, self._patch((*args, "--unified=5", start, head, "--"), preview)
+
+    def _patch(self, args, preview):
+        # Keep potentially very large output off the listener heap. Agent
+        # receives at most one extra character to detect a truncated preview.
+        limit = (preview + 1) * 4 if preview else 8 * 1024 * 1024
+        with tempfile.TemporaryFile(dir=paths.SCRATCH) as stream:
+            subprocess.run(
+                ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c",
+                 "core.quotePath=false", *args], cwd=self.repo, check=True,
+                timeout=180, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL,
+            )
+            stream.seek(0)
+            raw = stream.read(limit + 1)
+        if not preview and len(raw) > limit:
+            raise Failure("static_diff_too_large")
+        patch = raw.decode("utf-8", "replace")
+        return patch[:preview + 1] if preview else patch
 
     def files(self, sha):
         return set(self.git("ls-tree", "-rz", "--name-only", sha).split("\0")[:-1])

@@ -131,6 +131,8 @@ def run_codex(data):
 def run_agent_codex(
     repo, pid, base_sha, start_sha, head_sha, digest, data, *, before_send=None
 ):
+    from menderbug import paths
+    from menderbug.projects import Failure
     from menderbug.issues import agent
     from menderbug.review import context
 
@@ -140,8 +142,11 @@ def run_agent_codex(
         SKILL_REV,
         EFFORT,
     )
-    with tempfile.TemporaryFile() as pack_file:
+    with tempfile.TemporaryFile(dir=paths.SCRATCH) as pack_file:
         context.pack_commits(repo, (base_sha, start_sha, head_sha), pack_file)
+        if pack_file.seek(0, 2) > agent.MAX_PACK_BYTES:
+            raise Failure("repo_pack_too_large")
+        pack_file.seek(0)
         return agent.review_in_container(
             pid,
             base_sha,

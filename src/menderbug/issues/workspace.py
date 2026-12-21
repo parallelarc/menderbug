@@ -392,8 +392,19 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
     )
     author_login = bot.get("login") or bot.get("username") or "menderbug"
     author_email = f"{author_login}@users.noreply.local"
+    checkout_root = paths.SCRATCH
+    if checkout_root:
+        # A macOS bind mount may alias names that differ only by case.
+        with tempfile.NamedTemporaryFile(dir=checkout_root, prefix="case-probe-") as probe:
+            if Path(probe.name).with_name(Path(probe.name).name.upper()).exists():
+                names = snapshot.git("ls-tree", "-rz", "--name-only", base_sha).split("\0")
+                # Also account for newly added or renamed paths in the patch.
+                patch_names = re.findall(rb"^\+\+\+ b/(.+)$", patch_bytes, re.MULTILINE)
+                names.extend(name.decode("utf-8", "replace") for name in patch_names)
+                if len({name.casefold() for name in names}) != len(set(names)):
+                    checkout_root = None  # Linux container tmpfs
     with (
-        tempfile.TemporaryDirectory(prefix="issue-apply-", dir=paths.SCRATCH) as tmp_dir,
+        tempfile.TemporaryDirectory(prefix="issue-apply-", dir=checkout_root) as tmp_dir,
         tempfile.TemporaryFile(dir=paths.SCRATCH) as pack,
     ):
         pack_commit(snapshot, base_sha, pack)

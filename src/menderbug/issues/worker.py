@@ -1265,8 +1265,12 @@ def _run_agent(
     agent_payload = dict(payload)
     if commands:
         agent_payload["check_commands"] = commands
-    with tempfile.TemporaryFile() as pack:
+    from menderbug import paths
+    with tempfile.TemporaryFile(dir=paths.SCRATCH) as pack:
         workspace.pack_commit(snapshot, base_sha, pack)
+        if pack.seek(0, 2) > agent.MAX_PACK_BYTES:
+            raise Failure("repo_pack_too_large")
+        pack.seek(0)
         try:
             return agent.solve(
                 project.id,
