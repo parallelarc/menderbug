@@ -75,6 +75,29 @@ def make_patch(old_line="return 'hi'", new_line="return 'hello'"):
 
 
 class IssueConfigAndPermissions(unittest.TestCase):
+    def test_case_collisions_from_git_patch_paths(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = workspace.CandidateRepo(root)
+        repo.git("init", "-q")
+        (root / "Foo.py").write_text("code\n")
+        (root / "old.py").write_text("old\n")
+        repo.git("add", "-A")
+        base = repo.git("write-tree").strip()
+
+        def collides():
+            repo.git("add", "-A")
+            diff = repo.git_bytes("diff", "--cached", "-M", "--binary", base)
+            return workspace._case_collision(repo, base, diff)
+
+        (root / "note").write_text("++ b/foo.py\n")
+        self.assertFalse(collides())
+        (root / "old.py").rename(root / "foo.py")
+        self.assertTrue(collides())
+        (root / "foo.py").rename(root / "old.py")
+        (root / "foo.PY").mkdir()
+        (root / "foo.PY" / "a b").write_bytes(b"\0abc")
+        self.assertTrue(collides())
+
     def test_features_list_validation_and_legacy_compatibility(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cfg = root / "projects.toml"

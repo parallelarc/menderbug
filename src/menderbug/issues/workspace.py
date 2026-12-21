@@ -383,6 +383,24 @@ class CandidateRepo:
         ).decode("utf-8", "replace")
 
 
+def _case_collision(snapshot, base_sha, patch_bytes):
+    names = snapshot.git("ls-tree", "-rz", "--name-only", base_sha).split("\0")
+    try:
+        stats = CandidateRepo(snapshot.repo).git(
+            "apply", "--numstat", "-z", "--binary", input_bytes=patch_bytes
+        )
+    except subprocess.CalledProcessError as exc:
+        raise Failure("patch_apply_failed") from exc
+    names.extend(row.split("\t", 2)[2] for row in stats.split("\0") if row)
+    seen = {}
+    for name in names:
+        while name:
+            if seen.setdefault(name.casefold(), name) != name:
+                return True
+            name = name.rpartition("/")[0]
+    return False
+
+
 @contextmanager
 def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
     """Apply a unified diff from the disposable agent container and create a verified commit."""
@@ -397,11 +415,7 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
         # A macOS bind mount may alias names that differ only by case.
         with tempfile.NamedTemporaryFile(dir=checkout_root, prefix="case-probe-") as probe:
             if Path(probe.name).with_name(Path(probe.name).name.upper()).exists():
-                names = snapshot.git("ls-tree", "-rz", "--name-only", base_sha).split("\0")
-                # Also account for newly added or renamed paths in the patch.
-                patch_names = re.findall(rb"^\+\+\+ b/(.+)$", patch_bytes, re.MULTILINE)
-                names.extend(name.decode("utf-8", "replace") for name in patch_names)
-                if len({name.casefold() for name in names}) != len(set(names)):
+                if _case_collision(snapshot, base_sha, patch_bytes):
                     checkout_root = None  # Linux container tmpfs
     with (
         tempfile.TemporaryDirectory(prefix="issue-apply-", dir=checkout_root) as tmp_dir,

@@ -22,7 +22,7 @@ from menderbug.review.codex import (
     run_agent_codex,
     run_codex,
 )
-from menderbug.review.context import Snapshot
+from menderbug.review.context import STATIC_DIFF_LIMIT, Snapshot
 
 log = logging.getLogger("menderbug")
 ACK_EMOJI = "eyes"
@@ -214,6 +214,23 @@ def _agent_review_context(project, repo, sha):
     return digest, commands
 
 
+def review_range(version, previous):
+    base = version["base_commit_sha"]
+    start = base
+    mode = "首次全量"
+    if previous:
+        if previous["base_commit_sha"] == base:
+            start = previous["head_commit_sha"]
+            mode = "增量"
+        else:
+            mode = "合并基准变更，重新全量核对"
+    return start, mode
+
+
+def static_key(version, start):
+    return f"{version['base_commit_sha']} {start} {STATIC_DIFF_LIMIT}"
+
+
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     if "## Docker 验证" in read_report(path):
@@ -225,20 +242,25 @@ def review(project, iid, sha, path):
     label = project.policy.title(iid)
     version, previous, known = history(project, iid, sha, path)
     base = version["base_commit_sha"]
-    start = base
-    mode = "首次全量"
-    if previous:
-        if previous["base_commit_sha"] == base:
-            start = previous["head_commit_sha"]
-            mode = "增量"
-        else:
-            mode = "合并基准变更，重新全量核对"
+    start, mode = review_range(version, previous)
     repo = Snapshot(project, base, start, sha)
     platform = project.policy.platform
     is_fork = str(iid) in project.policy.fork_approvals
     use_agent = project.policy.review_mode == "agent" and not is_fork
-    changed, patch = repo.changes(
-        start, sha, preview=AGENT_PATCH_PREVIEW_LIMIT if use_agent else None
+    marker = path.with_suffix(".oversize")
+    try:
+        changed, patch = repo.changes(
+            start, sha, preview=AGENT_PATCH_PREVIEW_LIMIT if use_agent else None
+        )
+    except Failure as exc:
+        if str(exc) == "static_diff_too_large" and not use_agent:
+            marker.write_text(static_key(version, start))
+        raise
+    marker.unlink(missing_ok=True)
+    binary = (
+        repo.has_binary(start, sha)
+        if use_agent and len(patch) > AGENT_PATCH_PREVIEW_LIMIT
+        else "Binary files " in patch
     )
     if project.policy.review_mode == "agent" and is_fork:
         log.info("REVIEW_AGENT_FORK_FALLBACK %s sha=%s", label, sha)
@@ -345,7 +367,7 @@ def review(project, iid, sha, path):
     )
     if omitted:
         header += f"- 受上下文长度限制，截取或略过 {', '.join(omitted)}\n"
-    if "Binary files " in patch:
+    if binary:
         header += "- 二进制文件未做内容审查。\n"
     tmp = path.with_suffix(".tmp")
     tmp.write_text(header + "\n" + body + "\n\n" + checks.section(proof) + "\n")
@@ -417,6 +439,17 @@ def needs_work(project, iid, sha, *, current=True):
         return True
     if path.with_suffix(".sent.md").is_file():
         return False
+    marker = path.with_suffix(".oversize")
+    if marker.is_file() and (
+        policy.review_mode != "agent" or str(iid) in policy.fork_approvals
+    ):
+        try:
+            version, previous, _ = history(project, iid, sha, path)
+        except (ReviewError, Failure):
+            return False  # The next scan rechecks the comparison.
+        start, _ = review_range(version, previous)
+        if marker.read_text() == static_key(version, start):
+            return False
     if not preferred(path).is_file():
         return True
     if policy.provider != "github" or not current:
@@ -573,6 +606,9 @@ def worker():
                         if isinstance(exc, (ReviewError, Failure))
                         else type(exc).__name__
                     )
+                    if reason == "static_diff_too_large":
+                        log.error("REVIEW_OVERSIZE %s sha=%s", project.policy.title(iid), sha)
+                        break
                     if reason == "draft_mr":
                         log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
                         break
