@@ -66,6 +66,8 @@ def main(policies):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("another listener owns the state directory") from None
+        from menderbug import paths
+        paths.prepare_scratch(DATA)
         run(policies)
 
 

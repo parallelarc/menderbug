@@ -566,7 +566,9 @@ def resume_notes(project, skipped):
 
 def worker():
     while True:
+        checks.check_broker()
         project, iid, sha, path = jobs.get()
+        checks.check_broker()
         try:
             if isinstance(path, acceptance.Job):
                 try:

@@ -2053,7 +2053,9 @@ def record_failure(project, iid, reason, *, attempted_fp=None):
 
 def run_worker():
     while True:
+        checks.check_broker()
         project, iid, _ = jobs.get()
+        checks.check_broker()
         attempt_ctx = {}
         try:
             process(project, iid, _attempt=attempt_ctx)

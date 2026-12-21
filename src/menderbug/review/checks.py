@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import logging
 import os
 import queue
+import select
 import socket
 import subprocess
 import tempfile
@@ -13,6 +15,7 @@ import tomllib
 import uuid
 
 from menderbug.paths import APP
+from menderbug import paths
 from menderbug.projects import Failure
 from menderbug.review.context import pack_commit
 
@@ -33,14 +36,32 @@ def confirm_start(channel):
         raise Failure("cancelled_before_start")
 
 
+def check_broker():
+    if isinstance(BROKER, BrokerPool) and BROKER.supervised:
+        BROKER.check_channels()
+
+
 class BrokerPool:
     """Reserve a private request/response channel through the entire RPC."""
 
     def __init__(self, channels):
+        self.supervised = False
         self.channels = tuple(channels)
         self.available = queue.Queue()
         for channel in self.channels:
             self.available.put(channel)
+
+    def check_channels(self):
+        # The broker shuts down all endpoints before draining Docker calls.
+        # HUP/ERR are reported even without subscribing to readable data.
+        poll = select.poll()
+        for channel in self.channels:
+            poll.register(channel, 0)
+        if poll.poll(0):
+            logging.getLogger("menderbug").error("BROKER_DRAINING suspending worker until supervisor exits")
+            # Only enabled with the child monitor installed. It exits the
+            # listener when cleanup finishes, without charging a task retry.
+            threading.Event().wait()
 
     def request(self, request, fds=(), *, before_send=None, limit=65536):
         channel = self.available.get()
@@ -59,7 +80,13 @@ class BrokerPool:
                     raise
                 channel.sendall(b"ok")
                 response = channel.recv(limit)
+            if not response and self.supervised:
+                self.check_channels()
             return response
+        except OSError:
+            if self.supervised:
+                self.check_channels()
+            raise
         finally:
             self.available.put(channel)
 
@@ -281,7 +308,7 @@ def verify(repo, pid, sha, *, before_send=None):
         ):
             return {"status": "环境不可用", "sha": sha, "reason": "缺少有效的 uv.lock"}
         digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
-    with tempfile.TemporaryFile() as archive:
+    with tempfile.TemporaryFile(dir=paths.SCRATCH) as archive:
         pack_commit(repo, sha, archive)
         request = json.dumps([pid, sha, digest]).encode()
         raw = BROKER.request(

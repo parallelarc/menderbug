@@ -14,7 +14,7 @@ x-menderbug-runtime: &menderbug-runtime
     CODEX_HTTPS_PROXY: ${CODEX_HTTPS_PROXY:-}
     TZ: ${MENDERBUG_TZ:-UTC}
   tmpfs:
-    # Eight concurrent packs and their tar streams can occupy 1.5 GiB. Reserve space for candidate worktrees and check archives too.
+    # Eight concurrent packs and their tar streams can occupy 1.5 GiB. Large checkouts and test archives use private disk scratch.
     - /tmp:size=3g,mode=1777,nosuid,nodev
     - /home/menderbug/.codex:size=96m,mode=1777,nosuid,nodev
   volumes:
