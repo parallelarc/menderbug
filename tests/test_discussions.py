@@ -361,6 +361,8 @@ class DiscussionReview(unittest.TestCase):
         self.assertNotIn(OPINION, summary)
         from menderbug.publication import feishu
         self.assertEqual(feishu._headline(plan)[1], "orange")
+        policy = Policy("team/demo", 7, features=("review", "feishu"), feishu_review_mode="issues")
+        self.assertTrue(feishu.should_notify(policy, plan))
         new = "c" * 40 if HEAD != "c" * 40 else "d" * 40
         self.versions.append({"id": 2, "head_commit_sha": new, "base_commit_sha": BASE})
         self.repo.changes.return_value = ([], "")
