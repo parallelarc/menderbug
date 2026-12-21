@@ -396,11 +396,12 @@ def scan(project):
     member_cache = {}
     snapshots = {}
     complete_scan = True
-    for issue in assigned:
-        iid = project.policy.issue_id(issue)
-        if not is_open_and_assigned(project, issue, bot_id):
-            continue
-        seen.add(iid)
+    # Resolve assignment for the entire list before comment/API lookups.
+    # An interrupted comment scan must not hide later assigned Issues.
+    live = {project.policy.issue_id(issue): issue for issue in assigned
+            if is_open_and_assigned(project, issue, bot_id)}
+    seen.update(live)
+    for iid, issue in live.items():
         if iid in linked:
             continue
         try:
@@ -451,11 +452,9 @@ def scan(project):
     keys = [i for i in keys if i > cursor] + [i for i in keys if i <= cursor]
     batch = keys[:min(10, project.policy.queue_limit)]
     for iid in batch:
-        if not complete_scan and iid not in seen:
-            continue
         rec = linked[iid]
         try:
-            trigger = cycle.poll(project, iid, rec, bot, iid in seen)
+            trigger = cycle.poll(project, iid, rec, bot, iid in seen, live.get(iid))
             if trigger:
                 followups.append((iid, trigger))
             else:
@@ -626,7 +625,7 @@ def scan(project):
     queued = jobs.submit_batch(
         project,
         candidates,
-        partial=not complete_scan,
+        partial=not complete_scan or len(batch) < len(keys),
         accepted=accepted_iids,
     )
     for iid, rec_snap, conv_fp, latest_cid in ack_targets:

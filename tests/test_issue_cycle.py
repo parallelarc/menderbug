@@ -278,7 +278,6 @@ class IssueCycle(unittest.TestCase):
         self.row["base"]["sha"] = THIRD
         self.assertEqual(self.tick(), "ready")
         self.assertEqual(self.review.call_count, 2)
-        self.set_head(SECOND)
         self.issue["body"] = "changed"
         self.assertEqual(self.tick(), "paused")
         self.assertEqual(self.review.call_count, 2)
@@ -356,6 +355,24 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(len(self.request_notes), 1)
         self.assertEqual(self.append.call_count, 1)
         self.assertEqual(self.review.call_count, 2)
+
+    def test_legacy_pushing_records_charge_exactly_one_round(self):
+        from menderbug.issues import cycle
+        self.create()
+        for charged in (0, 1):
+            rec = worker.load_state(self.p)["issues"]["15"]
+            rec["cycle"].update(phase="pushing", round=charged)
+            turn = cycle.Turn(self.p, "15", rec)
+            turn.complete_repair({"sha": SECOND, "responses": {}, "role": "developer"})
+            self.assertEqual(turn.c["round"], 1)
+
+    def test_edited_issue_before_assignment_still_receives_pause_notice(self):
+        self.create()
+        self.issue["body"] = "changed"
+        self.assertEqual(self.tick(), "assignment_failed")
+        self.tick()
+        self.assertIn("正文已改变", self.issue_notes[-1]["body"])
+        self.review.assert_not_called()
 
     def test_before_push_crash_preserves_only_round(self):
         self.create(issue_repair_rounds=1)

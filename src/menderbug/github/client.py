@@ -101,7 +101,9 @@ def request(token, path, payload=None, method=None, cache=None):
                 if reset.isdecimal() and res.getheader("X-RateLimit-Remaining") == "0":
                     until = max(until, int(reset) + 1)
                 BACKOFF[quota] = until
-                raise RateLimited(until)
+                error = RateLimited(until)
+                error.before_send = True
+                raise error
         if not 200 <= res.status < 300:
             raise Failure(f"github_http_{res.status}")
         data = json.load(res)
