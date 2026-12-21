@@ -1,5 +1,7 @@
 """Read submitted PR feedback and platform-linked issues in the target repository."""
 
+from datetime import datetime, timedelta
+
 from menderbug.review.discussions import MAX_PAGES, number, visible
 
 THREADS = """
@@ -146,3 +148,61 @@ def read(project, iid, evidence):
 
 def comments(project, iid, evidence, scope):
     return recent(project, f"/issues/{iid}/comments", evidence, scope)
+
+
+def changes(project, iid, inbox):
+    """Resume ascending review pages and overlap the last second of both comment feeds."""
+    cursor = inbox.cursor
+    start = cursor.get("review_page", 1)
+    cache = project.cache if project._use_read_cache else None
+    pending = False
+    # Reviews have no since filter. Retain the last (possibly full) page and
+    # never advance past an unpublished review on the shared account.
+    rows = project.pages(f"/pulls/{iid}/reviews", cache=cache, page=start)
+    for index, row in enumerate(rows):
+        ident = number(row["id"])
+        state = row.get("state")
+        if state == "PENDING":
+            pending = True
+        if not pending:
+            cursor["review_page"] = start + index // 100
+        if state in ("CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"):
+            ref = f"review-{ident}"
+            if inbox.take(ref, row, state) and state != "DISMISSED":
+                inbox.add(ref, row)
+
+    def comments(kind, path):
+        last = cursor.get(kind)
+        latest = last or ""
+        incomplete = kind == "inline" and pending
+        if last:
+            since = datetime.fromisoformat(last) - timedelta(seconds=1)
+            path += "?since=" + since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        for note in project.pages(path, cache=cache):
+            review = note.get("pull_request_review_id")
+            if review and f"review-{number(review)}" not in inbox.versions:
+                # A draft may have appeared between reads. Revisit the
+                # overlapped interval after the review is submitted.
+                incomplete = True
+                continue
+            stamp = note.get("updated_at") or note.get("created_at")
+            if stamp:
+                latest = max(latest, stamp)
+            ref = f"{kind}-{number(note['id'])}"
+            if inbox.take(ref, note):
+                yield ref, note
+        if latest and not incomplete:
+            cursor[kind] = latest
+
+    for ref, note in comments("comment", f"/issues/{iid}/comments"):
+        inbox.add(ref, note)
+    for ref, note in comments("inline", f"/pulls/{iid}/comments"):
+        parent = note.get("in_reply_to_id")
+        root = number(parent or note["id"])
+        original = project.api(f"/pulls/comments/{root}") if parent else None
+        location = original or note
+        inbox.add(
+            ref, note, root=root, parent=original, path=location.get("path"),
+            line=location.get("line") or location.get("original_line"),
+            side="old" if location.get("side") == "LEFT" else "new",
+        )

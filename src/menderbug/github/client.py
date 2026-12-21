@@ -152,9 +152,8 @@ class GitHubProject:
     def api(self, endpoint, payload=None, method=None, cache=None):
         return request(self.token, self.root + endpoint, payload, method, cache)
 
-    def pages(self, endpoint, cache=None):
+    def pages(self, endpoint, cache=None, *, page=1):
         sep = "&" if "?" in endpoint else "?"
-        page = 1
         while True:
             rows = self.api(f"{endpoint}{sep}per_page=100&page={page}", cache=cache)
             if not isinstance(rows, list):
@@ -333,7 +332,9 @@ class GitHubProject:
                 continue
             rest = cached_path[len(prefix) :]
             iid_part, sep, tail = rest.partition("/comments")
-            if sep and iid_part.isdecimal() and iid_part not in active_issue_ids:
+            # The incremental PR comment feed shares this endpoint. Its
+            # entries expire through the bounded ETag cache instead.
+            if sep and not tail.startswith("?since=") and iid_part.isdecimal() and iid_part not in active_issue_ids:
                 stale.append(cached_path)
         for key in stale:
             self.cache.pop(key, None)

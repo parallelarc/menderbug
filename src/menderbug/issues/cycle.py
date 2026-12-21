@@ -1,10 +1,11 @@
 """Durable, one-turn-at-a-time handoff between Issue development and acceptance review."""
 
+from copy import deepcopy
 import logging
 import subprocess
 import time
 
-from menderbug.issues import agent, worker, workspace
+from menderbug.issues import agent, feedback, worker, workspace
 from menderbug.issues.messages import check_outbound_field, safe_outbound_text
 from menderbug.projects import Failure, is_draft, row_assignees
 from menderbug.review import acceptance, checks, codex, context
@@ -115,7 +116,15 @@ def poll(project, iid, rec, bot, assigned, issue=None):
             return None
         if head == cycle["head"]:
             if phase == "ready" and not changed_base and not changed_issue and not cycle.get("outbox") and not project.conflicted(row):
-                return None
+                # Idle cycles own no worker. Serialize cursor updates with both
+                # workers and reject snapshots taken before a concurrent turn.
+                folder = worker.REPORTS / str(project.id) / f"issue-{iid}"
+                with worker.issue_lock(folder, blocking=False) as acquired:
+                    if not acquired or worker.load_state(project)["issues"].get(iid) != rec:
+                        return None
+                    if not Turn(project, iid, rec).discover():
+                        return None
+                    phase = cycle["phase"]
             if phase in ("paused", "assignment_failed") and not cycle.get("outbox") and not _resume(project, iid, cycle):
                 return None
             if cycle.get("retry_after", 0) > time.time():
@@ -225,11 +234,30 @@ class Turn:
         self.c.setdefault("reactions", []).append(emoji)
         self.save()
 
+    def discover(self):
+        c = self.c
+        before = deepcopy(c.get("feedback"))
+        if not feedback.sync(self.project, self.number, c):
+            if before != c["feedback"]:
+                self.save()
+            return False
+        if c["phase"] == "ready":
+            body = "收到新的审查意见，旧版通过结论已失效。正在逐项核实，请暂缓合并。"
+            self.transition("repair", [("request", body), ("issue", body)])
+        elif c["phase"] == "review":
+            self.transition("repair")
+        else:
+            self.save()
+        return True
+
     def flush(self):
         """Persist the entire decision before posting. Reconcile lost responses by author and body."""
         c, p = self.c, self.project
         while c.get("outbox"):
             target, message = c["outbox"][0]
+            source = c.get("sources", {}).get(target)
+            if source:
+                message = f"回应 {source}\n\n{message}"
             if c.get("watermark", 0) is None:
                 c["watermark"] = max((int(n["id"]) for n in p.issue_comments(self.iid)), default=0)
                 self.save()
@@ -238,25 +266,44 @@ class Turn:
                 f"{message}\n\n提交 `{c['head']}` · 第 {c['round']} 轮\n\n{marker}", p.policy.host
             )
             self.live()
-            if target in ("issue", "request"):
+            github = p.policy.provider == "github"
+            if target in ("issue", "request") or (source and target not in c["threads"]):
                 issue = target == "issue"
                 number = self.iid if issue else self.number
                 read = p.issue_comments if issue else p.request_comments
                 post = p.post_issue_comment if issue else p.post_request_comment
-                if not any(
-                    p.policy.author_id(note) == c["bot_id"] and note["body"].strip() == body
-                    for note in read(number)
-                ):
+                found = next((
+                    note["id"] for note in read(number)
+                    if p.policy.author_id(note) == c["bot_id"] and note["body"].strip() == body
+                ), None)
+                kind = "comment" if github else "note"
+                if found and not issue:
+                    feedback.published(c, f"{kind}-{found}", body)
+                # Check again after B and before each merge notice, including
+                # retries where the previous POST may already have succeeded.
+                if c["phase"] == "ready" and target in ("issue", "request") and self.discover():
+                    continue
+                if not found:
                     self.live()
-                    post(number, body, bot_id=c["bot_id"])
+                    ident, _ = post(number, body, bot_id=c["bot_id"])
+                    if not issue:
+                        feedback.published(c, f"{kind}-{ident}", body)
             else:
                 root = c["threads"].get(target)
-                note_id = p.discuss(
+                result = p.discuss(
                     self.number, c["bot_id"], body, self.live,
                     root=root, finding=c["findings"][target],
+                    **({} if github else {"with_note_id": True}),
                 )
+                thread, note_id = (result, result) if github else result
+                kind = "inline" if github else "note"
+                feedback.published(c, f"{kind}-{note_id}", body)
                 if root is None:
-                    c["threads"][target] = note_id
+                    c["threads"][target] = thread
+            if target != "issue":
+                # Preserve the verified receipt even if the head moves
+                # before the next live check invalidates this outbox.
+                self.save()
             self.live()
             if target != "issue":
                 self.react("rocket")
@@ -362,6 +409,7 @@ class Turn:
 
     def complete_repair(self, proposal):
         c = self.c
+        c.pop("feedback_pending", None)
         c.pop("proposal", None)
         c["head"] = proposal["sha"]
         c.pop("target", None)
@@ -381,6 +429,10 @@ class Turn:
             self.pause("已达修复轮次上限，请确认剩余问题的处理方案。")
             return
         pending = _open(c["findings"])
+        if c.get("after_repair") and c.get("feedback_pending"):
+            # Earlier answers still await B. Don't post them again when a
+            # second batch arrives during development or push recovery.
+            pending = {key: pending[key] for key in c["feedback_pending"]}
         payload = {
             **c["requirements"], "base_sha": head,
             "repair": {"request": self.number, "findings": pending, "history": c["history"]},
@@ -451,6 +503,8 @@ class Turn:
                 return
             self.react("eyes")
             latest, _ = self.live()
+            if self.discover():
+                return
             self.review(latest)
             self.flush()
             return
@@ -514,6 +568,7 @@ class Turn:
             c["issue_fp"] = worker.issue_fingerprint(p.issue(self.iid))
             c.pop("target", None)
             c.pop("dispute", None)
+            c.pop("feedback_pending", None)
             c.update(round=0, stalled=False, after_repair=False, watermark=int(note["id"]))
             self.transition("review")
         if p.conflicted(row):
@@ -523,6 +578,10 @@ class Turn:
             self.pause("源分支与目标分支冲突，请先解决冲突。", discussions=notices)
         self.flush()
         if c["phase"] in ("review", "repair"):
+            self.live()
+            self.discover()
+            if c["phase"] == "review" and c.get("feedback_pending"):
+                self.transition("repair")
             if c["phase"] == "review":
                 from menderbug.review import worker as reviews
                 reviews.jobs.submit(p, self.number, c["head"], acceptance.Job(self.iid, c["sequence"]))

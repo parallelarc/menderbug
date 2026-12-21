@@ -16,6 +16,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
 # With "issues", configure checks.toml for independent review before human merge.
 # Issue and review sessions resume separately. See docs/operations.md for retention.
+# New feedback on a bot-created request can resume the assigned Issue even at the same commit.
 # issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
 # issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }

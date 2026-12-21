@@ -1327,7 +1327,7 @@ def _deliver_commit(spec: DeliverySpec):
             "issue_fp": turn.issue_fp,
             "history": [{"role": "developer", "sha": spec.commit_sha,
                          "summary": spec.summary, "checks": spec.checks_status}],
-            "findings": {}, "threads": {}, "round": 0, "sequence": 0,
+            "findings": {}, "threads": {}, "feedback": {}, "round": 0, "sequence": 0,
         }
     _save_issue_record(project, iid, pending)
     _finish_pending_comment(project, iid, bot_id, pending)

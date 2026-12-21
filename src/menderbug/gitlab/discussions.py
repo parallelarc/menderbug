@@ -106,3 +106,56 @@ def read(project, iid, evidence):
                             evidence.groups[scope] = group
                     else:
                         evidence.missing.add(scope)
+
+
+def changes(project, iid, inbox):
+    """Read the updated tail. Only resolve discussions for newly observed threaded notes."""
+    cursor = inbox.cursor
+    reviewers = set()
+    for item in project.pages(f"/{iid}/reviewers"):
+        ref = f"reviewer-{number(item['user']['id'])}"
+        reviewers.add(ref)
+        state = item["state"].upper()
+        if state == "REQUESTED_CHANGES":
+            state = "CHANGES_REQUESTED"
+        if inbox.take(ref, item, state):
+            inbox.add(ref, item)
+    for ref in list(inbox.versions):
+        if ref.startswith("reviewer-") and ref not in reviewers:
+            del inbox.versions[ref]
+
+    last = cursor.get("notes", "")
+    threaded = {}
+    for note in project.pages(f"/{iid}/notes?order_by=updated_at&sort=desc", per_page=10 if last else 100):
+        stamp = note.get("updated_at") or note.get("created_at")
+        if stamp and stamp < last:
+            break
+        if stamp:
+            cursor["notes"] = max(stamp, cursor.get("notes", ""))
+        ident = number(note["id"])
+        ref = f"note-{ident}"
+        if not inbox.take(ref, note):
+            continue
+        if note.get("type") in ("DiffNote", "DiscussionNote") or note.get("position"):
+            threaded[ident] = ref
+        else:
+            inbox.add(ref, note)
+    if not threaded:
+        return
+    for discussion in project.pages(f"/{iid}/discussions"):
+        notes = discussion["notes"]
+        for note in notes:
+            ref = threaded.pop(note["id"], None)
+            if not ref or not all(map(visible, (discussion, notes[0], note))):
+                continue
+            position = notes[0].get("position") or {}
+            inbox.add(
+                ref, note, root=discussion["id"], parent=notes[0] if note is not notes[0] else None,
+                path=position.get("new_path") or position.get("old_path"),
+                line=position.get("new_line") or position.get("old_line"),
+                side="old" if position.get("old_line") and not position.get("new_line") else "new",
+            )
+        if not threaded:
+            return
+    # A newly posted note may not yet be present in the discussions API.
+    raise ValueError("missing discussion for new note")
