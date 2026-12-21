@@ -65,7 +65,7 @@ CREDENTIAL_BYTE_PATTERNS = tuple(
     re.compile(pat.pattern.encode("ascii"), pat.flags & re.IGNORECASE)
     for pat in CREDENTIAL_PATTERNS
 )
-HOST_PATH_PATTERNS = (re.compile(r"/(?:Users|home)/[^\s\"'`<>)\]]+"),)
+_HOST_PATH = re.compile(r"/(?:Users|home)/[^\s\"'`<>)\]]+")
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
@@ -76,6 +76,7 @@ def _redact_pem_blocks(text):
         return text
     out = []
     pos = 0
+    no_more_ends = False
     while True:
         begin = _PEM_BEGIN_RE.search(text, pos)
         if begin is None:
@@ -83,25 +84,27 @@ def _redact_pem_blocks(text):
             break
         out.append(text[pos : begin.start()])
         out.append("[REDACTED]")
-        end = _PEM_END_RE.search(text, begin.end())
+        end = None if no_more_ends else _PEM_END_RE.search(text, begin.end())
         if end is not None:
             pos = end.end()
             continue
-        # Truncated PEM without END marker: consume contiguous base64/header lines.
+        # Avoid searching the same tail again for each additional orphaned BEGIN.
+        no_more_ends = True
         cursor = begin.end()
         while cursor < len(text):
             nl = text.find("\n", cursor)
             line_end = len(text) if nl < 0 else nl + 1
-            stripped = text[cursor:line_end].strip()
-            if stripped and (
-                re.match(r"^[+-]?(?:Proc-Type|DEK-Info|Key-Info|Originator-ID-[A-Za-z]+):", stripped)
-                or re.fullmatch(r"[A-Za-z0-9+/=_-]+", stripped)
+            # A diff prefix precedes the file's own indentation. PEM headers
+            # and their base64 payload can also be separated by blank lines.
+            line = text[cursor:line_end].strip()
+            if line.startswith(("+", "-")):
+                line = line[1:].lstrip()
+            if line and not (
+                re.match(r"^(?:Proc-Type|DEK-Info|Key-Info|Originator-ID-[A-Za-z]+):", line, re.I)
+                or re.fullmatch(r"[A-Za-z0-9+/=_-]+", line)
             ):
-                cursor = line_end
-            elif not stripped and cursor == begin.end():
-                cursor = line_end
-            else:
                 break
+            cursor = line_end
         if cursor > begin.end() and text[cursor - 1] == "\n":
             out.append("\n")
         pos = cursor
@@ -208,20 +211,19 @@ def redact_known(text, secrets, *, repository_paths=()):
     for pat in CREDENTIAL_PATTERNS:
         cleaned = pat.sub("[REDACTED]", cleaned)
 
-    def home(match):
-        if repository_paths:
-            # Only exempt a complete token from the Git inventory, never an
-            # arbitrary suffix of an absolute path or a URL.
-            start = match.start()
-            while start and not match.string[start - 1].isspace():
-                start -= 1
-            if match.string[start:match.end()] in repository_paths:
-                return match.group()
-        return "[REDACTED]"
+    def clean_token(match):
+        token = match.group()
+        if token in repository_paths:
+            return token
+        return _HOST_PATH.sub("[REDACTED]", token)
 
-    for pat in HOST_PATH_PATTERNS:
+    if repository_paths and _HOST_PATH.search(cleaned):
+        # Visit each whitespace-delimited token once. In particular, compact
+        # JSON may contain thousands of matches within a single token.
         if cleaned not in repository_paths:
-            cleaned = pat.sub(home, cleaned)
+            cleaned = re.sub(r"\S+", clean_token, cleaned)
+    else:
+        cleaned = _HOST_PATH.sub("[REDACTED]", cleaned)
     for secret_val in secrets:
         if secret_val in cleaned:
             cleaned = cleaned.replace(secret_val, "[REDACTED]")

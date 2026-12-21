@@ -104,17 +104,40 @@ def evidence_json(data):
 
     secrets = agent.collect_live_secrets()
 
+    # Context and base rules include unchanged imports, cards and parent
+    # AGENTS files. Only inventory keys originate from the Git snapshot.
     paths = set()
+
+    def relative(name):
+        return (
+            isinstance(name, str)
+            and not any(part in ("", ".", "..") for part in name.split("/"))
+            and not any(c in name for c in ("\\", "\n", "\r", "\0"))
+        )
+
     for name in data.get("changed", ()):
-        if (isinstance(name, str) and not any(part in ("", ".", "..") for part in name.split("/"))
-                and not any(c in name for c in ("\\", "\n", "\r", "\0"))):
-            paths.update(prefix + name for prefix in ("", "a/", "b/", "head/", "base/"))
+        if relative(name):
+            paths.update(prefix + name for prefix in ("", "a/", "b/"))
+    for field in ("context", "base_rules", "limited_context"):
+        for key in data.get(field, ()):
+            if relative(key) and key.startswith(("base/", "head/")):
+                paths.add(key)
 
     def clean(value, *, inventory=()):
         if isinstance(value, str):
             return agent.redact_known(value, secrets, repository_paths=inventory)
         if isinstance(value, dict):
-            return {clean(key, inventory=inventory): clean(item) for key, item in value.items()}
+            result = {}
+            serial = 0
+            for key, item in value.items():
+                label = clean(key, inventory=inventory)
+                # Distinct credential-bearing names can have the same safe
+                # label. Preserve each piece of evidence without reusing raw keys.
+                while label in result:
+                    serial += 1
+                    label = f"[REDACTED-{serial}]"
+                result[label] = clean(item)
+            return result
         if isinstance(value, (list, tuple)):
             return [clean(item, inventory=inventory) for item in value]
         return value

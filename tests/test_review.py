@@ -108,6 +108,58 @@ class Inputs(unittest.TestCase):
             for secret in ("A" * 48, "X" * 32, "/Users/someone", "BEGIN PRIVATE KEY"):
                 self.assertNotIn(secret, prompt)
 
+    def test_truncated_indented_pem_in_diff_does_not_leak_or_hide_later_code(self):
+        for sign in ("+", "-", " "):
+            with self.subTest(sign=sign):
+                lines = [
+                    "key: |", "    -----BEGIN RSA PRIVATE KEY-----",
+                    "    Proc-Type: 4,ENCRYPTED", "    DEK-Info: AES-256-CBC,00112233",
+                    "", *["    " + "B" * 64] * 5, "public: still-visible",
+                ]
+                diff = "\r\n".join(sign + line for line in lines)
+                data = {"changed": ["test.yml"], "patch": diff}
+                with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+                    for build in (codex.review_prompt, codex.agent_review_prompt):
+                        prompt = build(data)
+                        self.assertIn("public: still-visible", prompt)
+                        for private in ("BEGIN RSA", "ENCRYPTED", "00112233", "B" * 32):
+                            self.assertNotIn(private, prompt)
+
+    def test_review_compact_json_paths_stay_within_linear_processing_budget(self):
+        import time
+
+        path = "src/home/components.tsx"
+        # No whitespace separates these tokens. Re-scanning the prefix for
+        # each path would visit over 100 million characters on this one line.
+        line = json.dumps(["/home/user/private"] * 3200, separators=(",", ":"))
+        data = {"changed": [path], "patch": f"+++ b/{path}\n+{line}"}
+        with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+            start = time.process_time()
+            prompt = codex.review_prompt(data)
+            cpu = time.process_time() - start
+        self.assertNotIn("/home/user", prompt)
+        self.assertIn(path, prompt)
+        self.assertLess(cpu, 1.0)
+
+    def test_review_keeps_distinct_unchanged_rules_and_imports_after_redaction(self):
+        rules = {"base/src/home/AGENTS.md": "parent", "base/src/home/sub/AGENTS.md": "child"}
+        imports = {"head/src/home/lib.py": "lib", "head/src/home/impl.py": "implementation"}
+        data = {
+            "changed": ["src/home/sub/app.py"],
+            "base_rules": rules, "context": dict(imports), "limited_context": list(rules),
+        }
+        for letter in ("A", "B"):
+            data["context"]["head/lib/" + "ghp_" + letter * 30] = "file-" + letter
+        with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+            for build in (codex.review_prompt, codex.agent_review_prompt):
+                prompt = build(data)
+                clean = json.loads(prompt.splitlines()[-1])
+                self.assertEqual(clean["base_rules"], rules)
+                self.assertEqual(clean["limited_context"], list(rules))
+                self.assertCountEqual(clean["context"].values(), [*imports.values(), "file-A", "file-B"])
+                self.assertTrue(imports.items() <= clean["context"].items())
+                self.assertNotIn("ghp_", prompt)
+
     def test_relative_paths_map_back_to_findings_in_both_modes(self):
         path = "src/home/components.tsx"
         data = {
