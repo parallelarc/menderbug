@@ -198,6 +198,21 @@ class IssueCycle(unittest.TestCase):
         self.assertIn("连续两次", self.issue_notes[-1]["body"])
         self.assertEqual(self.append.call_count, 2)
 
+    def test_base_only_review_preserves_stall_and_legacy_repair_count(self):
+        self.create()
+        unchanged = verdict(finding("边界", "F1", "unchanged"))
+        self.review.side_effect = [verdict(finding("边界")), unchanged, unchanged, unchanged]
+        self.solve.return_value = solve("F1")
+        for phase in ("repair", "review", "repair"):
+            self.assertEqual(self.tick(), phase)
+        self.row["base"]["sha"] = "e" * 40
+        self.assertEqual(self.tick(), "repair")
+        self.assertTrue(self.state()["stalled"])
+        self.assertEqual(self.tick(), "review")
+        worker.update_state(self.p, lambda state: state["issues"]["15"]["cycle"].pop("after_repair"))
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual(self.append.call_count, 2)
+
     def test_two_partial_repairs_then_manual_merge(self):
         self.create()
         self.review.side_effect = [

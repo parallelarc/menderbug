@@ -144,6 +144,13 @@ class Turn:
         self.bot = {"id": self.c["bot_id"]}
         if "issue_fp" not in self.c and rec.get("approved_issue_fp"):
             self.c["issue_fp"] = rec["approved_issue_fp"]
+        if self.c["phase"] == "review" and "after_repair" not in self.c:
+            latest = self.c["history"][-1] if self.c["history"] else {}
+            self.c["after_repair"] = (
+                latest.get("role") == "developer" and "responses" in latest
+                and latest.get("sha") == self.c["head"]
+                and isinstance(latest.get("checks"), str)
+            )
         if self.c["phase"] == "pushing" and "count_on_confirmation" not in self.c:
             # Earlier versions differed on whether entering pushing consumed
             # a round. Reconstruct successful repairs since the last resume.
@@ -336,7 +343,9 @@ class Turn:
             elif c.get("after_repair") and prior and prior.keys() == pending.keys() and c.get("stalled"):
                 self.pause("连续两次修复未减少相同的待处理项，请确认修改方案。", discussions=notes)
             else:
-                c["stalled"] = bool(c.pop("after_repair", False) and prior and prior.keys() == pending.keys())
+                unchanged = prior and prior.keys() == pending.keys()
+                c["stalled"] = bool(unchanged and (c.get("after_repair") or c.get("stalled")))
+                c["after_repair"] = False
                 self.transition("repair", notes)
                 return
         else:
@@ -459,10 +468,11 @@ class Turn:
                 c["round"] += 1
             c.pop("target", None)
             was_ready = c["phase"] in ("ready", "superseded")
+            if head != c["head"]:
+                c["stalled"] = False
+                c["after_repair"] = False
             c["head"] = head
             c.pop("proposal", None)
-            c["stalled"] = False
-            c["after_repair"] = False
             if c["phase"] in ("paused", "assignment_failed"):
                 # Never bind an old review or a reply to a new revision.
                 c["outbox"] = [item for item in c.get("outbox", []) if item[0] == "issue"]
