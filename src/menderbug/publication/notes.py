@@ -121,6 +121,32 @@ class Report:
     open_discussions: str = ""
 
 
+def _test_summary(status, docker):
+    if status == "环境不可用":
+        return "Docker 测试环境不可用，未执行测试"
+    if status != "通过":
+        return "Docker 检查" + status
+
+    current = docker.partition("**比较基线")[0]
+    result = re.search(
+        r"(?m)^    (\d+) passed(?:, (\d+) skipped)? in [0-9.]+s$", current
+    )
+    if result:
+        return f"Docker 测试通过 · {result[1]} 项通过" + (
+            f" · {result[2]} 项跳过" if result[2] else ""
+        )
+
+    # checks.section indents all three unittest lines, including the blank one.
+    if current.count("\n    Ran ") == 1:
+        run = re.search(
+            r"(?m)^    Ran ([0-9]+) tests? in [0-9]+(?:\.[0-9]+)?s\n *\n    OK$",
+            current,
+        )
+        if run:
+            return f"Docker 测试通过 · {run[1]} 项通过"
+    return "Docker 检查通过"
+
+
 def parse(project, iid, sha, body):
     if not project.policy.allows(iid) or not re.fullmatch(SHA, sha):
         raise Failure("review_not_authorized")
@@ -155,17 +181,7 @@ def parse(project, iid, sha, body):
     )
     if not status:
         raise Failure("missing_review_evidence")
-    tests = "Docker 检查" + status[1]
-    if status[1] == "环境不可用":
-        tests = "Docker 测试环境不可用，未执行测试"
-    result = re.search(
-        r"(?m)^    (\d+) passed(?:, (\d+) skipped)? in [0-9.]+s$",
-        docker.split("**比较基线")[0],
-    )
-    if status[1] == "通过" and result:
-        tests = f"Docker 测试通过 · {result[1]} 项通过" + (
-            f" · {result[2]} 项跳过" if result[2] else ""
-        )
+    tests = _test_summary(status[1], docker)
     entries = []
     for m in ENTRY.finditer(findings):
         pr, key, title, kind, name, line, deleted, detail = m.groups()

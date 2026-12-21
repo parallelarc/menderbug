@@ -5,6 +5,7 @@ enabled = true
 
 [12345]
 use_uv_lock = false
+# A complete unittest result ending in plain OK supplies the review summary's pass count.
 commands = ["python -m unittest discover -s tests"]
 
 # GitHub keys include the provider prefix.

@@ -9,9 +9,56 @@ from menderbug.github.publisher import GitHubPublisher
 from menderbug.gitlab import publisher as gitlab
 from menderbug.projects import Failure, Policy
 from menderbug.publication import delivery, notes
+from menderbug.review import checks
 
 BASE, HEAD = "a" * 40, "b" * 40
 ACCOUNT = {"id": 42}
+
+
+class ReviewSummary(unittest.TestCase):
+    def summary(
+        self, *outputs, provider="github", status="通过", command="python -m unittest",
+        baseline=None,
+    ):
+        policy = Policy("team/demo", 7, provider=provider, auto_review=True, review_mrs="all")
+        project = Mock(id=policy.key, policy=policy)
+
+        def step(output, code=0):
+            return {"command": command, "exit": code, "seconds": 0.1, "output": output}
+
+        runs = [step(output, int(status == "失败")) for output in outputs]
+        proof = {"sha": HEAD, "status": status, "runs": runs}
+        if baseline is not None:
+            proof["comparison"] = {"sha": BASE, "status": "通过", "runs": [step(baseline)]}
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / f"{HEAD}.md"
+        path.write_text(
+            f"# {policy.title(1)} · {HEAD[:12]}\n\n"
+            f"- 增量 · {policy.platform} 版本 2 · 0 个文件\n"
+            f"- 比较 `{BASE}` → `{HEAD}`，{policy.mr_kind} 基准 `{BASE}`\n"
+            "- 审查方式 无净变化，未调用模型\n\n"
+            + checks.section(proof) + "\n"
+        )
+        return notes.Plan(project, 1, HEAD, path).summary().splitlines()
+
+    def test_unittest_success_in_docker_section(self):
+        for provider, count, noun in (("github", 5, "tests"), ("gitlab", 1, "test")):
+            with self.subTest(provider=provider):
+                output = f"------\nRan {count} {noun} in 0.012s\n\nOK"
+                summary = self.summary(output, provider=provider)
+                self.assertIn(f"Docker 测试通过 · {count} 项通过", summary)
+
+    def test_unittest_requires_complete_current_success(self):
+        run = "Ran 5 tests in 0.012s"
+        baseline = "Ran 9 tests in 0.012s\n\nOK"
+        for output in (run, "OK", run + "\n\nFAILED", run + "\n\nOK (expected failures=1)"):
+            with self.subTest(output=output):
+                self.assertIn("Docker 检查通过", self.summary(output, baseline=baseline))
+        self.assertIn("Docker 检查失败", self.summary(run + "\n\nOK", status="失败"))
+        self.assertIn("Docker 检查通过", self.summary(run + "\n\nOK", baseline))
+
+    def test_pytest_counts_are_preserved(self):
+        summary = self.summary("3 passed, 2 skipped in 0.12s", command="pytest")
+        self.assertIn("Docker 测试通过 · 3 项通过 · 2 项跳过", summary)
 
 
 class Publication(unittest.TestCase):

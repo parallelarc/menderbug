@@ -22,6 +22,8 @@ docker compose run --rm --build preflight && \
 
 预检输出中的 `checks=True` 表示已为该仓库加载测试配置，不代表依赖镜像已齐全或测试已通过。取消某个仓库的测试只需从 `checks.toml` 移除其项目表再重新执行上面的预检与重建命令，已有测试镜像和依赖会保留。
 
+当前提交验证通过时，审查摘要会从 pytest 或 unittest 的结果中提取测试数量。例如，unittest 输出 `Ran 5 tests in 0.012s`、空行和 `OK` 时，摘要显示「Docker 测试通过 · 5 项通过」。含跳过项的 unittest 结果或不完整的输出仍显示「Docker 检查通过」。比较基线的结果不计入摘要。
+
 ## 准备可信依赖
 
 以下流程适用于 Linux ARM64 和 CPython 3.12。先构建一次离线工具镜像，下载在一次性容器中完成，构建时核对 wheel 摘要：
