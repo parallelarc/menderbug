@@ -334,6 +334,28 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.append.call_count, 1)
         self.assertEqual(self.review.call_count, 2)
 
+    def test_before_push_crash_preserves_only_round(self):
+        self.create(issue_repair_rounds=1)
+        self.review.return_value = verdict(finding("边界"))
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "repair")
+        self.append.side_effect = InterruptedError()
+        self.assertEqual(self.tick(), "pushing")
+        self.assertEqual(self.state()["round"], 0)
+        self.append.side_effect = self.push
+        with patch("menderbug.issues.cycle.time.time", return_value=10**11):
+            self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["round"], 1)
+
+    def test_owner_can_resume_shared_github_account(self):
+        self.create()
+        self.review.side_effect = [verdict(decision="blocked"), verdict(decision="approve")]
+        self.assertEqual(self.tick(), "paused")
+        self.p.is_trusted_commenter.return_value = False
+        self.post(self.issue_notes, "继续修复")
+        self.issue_notes[-1]["author_association"] = "OWNER"
+        self.assertEqual(self.tick(), "ready")
+
     def test_no_assignment_no_review_no_repeated_assignment(self):
         self.create()
         self.p.api.side_effect = Failure("denied")

@@ -53,8 +53,15 @@ def _resume(project, iid, cycle):
         if (
             int(note["id"]) > cycle.get("watermark", 0)
             and worker.comment_body(note).strip().splitlines()[:1] == ["继续修复"]
-            and project.policy.author_id(note) != cycle["bot_id"]
-            and project.is_trusted_commenter(note, cycle["bot_id"])
+            and (
+                project.is_trusted_commenter(note, cycle["bot_id"])
+                or (
+                    project.policy.provider == "github"
+                    and project.policy.author_id(note) == cycle["bot_id"]
+                    and note.get("author_association") == "OWNER"
+                    and note["body"].strip() == "继续修复"
+                )
+            )
         ):
             return note
     return None
@@ -313,6 +320,7 @@ class Turn:
         c = self.c
         c.pop("proposal", None)
         c["head"] = proposal["sha"]
+        c["round"] += 1
         c["history"].append(proposal)
         notes = [
             (key, f"**开发回复 {key} · {proposal['checks']}**\n\n{self.text(evidence)}")
@@ -358,7 +366,6 @@ class Turn:
                 return
             c["dispute"] = head
             c.setdefault("disputed_heads", []).append(head)
-            c["round"] += 1
             proposal["checks"] = "异议，未改代码"
             self.complete_repair(proposal)
             return
@@ -379,7 +386,6 @@ class Turn:
                 raise Failure("verification_unavailable_or_failed")
             proposal.update(sha=sha, files=files, checks="断网验证通过")
             c["proposal"] = proposal
-            c["round"] += 1
             self.transition("pushing")
             self.live()
             workspace.append_commit(p, git, sha, self.rec["branch"], head)

@@ -437,6 +437,7 @@ class FeishuDelivery(unittest.TestCase):
         project, path = self.make_project(review_mode="all", publish="all")
         path.with_suffix(".sent.md").write_text("sent\n")
         with (
+            patch("menderbug.issues.worker.DATA", self.root),
             patch.object(worker, "review"),
             patch.object(
                 worker.delivery,
