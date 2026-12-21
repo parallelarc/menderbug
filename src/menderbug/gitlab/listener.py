@@ -9,7 +9,7 @@ from urllib.parse import quote
 from websockets.sync.client import connect
 
 from menderbug.paths import DATA
-from menderbug.projects import HOST, Failure, bot_token, is_draft
+from menderbug.projects import HOST, Failure, is_draft
 from menderbug.review import worker
 
 PIPELINES = """subscription {ciPipelineStatusesUpdated(projectId:"gid://gitlab/Project/%d")
@@ -492,7 +492,7 @@ def listen(project, ready):
         origin="https://" + HOST,
         subprotocols=["actioncable-v1-json"],
         proxy=None,
-        additional_headers={"Authorization": "Bearer " + bot_token(project.id)},
+        additional_headers={"Authorization": "Bearer " + project.token},
         open_timeout=12,
         ping_interval=None,  # Action Cable already sends heartbeats monitored by recv().
         close_timeout=3,

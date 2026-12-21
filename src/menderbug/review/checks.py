@@ -63,6 +63,8 @@ def set_profiles(profiles):
 def local_checks(pid):
     if ACTIVE_PROFILES is not None:
         return ACTIVE_PROFILES.get(str(pid))
+    if not CONFIG.is_file():
+        return None
     return load_config().get(str(pid))
 
 

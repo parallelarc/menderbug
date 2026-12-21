@@ -1,11 +1,20 @@
 """Run the review pipeline with synthetic diffs and deterministic model responses."""
 
+import io
+import json
 import os
+import socket
+import subprocess
+import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from menderbug import __main__ as cli
+from menderbug import projects
+from menderbug.issues import agent
 from menderbug.projects import Failure, Policy
 from menderbug.publication import notes
 from menderbug.review import checks, codex, context, worker
@@ -169,3 +178,294 @@ class Review(unittest.TestCase):
             with self.assertRaisesRegex(Failure, "锁摘要不匹配"):
                 checks.prepare_image(7, digest, "unused")
             run.assert_not_called()
+
+
+class AgentReview(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_review_mode_validation_in_projects_toml(self):
+        cfg = self.root / "projects.toml"
+        cfg.write_text(
+            '[[projects]]\npath = "team/demo"\nproject_id = 7\n'
+            'features = ["review"]\nreview_mode = "agent"\n',
+            encoding="utf-8",
+        )
+        with patch.object(projects, "HOST", "gitlab.example.org"):
+            (policy,) = projects.load(cfg)
+            self.assertEqual(policy.review_mode, "agent")
+
+            cfg.write_text(
+                '[[projects]]\npath = "team/demo"\nproject_id = 7\n'
+                'features = ["review"]\nreview_mode = "invalid"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "review_mode must be one of"):
+                projects.load(cfg)
+
+            cfg.write_text(
+                '[[projects]]\npath = "team/demo"\nproject_id = 7\n'
+                'features = ["issues"]\nreview_mode = "agent"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, 'requires "review"'):
+                projects.load(cfg)
+
+    def test_pack_commits_bundles_base_start_and_head_for_offline_unpack(self):
+        seed = self.root / "seed"
+        seed.mkdir()
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.local",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.local",
+        }
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=seed, env=git_env, check=True)
+        (seed / "AGENTS.md").write_text("strict base rules\n", encoding="utf-8")
+        (seed / "calc.py").write_text("def f(x):\n    return x\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=seed, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=seed, env=git_env, check=True)
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+        (seed / "calc.py").write_text("def f(x, y):\n    return x + y\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "first", "-q"], cwd=seed, env=git_env, check=True)
+        start_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+        (seed / "caller.py").write_text("from calc import f\nprint(f(1))\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=seed, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-m", "second", "-q"], cwd=seed, env=git_env, check=True)
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+        project = Mock(id=7, policy=Policy("team/demo", 7))
+        with patch.object(context, "DATA", self.root):
+            snap = context.Snapshot(project)
+        snap.repo = seed
+
+        dest = self.root / "unpacked"
+        dest.mkdir()
+        with tempfile.TemporaryFile() as pack_file:
+            context.pack_commits(snap, (base_sha, start_sha, head_sha), pack_file)
+            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
+            subprocess.run(
+                ["git", "unpack-objects", "-q"],
+                cwd=dest,
+                stdin=pack_file,
+                check=True,
+            )
+        base_rules = subprocess.check_output(
+            ["git", "show", f"{base_sha}:AGENTS.md"], cwd=dest, text=True
+        )
+        inc_diff = subprocess.check_output(
+            ["git", "diff", "--name-only", start_sha, head_sha], cwd=dest, text=True
+        )
+        self.assertEqual(base_rules, "strict base rules\n")
+        self.assertEqual(inc_diff.strip(), "caller.py")
+
+    def test_broker_agent_review_end_to_end_and_privilege_boundaries(self):
+        home = self.root / "home"
+        (home / ".codex").mkdir(parents=True)
+        live_secret = "tok_live_secret_value_abcdef123456"
+        (home / ".codex" / "auth.json").write_text(
+            json.dumps({"access_token": live_secret}), encoding="utf-8"
+        )
+
+        client_sock, server_sock = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        broker_thread = threading.Thread(
+            target=cli.serve,
+            args=(server_sock, {}),
+            kwargs={"review_projects": {"github-7"}},
+            daemon=True,
+        )
+        broker_thread.start()
+
+        seen_tar_names = []
+        seen_cmd = []
+
+        def fake_docker_run(cmd, *, stdin=None, **kwargs):
+            seen_cmd.extend(cmd)
+            self.assertIn("--read-only", cmd)
+            self.assertIn("--user=65534:65534", cmd)
+            self.assertIn("--cap-drop=ALL", cmd)
+            stdin.seek(0)
+            with tarfile.open(fileobj=stdin, mode="r:") as tar:
+                seen_tar_names.extend(tar.getnames())
+            payload = {
+                "issues": [
+                    {
+                        "status": "new",
+                        "id": "",
+                        "priority": "P1",
+                        "title": "Signature change breaks /work/repo/cli.py",
+                        "file": "/work/repo/parse.py",
+                        "line": 2,
+                        "side": "new",
+                        "detail": "Found caller in /work/repo/cli.py passing 1 arg。建议为新参数提供默认值。",
+                    }
+                ],
+                "limits": "Verified callers across /work/repo/cli.py.",
+            }
+            out = b"AGENT_RESULT_BEGIN\n" + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=b"")
+
+        try:
+            with (
+                patch.object(checks, "BROKER", client_sock),
+                patch.object(checks, "ACTIVE_PROFILES", {}),
+                patch.object(agent.Path, "home", return_value=home),
+                patch.object(agent, "run_self_check", return_value={"ok": True}) as probe,
+                patch.object(agent, "agent_image_for", return_value="sha256:fakeimg"),
+                patch.object(agent.subprocess, "run", side_effect=fake_docker_run),
+            ):
+                self.assertIn("project_doc_max_bytes=0", agent.REVIEW_CONTAINER_SCRIPT)
+                # Review-only agent setup still enables self_check().
+                self.assertTrue(agent.self_check())
+                probe.assert_called_once()
+
+                # Review project must NOT be allowed to invoke issue 'solve' RPC.
+                with tempfile.TemporaryFile() as dummy_pack:
+                    dummy_pack.write(b"pack")
+                    with self.assertRaisesRegex(Failure, "unconfigured project"):
+                        agent.solve("github-7", FIRST, None, dummy_pack, {"title": "x"})
+                    with self.assertRaisesRegex(Failure, "unconfigured project"):
+                        agent.review_in_container(
+                            "github-999",
+                            BASE,
+                            BASE,
+                            FIRST,
+                            None,
+                            dummy_pack,
+                            "prompt",
+                            codex.SCHEMA,
+                        )
+
+                policy = Policy(
+                    "team/demo",
+                    7,
+                    features=("review",),
+                    review_mrs="all",
+                    provider="github",
+                    github_bot_login="bot",
+                    review_mode="agent",
+                )
+                project = Mock(policy=policy, id=policy.key)
+                project.versions.return_value = [
+                    {"id": 1, "head_commit_sha": FIRST, "base_commit_sha": BASE}
+                ]
+                captured_prompt_data = {}
+
+                def fake_prompt(data):
+                    captured_prompt_data.update(data)
+                    return "trusted-prompt"
+
+                unavailable_proof = {
+                    "sha": FIRST,
+                    "status": "环境不可用",
+                    "reason": "private",
+                    "runs": [
+                        {
+                            "command": "pytest --token ghp_123456789012345678901234567890123456",
+                            "exit": 1,
+                            "seconds": 0.2,
+                            "output": "boom at /Users/alice/secret",
+                        }
+                    ],
+                }
+                with (
+                    patch.object(worker, "Snapshot") as snap_cls,
+                    patch.object(checks, "evidence", return_value=unavailable_proof),
+                    patch.object(codex, "agent_review_prompt", side_effect=fake_prompt),
+                    patch.object(
+                        context,
+                        "pack_commits",
+                        side_effect=lambda _r, _c, f: (f.write(b"gitpack"), f.seek(0)),
+                    ),
+                ):
+                    snap_cls.return_value.changes.return_value = (["parse.py"], "diff")
+                    snap_cls.return_value.files.return_value = {"AGENTS.md"}
+                    snap_cls.return_value.read.return_value = "base-only instructions"
+                    report_file = self.root / f"{FIRST}.md"
+                    worker.review(project, "1", FIRST, report_file)
+                    snap_cls.return_value.context.assert_not_called()
+
+                self.assertEqual(
+                    captured_prompt_data["base_rules"]["base/AGENTS.md"],
+                    "base-only instructions",
+                )
+                redacted_run = captured_prompt_data["verification"]["runs"][0]
+                self.assertNotIn("ghp_1234567890", redacted_run["command"])
+                self.assertNotIn("/Users/alice", redacted_run["output"])
+                self.assertEqual(
+                    sorted(seen_tar_names),
+                    ["auth.json", "prompt.txt", "repo.pack", "schema.json"],
+                )
+                self.assertIn(BASE, seen_cmd)
+                self.assertIn(FIRST, seen_cmd)
+                plan = notes.Plan(project, 1, FIRST, report_file)
+                self.assertEqual(len(plan.items), 1)
+                self.assertEqual(plan.items[0].file, "parse.py")
+                self.assertEqual(plan.report.review_mode, "agent")
+                self.assertIn(
+                    "预设容器测试未执行（已完成 Agent 探索审查）", plan.summary()
+                )
+                self.assertNotIn("仅静态审查", plan.summary())
+                self.assertNotIn("/work/repo/", report_file.read_text(encoding="utf-8"))
+                self.assertIn("mode=agent", report_file.read_text(encoding="utf-8"))
+        finally:
+            client_sock.close()
+            broker_thread.join(timeout=5)
+            server_sock.close()
+
+        # Credential guard blocks live auth secrets and token patterns in review output.
+        auth_raw = json.dumps({"access_token": live_secret}).encode("utf-8")
+        for leaked in (live_secret, "ghp_123456789012345678901234567890123456"):
+            with self.assertRaisesRegex(Failure, "sensitive_content_in_review_output"):
+                agent.validate_review_result(
+                    {"issues": [], "limits": f"leaked {leaked}"},
+                    auth_bytes=auth_raw,
+                )
+
+    def test_agent_review_falls_back_to_base_image_and_static_mode_for_forks(self):
+        # Missing locked uv.lock image falls back to BASE_IMAGE for review, but stays strict for issues.
+        digest = "e" * 64
+        with (
+            patch.object(checks, "image_for", side_effect=Failure("missing")),
+            patch.object(agent, "_inspect_image_id", side_effect=lambda tag: f"id:{tag}"),
+        ):
+            with self.assertRaisesRegex(Failure, "missing_locked_image"):
+                agent.agent_image_for(7, digest, fallback_base=False)
+            img = agent.agent_image_for(7, digest, fallback_base=True)
+            self.assertTrue(img.startswith("id:local/menderbug-agent:"))
+
+        # Approved fork PRs never enter the networked agent container; they stay in static mode.
+        policy = Policy(
+            "team/demo",
+            7,
+            features=("review",),
+            review_mrs="all",
+            provider="github",
+            github_bot_login="bot",
+            review_mode="agent",
+            fork_approvals={"1": FIRST},
+        )
+        project = Mock(policy=policy, id=policy.key)
+        project.versions.return_value = [
+            {"id": 1, "head_commit_sha": FIRST, "base_commit_sha": BASE}
+        ]
+        with (
+            patch.object(worker, "Snapshot") as snap_cls,
+            patch.object(worker, "run_agent_codex") as agent_model,
+            patch.object(
+                worker, "run_codex", return_value={"issues": [], "limits": "static"}
+            ) as static_model,
+            self.assertLogs("menderbug", level="INFO") as logs,
+        ):
+            snap_cls.return_value.changes.return_value = (["parse.py"], "diff")
+            snap_cls.return_value.context.return_value = ({"AGENTS.md": "rules"}, [])
+            report_file = self.root / f"fork-{FIRST}.md"
+            worker.review(project, "1", FIRST, report_file)
+            agent_model.assert_not_called()
+            static_model.assert_called_once()
+            self.assertTrue(
+                any("REVIEW_AGENT_FORK_FALLBACK" in line for line in logs.output)
+            )

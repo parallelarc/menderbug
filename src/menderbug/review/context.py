@@ -9,15 +9,13 @@ import subprocess
 from pathlib import PurePosixPath
 
 from menderbug.paths import DATA
-from menderbug.projects import Failure, bot_token
+from menderbug.projects import Failure
 
 
 def git_auth_env(project):
     host = project.policy.host
-    if project.policy.provider == "github":
-        username, token = "x-access-token", project.token
-    else:
-        username, token = "oauth2", bot_token(project.id)
+    username = "x-access-token" if project.policy.provider == "github" else "oauth2"
+    token = project.token
     extra = {
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "http.followRedirects",
@@ -33,24 +31,30 @@ def git_auth_env(project):
     return extra
 
 
-def pack_commit(repo_wrapper, sha, out_file):
-    """Pack a single commit and its superproject tree/blobs (excluding mode 160000 submodule gitlinks)."""
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+def pack_commits(repo_wrapper, commits, out_file):
+    """Pack one or more commits and their superproject trees/blobs (excluding mode 160000 submodule gitlinks)."""
+    unique = list(dict.fromkeys(commits))
+    if not unique:
         raise Failure("invalid_commit_sha")
-    tree_entries = repo_wrapper.git(
-        "ls-tree", "-r", "-t", "--format=%(objectmode) %(objectname)", sha
-    )
-    objects = "".join(
-        line.split(" ", 1)[1] + "\n"
-        for line in tree_entries.splitlines()
-        if " " in line and not line.startswith("160000 ")
-    )
-    root = repo_wrapper.git("rev-parse", sha + "^{tree}")
+    seen_objects = {}
+    for sha in unique:
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise Failure("invalid_commit_sha")
+        seen_objects[sha] = None
+        root = repo_wrapper.git("rev-parse", sha + "^{tree}").strip()
+        if root:
+            seen_objects[root] = None
+        tree_entries = repo_wrapper.git(
+            "ls-tree", "-r", "-t", "--format=%(objectmode) %(objectname)", sha
+        )
+        for line in tree_entries.splitlines():
+            if " " in line and not line.startswith("160000 "):
+                seen_objects[line.split(" ", 1)[1]] = None
     out_file.seek(0)
     out_file.truncate(0)
     subprocess.run(
         ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
-        input=(sha + "\n" + root + objects).encode("utf-8"),
+        input=("".join(obj_id + "\n" for obj_id in seen_objects)).encode("utf-8"),
         cwd=repo_wrapper.repo,
         stdout=out_file,
         stderr=subprocess.DEVNULL,
@@ -59,6 +63,11 @@ def pack_commit(repo_wrapper, sha, out_file):
     )
     out_file.flush()
     out_file.seek(0)
+
+
+def pack_commit(repo_wrapper, sha, out_file):
+    """Pack a single commit and its superproject tree/blobs (excluding mode 160000 submodule gitlinks)."""
+    pack_commits(repo_wrapper, (sha,), out_file)
 
 
 def imported_files(text, tree):

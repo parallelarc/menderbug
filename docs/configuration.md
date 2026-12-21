@@ -11,9 +11,13 @@
 
 ## GitLab
 
+在 `.env` 设置 `GITLAB_HOST` 为主机名，不含协议、端口或路径。各项目可独立选择以下两种身份。
+
+### 项目机器人（默认）
+
 在项目中创建具有 Reporter 角色和 `api` 范围的项目访问令牌（若同时开启 `"issues"`，角色需为 Developer 并勾选 `api` 与 `write_repository`）。每个项目使用自己的令牌，仅在目标实例允许时才能编辑、解决和重新打开讨论。
 
-在 `.env` 设置 `GITLAB_HOST` 为主机名，不含协议、端口或路径，并通过断网 `secret` 服务导入令牌（后缀替换为实际数字项目编号）：
+通过断网 `secret` 服务导入令牌（后缀替换为实际数字项目编号）：
 
 ```sh
 docker compose run --rm -T secret token gitlab 12345 < /private/path/gitlab-token
@@ -27,6 +31,36 @@ path = "example-group/example-project"
 project_id = 12345
 features = ["review"] # 可选: "review", "issues", "feishu"
 ```
+
+### 多个项目共用服务账号
+
+1. 请管理员或获授权的群组 Owner 创建 [GitLab 群组或实例服务账号](https://docs.gitlab.com/user/profile/service_accounts/)。仅将账号邀请到指定项目，审查需要 Reporter，处理 Issue 需要 Developer。为账号签发带 `api` 的个人访问令牌，处理 Issue 时另加 `write_repository`。
+2. 在各项目的 `[[projects]]` 表中添加相同的 `gitlab_service_account_id`，填服务账号的数字用户 ID。各项目仍使用自己的 `project_id`、功能和发布范围。
+3. 通过断网容器按用户 ID 导入一次令牌。更换时参见[令牌轮换](operations.md#更新服务)。
+
+```toml
+[[projects]]
+path = "example-group/repo-a"
+project_id = 12345
+gitlab_service_account_id = 24680
+features = ["review"]
+
+[[projects]]
+path = "example-group/repo-b"
+project_id = 12346
+gitlab_service_account_id = 24680
+features = ["review"]
+```
+
+```sh
+docker compose run --rm -T secret token gitlab-service 24680 < /private/path/service-token
+```
+
+配置后只读取 `GITLAB_SERVICE_TOKEN_24680`，不会回退到项目令牌。GitLab GraphQL 必须能返回 `currentUser.type = SERVICE_ACCOUNT`、活跃状态及匹配的用户 ID。普通用户、项目机器人和群组访问令牌机器人均无法通过此校验。共享令牌的权限覆盖该账号可访问的项目，请限制成员范围。
+
+迁移时先等待在途任务完成，再预检并重建服务。核对每个项目输出的指派用户名，按需将未完成的 MR 和 Issue 重新指派给新账号。已有评论归原账号所有，切换身份不会迁移指派或取得旧评论的编辑权。确认所有项目都已就绪后再撤销旧令牌。
+
+### 事件订阅
 
 服务通过出站 WebSocket 订阅流水线、差异和备注事件，并每 20 秒同步一次。无需修改仓库 CI 或开放公网入口。
 
@@ -92,6 +126,9 @@ fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 - `review_mrs` 设为 `"all"` 或正整数列表，例如 `[42, 57]`，用于限定允许审查的请求编号范围。
 - 草稿期间不审查、不发布。转为就绪且已指派时检查最新版本，不逐条补审草稿提交。服务在出队、调用模型和写入评论前核对状态。
 - 首次比较合并基准与头提交，后续比较上次审查版本与新提交。合并基准改变时重新全量审查。审查参考基准分支的 `AGENTS.md`、相关源码和说明卡（可用 `cards_dir` 指定目录，默认 `docs/cards`）。
+- **审查模式（`review_mode`）**：
+  - `"static"`（默认）：在禁用 Shell 的只读沙箱中对预提取的差异、关联源码与可选容器测试输出做结构化审查，不赋予 Codex 执行命令的权限。
+  - `"agent"`（深度探索式审查）：由独立调度进程拉起无 `.env`、无仓库令牌、无 Docker 套接字、只读根文件系统的一次性隔离容器，把基准、上次已审提交与头提交解包到容器内存工作区 `/work/repo`，允许原生 `codex exec` 使用 `rg` 全库检索下游调用方、查看完整文件与 Git 引用并按需运行针对性验证命令，结束后立即销毁容器。**注意：运行期容器具备出站网络并持有临时 Codex 登录文件副本，必须仅对完全信任的仓库（例如自己从零开始搭建、代码与参与者完全可控的项目）开启 `review_mode = "agent"`**（需先按[容器测试](checks.md)构建 `local/menderbug-test-base:1`）。即使仓库配置了 `review_mode = "agent"`，`fork_approvals` 授权的外部 Fork 请求也会自动回退为 `"static"` 模式。
 - 同一请求复用一条汇总评论。问题优先定位到代码行，定位失败时保留在汇总。修复后在原评论写入提交与依据，核实后解决讨论；全部核验写入后点上 `🚀`。单纯通过测试或后续报告没再提及不视为修复。
 
 | `publish` | 审查完成后的行为 |

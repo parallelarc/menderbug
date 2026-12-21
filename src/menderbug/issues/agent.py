@@ -25,10 +25,14 @@ BASE_IMAGE = "local/menderbug-test-base:1"
 EFFORT = "high"
 MAX_CHANGED_FILES = 100
 MAX_TOTAL_CONTENT_BYTES = 2 * 1024 * 1024
+MAX_REVIEW_PROMPT_BYTES = 2 * 1024 * 1024
 # Keep 2x pack copies (listener pack + broker tar stream) well inside the 512 MiB /tmp tmpfs.
 MAX_PACK_BYTES = 96 * 1024 * 1024
 RESULT_MARKER = b"AGENT_RESULT_BEGIN\n"
 PATCH_B64_PREFIX = "GIT_PATCH_BASE64:"
+REVIEW_STATUSES = frozenset({"new", "fixed", "worse", "regressed", "unchanged"})
+REVIEW_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
+REVIEW_SIDES = frozenset({"old", "new"})
 
 SENSITIVE_BASENAMES = frozenset(
     {
@@ -401,6 +405,58 @@ PY
 """
 
 
+REVIEW_CONTAINER_SCRIPT = r"""set -eu
+export PATH="/usr/local/lib/codex/bin:/usr/local/lib/codex/codex-path:$PATH"
+mkdir -p /tmp/in /tmp/home /work/repo
+tar -xf - -C /tmp/in
+mv /tmp/in/auth.json /var/tmp/codex-home/auth.json
+chmod 600 /var/tmp/codex-home/auth.json
+export HOME=/tmp/home
+export CODEX_HOME=/var/tmp/codex-home
+export PYTHONDONTWRITEBYTECODE=1
+export GIT_TERMINAL_PROMPT=0
+export GIT_ALLOW_PROTOCOL=none
+base_sha="$1"
+start_sha="$2"
+head_sha="$3"
+effort="$4"
+cd /work/repo
+git -c core.hooksPath=/dev/null init -q
+git -c core.hooksPath=/dev/null unpack-objects -q < /tmp/in/repo.pack
+rm -f /tmp/in/repo.pack
+printf '%s\n' "$base_sha" "$start_sha" "$head_sha" | sort -u > .git/shallow
+git -c core.hooksPath=/dev/null update-ref refs/review/base "$base_sha"
+git -c core.hooksPath=/dev/null update-ref refs/review/start "$start_sha"
+git -c core.hooksPath=/dev/null update-ref refs/review/head "$head_sha"
+git -c core.hooksPath=/dev/null reset -q --hard "$head_sha"
+set +e
+timeout -k 10s 860s codex exec \
+    --ephemeral \
+    --ignore-user-config \
+    --ignore-rules \
+    --dangerously-bypass-approvals-and-sandbox \
+    -C /work/repo \
+    --disable plugins \
+    --disable apps \
+    --disable multi_agent \
+    -c 'project_doc_max_bytes=0' \
+    -c 'web_search="disabled"' \
+    -c "model_reasoning_effort=\"$effort\"" \
+    --output-schema /tmp/in/schema.json \
+    -o /tmp/review.json \
+    - < /tmp/in/prompt.txt >/dev/null 2>/tmp/codex.stderr
+code=$?
+rm -f /var/tmp/codex-home/auth.json
+set -e
+if [ "$code" -ne 0 ] || [ ! -s /tmp/review.json ]; then
+    tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true
+    exit "${code:-1}"
+fi
+printf 'AGENT_RESULT_BEGIN\n'
+cat /tmp/review.json
+"""
+
+
 def _inspect_image_id(tag, *, strict=True):
     """Return image ID if present, None ONLY when explicitly absent; raise on daemon/timeout errors."""
     try:
@@ -432,7 +488,7 @@ def _short_id(image_id):
     return image_id.split(":")[-1][:16]
 
 
-def agent_image_for(pid, digest):
+def agent_image_for(pid, digest, *, fallback_base=False):
     """Return a cached Docker image combining the project's test runtime with the pinned Codex CLI."""
     base_ref = None
     base_id = None
@@ -441,7 +497,10 @@ def agent_image_for(pid, digest):
         try:
             base_id = checks.image_for(pid, digest)
         except (Failure, OSError, subprocess.SubprocessError) as exc:
-            raise Failure(f"missing_locked_image:{base_ref}") from exc
+            if not fallback_base:
+                raise Failure(f"missing_locked_image:{base_ref}") from exc
+            base_ref = None
+            base_id = None
     if base_id is None:
         base_id = _inspect_image_id(BASE_IMAGE)
         if base_id is not None:
@@ -839,6 +898,312 @@ def solve(pid, sha, digest, pack_file, payload, *, before_send=None):
         if "failure" in ack:
             raise Failure(ack["failure"])
         if ack.get("sha") != sha:
+            raise Failure("broker_response_mismatch")
+        result_file.seek(0)
+        return json.loads(result_file.read().decode("utf-8"))
+
+
+def validate_review_result(parsed, *, auth_bytes=None, proxy=""):
+    """Validate structured PR/MR review output and reject any live credentials."""
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("issues"), list):
+        raise Failure("invalid_review_agent_output")
+    raw_limits = parsed.get("limits")
+    if not isinstance(raw_limits, str):
+        raise Failure("invalid_review_agent_output")
+    limits = raw_limits.replace("/work/repo/", "").strip()
+    assert_no_live_credentials(
+        limits,
+        auth_bytes=auth_bytes,
+        proxy=proxy,
+        error="sensitive_content_in_review_output",
+    )
+    cleaned_issues = []
+    for item in parsed["issues"]:
+        if not isinstance(item, dict):
+            raise Failure("invalid_review_agent_output")
+        status = item.get("status")
+        ident = item.get("id")
+        priority = item.get("priority")
+        title = item.get("title")
+        file_path = item.get("file")
+        line = item.get("line")
+        side = item.get("side")
+        detail = item.get("detail")
+        if (
+            status not in REVIEW_STATUSES
+            or not isinstance(ident, str)
+            or priority not in REVIEW_PRIORITIES
+            or not isinstance(title, str)
+            or not isinstance(file_path, str)
+            or type(line) is not int
+            or line < 1
+            or side not in REVIEW_SIDES
+            or not isinstance(detail, str)
+        ):
+            raise Failure("invalid_review_agent_output")
+        clean_file = file_path.strip().removeprefix("/work/repo/").removeprefix("./")
+        clean_title = title.replace("/work/repo/", "").strip()
+        clean_detail = detail.replace("/work/repo/", "").strip()
+        for text_field in (ident, clean_title, clean_file, clean_detail):
+            assert_no_live_credentials(
+                text_field,
+                auth_bytes=auth_bytes,
+                proxy=proxy,
+                error="sensitive_content_in_review_output",
+            )
+        cleaned_issues.append(
+            {
+                "status": status,
+                "id": ident.strip(),
+                "priority": priority,
+                "title": clean_title,
+                "file": clean_file,
+                "line": line,
+                "side": side,
+                "detail": clean_detail,
+            }
+        )
+    return {"issues": cleaned_issues, "limits": limits}
+
+
+def build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, out_file):
+    """Pack multi-commit repo snapshot, review prompt, schema, and ephemeral auth into stdin tar."""
+    if not isinstance(prompt_text, str) or not prompt_text.strip():
+        raise Failure("empty_review_prompt")
+    prompt_bytes = prompt_text.encode("utf-8")
+    if len(prompt_bytes) > MAX_REVIEW_PROMPT_BYTES:
+        raise Failure("review_prompt_too_large")
+    schema_bytes = json.dumps(schema).encode("utf-8")
+
+    pack_file.seek(0)
+    pack_size = os.fstat(pack_file.fileno()).st_size
+    if pack_size > MAX_PACK_BYTES:
+        raise Failure("repo_pack_too_large")
+    out_file.seek(0)
+    out_file.truncate(0)
+    with tarfile.open(fileobj=out_file, mode="w") as tar:
+        pack_info = tarfile.TarInfo(name="repo.pack")
+        pack_info.size = pack_size
+        pack_info.mode = 0o400
+        tar.addfile(pack_info, pack_file)
+        for name, content, mode in (
+            ("auth.json", auth_bytes, 0o600),
+            ("prompt.txt", prompt_bytes, 0o400),
+            ("schema.json", schema_bytes, 0o400),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mode = mode
+            tar.addfile(info, io.BytesIO(content))
+    out_file.flush()
+    out_file.seek(0)
+
+
+def execute_review_agent(
+    image,
+    pack_file,
+    prompt_text,
+    schema,
+    auth_bytes,
+    base_sha,
+    start_sha,
+    head_sha,
+    *,
+    effort=EFFORT,
+    proxy="",
+):
+    """Launch a disposable container for agentic codebase exploration during PR/MR review."""
+    for commit_sha in (base_sha, start_sha, head_sha):
+        if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+            raise Failure("invalid_base_sha")
+    if not isinstance(effort, str) or not re.fullmatch(r"[a-z]{3,16}", effort):
+        raise Failure("invalid_review_effort")
+    name = "review-agent-" + uuid.uuid4().hex
+    cmd = [
+        DOCKER,
+        "run",
+        "--pull=never",
+        "--rm",
+        "-i",
+        "--name",
+        name,
+        "--read-only",
+        "--user=65534:65534",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--entrypoint=sh",
+        "--pids-limit=256",
+        "--cpus=3",
+        "--memory=4g",
+        "--log-driver=none",
+        "--tmpfs=/work:rw,exec,nosuid,nodev,mode=1777,size=1g",
+        "--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=512m",
+        "--tmpfs=/var/tmp/codex-home:rw,exec,nosuid,nodev,uid=65534,gid=65534,mode=0700,size=64m",
+    ]
+    if proxy:
+        if not _valid_proxy(proxy):
+            raise Failure("invalid_codex_proxy")
+        cmd.extend(["-e", f"HTTPS_PROXY={proxy}"])
+        if "host.docker.internal" in proxy:
+            cmd.extend(["--add-host=host.docker.internal:host-gateway"])
+    cmd.extend(
+        [
+            image,
+            "-c",
+            REVIEW_CONTAINER_SCRIPT,
+            "review-agent",
+            base_sha,
+            start_sha,
+            head_sha,
+            effort,
+        ]
+    )
+
+    with tempfile.TemporaryFile() as tar_stream:
+        build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, tar_stream)
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                stdin=tar_stream,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=920,
+            )
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                [DOCKER, "rm", "-f", name],
+                check=False,
+                capture_output=True,
+                timeout=20,
+            )
+            raise Failure("review_agent_timeout") from None
+
+    if res.returncode != 0:
+        _log_stderr(
+            "review", res.returncode, res.stderr, auth_bytes=auth_bytes, proxy=proxy
+        )
+        raise Failure(f"review_agent_exit_{res.returncode}")
+    idx = res.stdout.find(RESULT_MARKER)
+    if idx < 0:
+        _log_stderr(
+            "review_missing_output",
+            res.returncode,
+            res.stderr,
+            auth_bytes=auth_bytes,
+            proxy=proxy,
+        )
+        raise Failure("review_agent_missing_output")
+    raw_json = (
+        res.stdout[idx + len(RESULT_MARKER) :].decode("utf-8", "replace").strip()
+    )
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise Failure("review_agent_invalid_json") from exc
+    return validate_review_result(parsed, auth_bytes=auth_bytes, proxy=proxy)
+
+
+def run_review_agent(
+    pid,
+    base_sha,
+    start_sha,
+    head_sha,
+    digest,
+    pack_file,
+    payload_file,
+    auth_file,
+    result_file,
+    *,
+    proxy="",
+):
+    """Broker-side entry point: select/build agent image, run disposable review container, write result."""
+    payload_file.seek(0)
+    payload = json.loads(payload_file.read().decode("utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("schema"), dict):
+        raise Failure("invalid_review_payload")
+    prompt_text = payload.get("prompt")
+    effort = payload.get("effort") or EFFORT
+    auth_file.seek(0)
+    auth_bytes = auth_file.read()
+    image = agent_image_for(pid, digest, fallback_base=True)
+    outcome = execute_review_agent(
+        image,
+        pack_file,
+        prompt_text,
+        payload["schema"],
+        auth_bytes,
+        base_sha,
+        start_sha,
+        head_sha,
+        effort=effort,
+        proxy=proxy,
+    )
+    encoded = json.dumps(outcome, ensure_ascii=False).encode("utf-8")
+    result_file.seek(0)
+    result_file.truncate(0)
+    result_file.write(encoded)
+    result_file.flush()
+    return {"ok": True, "sha": head_sha}
+
+
+def review_in_container(
+    pid,
+    base_sha,
+    start_sha,
+    head_sha,
+    digest,
+    pack_file,
+    prompt_text,
+    schema,
+    *,
+    effort=EFFORT,
+    before_send=None,
+):
+    """Listener-side RPC to the broker for agentic PR/MR review inside a disposable container."""
+    if checks.BROKER is None:
+        raise Failure("review_agent_broker_unavailable")
+    auth_path = Path.home() / ".codex" / "auth.json"
+    envelope = {"prompt": prompt_text, "schema": schema, "effort": effort}
+    with (
+        auth_path.open("rb") as auth_file,
+        tempfile.TemporaryFile() as payload_file,
+        tempfile.TemporaryFile() as result_file,
+    ):
+        payload_file.write(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
+        payload_file.flush()
+        payload_file.seek(0)
+        pack_file.seek(0)
+        req = json.dumps(
+            {
+                "op": "review",
+                "pid": pid,
+                "base": base_sha,
+                "start": start_sha,
+                "sha": head_sha,
+                "digest": digest,
+            }
+        ).encode("utf-8")
+        with checks.BROKER_LOCK:
+            if before_send is not None:
+                before_send()
+            socket.send_fds(
+                checks.BROKER,
+                [req],
+                [
+                    pack_file.fileno(),
+                    payload_file.fileno(),
+                    auth_file.fileno(),
+                    result_file.fileno(),
+                ],
+            )
+            raw_ack = checks.BROKER.recv(65536)
+        if not raw_ack:
+            raise Failure("review_agent_broker_disconnected")
+        ack = json.loads(raw_ack.decode("utf-8"))
+        if "failure" in ack:
+            raise Failure(ack["failure"])
+        if ack.get("sha") != head_sha:
             raise Failure("broker_response_mismatch")
         result_file.seek(0)
         return json.loads(result_file.read().decode("utf-8"))

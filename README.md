@@ -44,7 +44,7 @@ The first review checks the full diff from the merge base, and follow-up pushes 
 >
 > **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new check returns `None` before division.
 
-Reviews run in a read-only sandbox and write a **local Markdown report** by default. With [publishing enabled](docs/configuration.md#自动审查与发布), Menderbug maintains one summary per PR or MR, records verified fixes in the original inline threads, and resolves discussions when permitted.
+Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and write a **local Markdown report** by default. For **fully trusted repositories (such as projects you built from scratch)**, you can optionally set [`review_mode = "agent"`](docs/configuration.md#自动审查与发布) so Codex explores callers, history, and targeted tests inside a disposable container without repository tokens (note that temporary Codex API credentials and outbound network access are present during the run). With [publishing enabled](docs/configuration.md#自动审查与发布), Menderbug maintains one summary per PR or MR, records verified fixes in the original inline threads, and resolves discussions when permitted.
 
 <br clear="right">
 
@@ -119,6 +119,8 @@ Codex uses the [OpenAI review-agent skill](https://github.com/openai/codex/blob/
 <summary><strong>Do I need a token to get started?</strong></summary>
 
 Public GitHub repositories allow anonymous reads for local reports. Private GitHub repositories, reactions, comment publishing, issue handling and GitLab projects require [access tokens](docs/configuration.md).
+
+GitLab repositories can share a [service account](docs/configuration.md#gitlab) by setting the same `gitlab_service_account_id` in each project. Import its token once. Each repository keeps its own assignment, review and publishing rules. Omit the setting to keep using a project bot.
 
 </details>
 

@@ -19,7 +19,13 @@ from menderbug.publication import feishu
 from menderbug.review import checks, codex
 
 
-def serve(channel, profiles, issue_projects=frozenset(), proxy=""):
+def serve(
+    channel,
+    profiles,
+    issue_projects=frozenset(),
+    review_projects=frozenset(),
+    proxy="",
+):
     while True:
         data, fds, flags, _ = socket.recv_fds(channel, 4096, 4)
         if not data:
@@ -31,7 +37,7 @@ def serve(channel, profiles, issue_projects=frozenset(), proxy=""):
             if isinstance(msg, dict) and msg.get("op") == "self_check":
                 if fds:
                     raise Failure("invalid self_check request")
-                if not issue_projects:
+                if not (issue_projects or review_projects):
                     raise Failure("no issue projects configured")
                 result = issue_agent.run_self_check()
             elif isinstance(msg, dict) and msg.get("op") == "check_image":
@@ -47,6 +53,49 @@ def serve(channel, profiles, issue_projects=frozenset(), proxy=""):
                 ):
                     raise Failure("unconfigured project or invalid lock digest")
                 result = issue_agent.check_test_image(pid, digest)
+            elif isinstance(msg, dict) and msg.get("op") == "review":
+                if len(fds) != 4:
+                    raise Failure("invalid agent request")
+                pid = msg.get("pid")
+                base_sha = msg.get("base")
+                start_sha = msg.get("start")
+                sha = msg.get("sha")
+                digest = msg.get("digest")
+                if (
+                    type(pid) not in (int, str)
+                    or pid not in review_projects
+                    or not all(
+                        isinstance(c, str) and re.fullmatch("[0-9a-f]{40}", c)
+                        for c in (base_sha, start_sha, sha)
+                    )
+                ):
+                    raise Failure("unconfigured project or invalid SHA")
+                if digest is not None and (
+                    not isinstance(digest, str)
+                    or not re.fullmatch("[0-9a-f]{64}", digest)
+                ):
+                    raise Failure("invalid lock digest")
+                for fd in fds:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise Failure("invalid agent fd")
+                with (
+                    os.fdopen(fds[0], "rb", closefd=False) as pack_file,
+                    os.fdopen(fds[1], "rb", closefd=False) as payload_file,
+                    os.fdopen(fds[2], "rb", closefd=False) as auth_file,
+                    os.fdopen(fds[3], "r+b", closefd=False) as result_file,
+                ):
+                    result = issue_agent.run_review_agent(
+                        pid,
+                        base_sha,
+                        start_sha,
+                        sha,
+                        digest,
+                        pack_file,
+                        payload_file,
+                        auth_file,
+                        result_file,
+                        proxy=proxy,
+                    )
             elif isinstance(msg, dict) and msg.get("op") == "solve":
                 if len(fds) != 4:
                     raise Failure("invalid agent request")
@@ -126,7 +175,13 @@ def monitor(pid):
     os._exit(1)
 
 
-def start_broker(group, profiles, issue_projects=frozenset(), proxy=""):
+def start_broker(
+    group,
+    profiles,
+    issue_projects=frozenset(),
+    review_projects=frozenset(),
+    proxy="",
+):
     client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
     pid = os.fork()
     if not pid:
@@ -140,7 +195,13 @@ def start_broker(group, profiles, issue_projects=frozenset(), proxy=""):
             raise Failure("test broker must not have access to listener credentials")
         os.environ.clear()
         os.environ.update(HOME="/nonexistent", PATH="/usr/local/bin:/usr/bin:/bin")
-        serve(server, profiles, issue_projects=issue_projects, proxy=proxy)
+        serve(
+            server,
+            profiles,
+            issue_projects=issue_projects,
+            review_projects=review_projects,
+            proxy=proxy,
+        )
         raise SystemExit(0)
     server.close()
     checks.BROKER = client
@@ -221,6 +282,11 @@ def check_projects(policies, profiles):
                 hint = f"核对项目路径、编号、GITHUB_TOKEN_{policy.project_id} 和 github_bot_login"
                 if policy.webhook:
                     hint += f"，以及 GITHUB_WEBHOOK_SECRET_{policy.project_id}"
+            elif policy.gitlab_service_account_id is not None:
+                hint = (
+                    "核对 GITLAB_HOST、项目路径、编号、成员角色、gitlab_service_account_id "
+                    f"和 GITLAB_SERVICE_TOKEN_{policy.gitlab_service_account_id}"
+                )
             else:
                 hint = f"核对 GITLAB_HOST、项目路径、编号和项目令牌 GITLAB_BOT_TOKEN_{policy.project_id}"
             print(f"{policy.label} 检查失败 ({reason})，请{hint}。", file=sys.stderr)
@@ -246,6 +312,7 @@ def check_projects(policies, profiles):
             f"✓ {policy.path} id={project.id} assignee={assignee} "
             f"features={','.join(policy.features) or 'none'} "
             f"review={policy.review_mrs if policy.auto_review else 'off'} "
+            f"review_mode={policy.review_mode} "
             f"publish={policy.publish or 'off'} checks={policy.key in profiles} "
             f"queue_limit={policy.queue_limit} fork_approvals={len(policy.fork_approvals)}"
         )
@@ -362,15 +429,20 @@ def start():
 
     checks.set_profiles(profiles)
     issue_projects = {p.key for p in policies if p.auto_issues}
+    review_projects = {
+        p.key for p in policies if p.auto_review and p.review_mode == "agent"
+    }
+    has_agent_containers = bool(issue_projects or review_projects)
     os.seteuid(0)
     broker = (
         start_broker(
             engine.st_gid,
             profiles,
             issue_projects=issue_projects,
+            review_projects=review_projects,
             proxy=os.environ.get("CODEX_HTTPS_PROXY", ""),
         )
-        if (profiles or issue_projects)
+        if (profiles or has_agent_containers)
         else None
     )
     # Grant traversal only after the broker has forked, even if the broker
@@ -389,14 +461,14 @@ def start():
             print("Codex 登录状态检查通过")
     if args.check:
         try:
-            if issue_projects:
+            if has_agent_containers:
                 try:
                     issue_agent.self_check()
                 except (Failure, OSError, ValueError) as exc:
                     raise SystemExit(
-                        f"一次性 Issue Agent 容器自检失败 ({exc})，请重新构建镜像并核对 Docker 运行环境。"
+                        f"一次性 Agent 容器自检失败 ({exc})，请重新构建镜像并核对 Docker 运行环境。"
                     ) from None
-                print("一次性 Issue Agent 容器自检通过")
+                print("一次性 Agent 容器自检通过")
             check_projects(policies, profiles)
         finally:
             if checks.BROKER is not None:
