@@ -867,6 +867,18 @@ class IssueFlow(unittest.TestCase):
         records = worker.load_state(project)["issues"]
         self.assertEqual([records[i]["status"] for i in issues], ["waiting_reply"] * 4)
 
+    def test_discarded_issue_rejoins_at_back_after_partial_scan_restart(self):
+        project = self.make_github_project(queue_limit=1)
+        def queue():
+            return worker.IssueQueue(data_dir=lambda: self.root / "data")
+
+        queue().submit_batch(project, [("1", "a"), ("2", "b"), ("3", "c")], partial=True)
+        # A new listener confirms #1 is unassigned before its first batch.
+        queue().discard(project, "1")
+        resumed = queue()
+        resumed.submit_batch(project, [("1", "new"), ("2", "b"), ("3", "c")], partial=True)
+        self.assertEqual(resumed.get()[1], "2")
+
     def test_queue_rotates_deferred_issues_fairly_under_queue_limit(self):
         project = self.make_github_project(queue_limit=1)
         q = worker.IssueQueue()

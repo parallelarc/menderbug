@@ -45,12 +45,12 @@ class IssueQueue:
         self.rotation[pid] = order
         path = self._rotation_path(pid)
         try:
-            if len(order) > 1:
+            if order:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(order), encoding="utf-8")
                 tmp.replace(path)
-            elif (prev and len(prev) > 1) or pid in self.unsaved:
+            elif prev or pid in self.unsaved:
                 path.unlink(missing_ok=True)
             self.unsaved.discard(pid)
         except OSError:
@@ -189,6 +189,12 @@ class IssueQueue:
             self.waiting.pop(key, None)
             self.requeue.pop(key, None)
             self._prune_order()
+            pid = project.id
+            if pid not in self.rotation:
+                self.rotation[pid] = self._load_rotation(pid)
+            order = self.rotation[pid]
+            if iid in order or pid in self.unsaved:
+                self._save_rotation(pid, [queued for queued in order if queued != iid])
 
     def get(self):
         with self.cond:

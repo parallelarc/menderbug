@@ -82,14 +82,20 @@ class _LiveChangedAbort(Exception):
 
 
 @contextmanager
-def issue_lock(folder):
+def issue_lock(folder, *, blocking=True):
     """Process-lifetime exclusive lock automatically released by the OS on crash/restart."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_file = folder / ".issue.lock"
     with lock_file.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
         try:
-            yield
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+            return
+        try:
+            yield True
         finally:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
@@ -1400,7 +1406,11 @@ def process(project, iid, *, _attempt=None):
     """Run one end-to-end issue clarification, implementation, or crash-recovery pass."""
     iid = str(int(iid))
     folder = REPORTS / str(project.id) / f"issue-{iid}"
-    with issue_lock(folder):
+    with issue_lock(folder, blocking=False) as acquired:
+        # A review can start after discovery. Leave the persistent turn for
+        # the next scan instead of holding a development slot behind it.
+        if not acquired:
+            return
         current = load_state(project)["issues"].get(iid, {})
         if current.get("status") == "pr_opened" and current.get("cycle"):
             from menderbug.issues import cycle

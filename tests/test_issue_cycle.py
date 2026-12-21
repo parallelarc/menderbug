@@ -1,6 +1,7 @@
 """Offline recovery and authorization tests for Issue-owned PRs and MRs."""
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -376,6 +377,18 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(len(self.request_notes), 1)
         self.assertEqual(self.append.call_count, 1)
         self.assertEqual(self.review.call_count, 2)
+
+    def test_stale_development_job_does_not_wait_for_acceptance_lock(self):
+        self.create()
+        folder = worker.REPORTS / str(self.p.id) / "issue-15"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with worker.issue_lock(folder):
+                done = executor.submit(worker.process, self.p, "15")
+                done.result(timeout=1)
+        self.assertEqual(self.state()["phase"], "assign")
+        self.p.api.assert_not_called()
+        self.review.return_value = verdict(decision="approve")
+        self.assertEqual(self.tick(), "ready")
 
     def test_scanning_during_review_keeps_development_workers_free(self):
         self.create()
