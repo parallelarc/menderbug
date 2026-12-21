@@ -1,10 +1,8 @@
 """Independent read-only acceptance review for a service-created change."""
 
-import json
 from dataclasses import dataclass
 
 from menderbug import runner
-from menderbug.issues import agent
 from menderbug.issues.messages import check_outbound_field
 from menderbug.projects import Failure
 from menderbug.review import codex, discussions
@@ -65,9 +63,7 @@ def review(repo, base, cycle, proof, guard, project, number, row):
         "base_sha": base, "head_sha": head, "changed": changed,
         "patch": patch, "context": docs, "limited_context": omitted,
     }
-    prompt = codex._load_verified_skill() + RULES + agent.redact_sensitive(
-        json.dumps(data, ensure_ascii=False)
-    )
+    prompt = codex._load_verified_skill() + RULES + codex.evidence_json(data)
     guard()
     result = runner.run_structured(
         prompt, SCHEMA, effort=codex.EFFORT,

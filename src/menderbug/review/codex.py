@@ -98,6 +98,35 @@ def _load_verified_skill():
     return raw.decode("utf-8")
 
 
+def evidence_json(data):
+    """Keep evidence boundaries intact, even if one field ends inside a PEM block."""
+    from menderbug.issues import agent
+
+    secrets = agent.collect_live_secrets()
+
+    paths = set()
+    for name in data.get("changed", ()):
+        if (isinstance(name, str) and not any(part in ("", ".", "..") for part in name.split("/"))
+                and not any(c in name for c in ("\\", "\n", "\r", "\0"))):
+            paths.update(prefix + name for prefix in ("", "a/", "b/", "head/", "base/"))
+
+    def clean(value, *, inventory=()):
+        if isinstance(value, str):
+            return agent.redact_known(value, secrets, repository_paths=inventory)
+        if isinstance(value, dict):
+            return {clean(key, inventory=inventory): clean(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(item, inventory=inventory) for item in value]
+        return value
+
+    path_fields = {"changed", "patch", "context", "limited_context", "base_rules"}
+    sanitized = {
+        key: clean(value, inventory=paths if key in path_fields else ())
+        for key, value in data.items()
+    }
+    return json.dumps(sanitized, ensure_ascii=False)
+
+
 def review_prompt(data):
     # Non-interactive exec cannot rely on skill discovery or read files via shell.
     return (
@@ -106,7 +135,7 @@ def review_prompt(data):
         + "\n"
         + REPORT_RULES
         + DISCUSSION_RULES
-        + json.dumps(data, ensure_ascii=False)
+        + evidence_json(data)
     )
 
 
@@ -117,7 +146,7 @@ def agent_review_prompt(data):
         + "\n"
         + AGENT_REPORT_RULES
         + DISCUSSION_RULES
-        + json.dumps(data, ensure_ascii=False)
+        + evidence_json(data)
     )
 
 
@@ -125,8 +154,7 @@ def run_codex(data, *, session=None, guard=None):
     # Keep import local so docker/Menderbug.Dockerfile's standalone skill stage can import constants from codex.py.
     from menderbug import runner
 
-    from menderbug.issues import agent
-    prompt = agent.redact_sensitive(review_prompt(data))
+    prompt = review_prompt(data)
     log.info(
         "REVIEW_SKILL openai/codex review-agent rev=%s effort=%s", SKILL_REV, EFFORT
     )
@@ -148,7 +176,7 @@ def run_agent_codex(
     from menderbug.issues import agent
     from menderbug.review import context
 
-    prompt = agent.redact_sensitive(agent_review_prompt(data))
+    prompt = agent_review_prompt(data)
     log.info(
         "REVIEW_SKILL openai/codex review-agent rev=%s effort=%s mode=agent",
         SKILL_REV,

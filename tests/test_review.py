@@ -80,6 +80,54 @@ class Inputs(unittest.TestCase):
         self.assertNotIn("Binary files", preview)
         self.assertTrue(repo.has_binary(base, head))
 
+    def test_review_redacts_each_field_without_destroying_following_evidence(self):
+        from menderbug import runner
+
+        sample = "-----BEGIN PRIVATE KEY-----\n+" + ("A" * 48)
+        data = {
+            "patch": "+" + sample + "\n+def parse(value):\n+    return value.strip()",
+            "context": {"base/test": sample, "head/app": "public evidence"},
+            "history": {"V1-1": {"title": "guard input", "evidence": "test"}},
+            "discussion": {"body": "recheck input /Users/someone/work " + "ghp_" + "X" * 32},
+        }
+        with (
+            patch.object(codex, "_load_verified_skill", return_value="trusted"),
+            patch.object(runner, "run_structured") as model,
+            patch.object(context, "pack_commits"),
+            patch.object(agent, "review_in_container") as isolated,
+        ):
+            codex.run_codex(data)
+            codex.run_agent_codex(Mock(), "github-7", BASE, BASE, FIRST, None, data)
+        for prompt in (model.call_args.args[0], isolated.call_args.args[6]):
+            evidence = json.loads(prompt.splitlines()[-1])
+            self.assertIn("def parse(value):", evidence["patch"])
+            self.assertIn("return value.strip()", evidence["patch"])
+            self.assertEqual(evidence["history"], data["history"])
+            self.assertEqual(evidence["context"]["head/app"], "public evidence")
+            self.assertIn("recheck input", evidence["discussion"]["body"])
+            for secret in ("A" * 48, "X" * 32, "/Users/someone", "BEGIN PRIVATE KEY"):
+                self.assertNotIn(secret, prompt)
+
+    def test_relative_paths_map_back_to_findings_in_both_modes(self):
+        path = "src/home/components.tsx"
+        data = {
+            "changed": [path],
+            "patch": "+++ b/" + path + "\n+return False",
+            "context": {"head/" + path: "read /home/alice/private"},
+            "limited_context": ["base/" + path],
+            "discussion": {"body": "read /Users/alice/work"},
+        }
+        with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+            for build in (codex.review_prompt, codex.agent_review_prompt):
+                prompt = build(data)
+                clean = json.loads(prompt.splitlines()[-1])
+                self.assertEqual(clean["changed"], [path])
+                self.assertIn("head/" + path, clean["context"])
+                self.assertIn(path, clean["patch"])
+                self.assertNotIn("alice", prompt)
+                result = {"issues": [dict(ISSUE, file=clean["changed"][0])], "limits": ""}
+                self.assertIn(path, worker.render(result, {}, [path], 1))
+
     def test_model_is_read_only_and_receives_no_repository_tokens(self):
         def fake_codex(cmd, *, env, **kwargs):
             self.assertNotIn("GITHUB_TOKEN_7", env)

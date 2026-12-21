@@ -29,17 +29,22 @@ ACK_EMOJI = "eyes"
 jobs = admission.ReviewQueue()
 
 
+def _valid_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value)
+
+
 def comparison_versions(project, iid, sha, path):
     versions = list(project.versions(iid, sha))
     for row in versions:
-        if (not isinstance(row, dict)
-                or not re.fullmatch(r"[0-9]+", str(row.get("id")))
-                or not isinstance(row.get("head_commit_sha"), str)
-                or not re.fullmatch(r"[a-f0-9]{40}", row["head_commit_sha"])):
+        if (
+            not isinstance(row, dict)
+            or not re.fullmatch(r"[0-9]+", str(row.get("id")))
+            or not _valid_sha(row.get("head_commit_sha"))
+        ):
             raise ReviewError("invalid_review_version")
     versions.sort(key=lambda v: int(v["id"]), reverse=True)
     current = next((v for v in versions if v["head_commit_sha"] == sha), None)
-    if not current or not re.fullmatch(r"[a-f0-9]{40}", str(current.get("base_commit_sha"))):
+    if not current or not _valid_sha(current.get("base_commit_sha")):
         raise ReviewError("version_not_ready")
     earlier = []
     for v in versions:
@@ -48,7 +53,7 @@ def comparison_versions(project, iid, sha, path):
             continue
         report = preferred(path.parent / f"{old}.md")
         if report.is_file() and report.stat().st_size:
-            if not re.fullmatch(r"[a-f0-9]{40}", str(v.get("base_commit_sha"))):
+            if not _valid_sha(v.get("base_commit_sha")):
                 raise ReviewError("version_not_ready")
             earlier.append((v, report))
     return current, earlier
@@ -381,7 +386,6 @@ def review(project, iid, sha, path):
         else:
             data = {
                 "verification": verification,
-                "head_sha": sha,
                 "mr": label,
                 "mode": mode,
                 "changed": changed,

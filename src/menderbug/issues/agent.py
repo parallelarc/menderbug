@@ -68,7 +68,6 @@ CREDENTIAL_BYTE_PATTERNS = tuple(
 HOST_PATH_PATTERNS = (re.compile(r"/(?:Users|home)/[^\s\"'`<>)\]]+"),)
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
-SENSITIVE_PATTERNS = CREDENTIAL_PATTERNS + HOST_PATH_PATTERNS
 
 
 def _redact_pem_blocks(text):
@@ -95,13 +94,16 @@ def _redact_pem_blocks(text):
             line_end = len(text) if nl < 0 else nl + 1
             stripped = text[cursor:line_end].strip()
             if stripped and (
-                ":" in stripped or re.fullmatch(r"[A-Za-z0-9+/=_-]+", stripped)
+                re.match(r"^[+-]?(?:Proc-Type|DEK-Info|Key-Info|Originator-ID-[A-Za-z]+):", stripped)
+                or re.fullmatch(r"[A-Za-z0-9+/=_-]+", stripped)
             ):
                 cursor = line_end
             elif not stripped and cursor == begin.end():
                 cursor = line_end
             else:
                 break
+        if cursor > begin.end() and text[cursor - 1] == "\n":
+            out.append("\n")
         pos = cursor
     return "".join(out)
 
@@ -198,13 +200,28 @@ def redact_sensitive(text, *, auth_bytes=None, proxy=""):
     return redact_known(text, collect_live_secrets(auth_bytes=auth_bytes, proxy=proxy))
 
 
-def redact_known(text, secrets):
+def redact_known(text, secrets, *, repository_paths=()):
     """Reuse one snapshot of live secrets when cleaning many fields."""
     if not isinstance(text, str):
         return ""
     cleaned = _redact_pem_blocks(text)
-    for pat in SENSITIVE_PATTERNS:
+    for pat in CREDENTIAL_PATTERNS:
         cleaned = pat.sub("[REDACTED]", cleaned)
+
+    def home(match):
+        if repository_paths:
+            # Only exempt a complete token from the Git inventory, never an
+            # arbitrary suffix of an absolute path or a URL.
+            start = match.start()
+            while start and not match.string[start - 1].isspace():
+                start -= 1
+            if match.string[start:match.end()] in repository_paths:
+                return match.group()
+        return "[REDACTED]"
+
+    for pat in HOST_PATH_PATTERNS:
+        if cleaned not in repository_paths:
+            cleaned = pat.sub(home, cleaned)
     for secret_val in secrets:
         if secret_val in cleaned:
             cleaned = cleaned.replace(secret_val, "[REDACTED]")
