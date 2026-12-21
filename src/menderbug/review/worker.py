@@ -536,7 +536,7 @@ def worker():
         try:
             for attempt in range(1, 4):
                 retry_delay = 0
-                with admission.EXECUTION_LOCK:
+                with admission.EXECUTION_SLOTS:
                     step = "REVIEW"
                     try:
                         # The author can switch back to draft while a job is waiting or retrying.

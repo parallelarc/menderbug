@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import tarfile
@@ -26,7 +25,7 @@ EFFORT = "high"
 MAX_CHANGED_FILES = 100
 MAX_TOTAL_CONTENT_BYTES = 2 * 1024 * 1024
 MAX_REVIEW_PROMPT_BYTES = 2 * 1024 * 1024
-# Keep 2x pack copies (listener pack + broker tar stream) well inside the 512 MiB /tmp tmpfs.
+# Two jobs each need a pack and a broker tar stream in the shared 512 MiB /tmp.
 MAX_PACK_BYTES = 96 * 1024 * 1024
 RESULT_MARKER = b"AGENT_RESULT_BEGIN\n"
 PATCH_B64_PREFIX = "GIT_PATCH_BASE64:"
@@ -814,7 +813,8 @@ def run_agent(pid, sha, digest, pack_file, payload_file, auth_file, result_file,
     payload = json.loads(payload_file.read().decode("utf-8"))
     auth_file.seek(0)
     auth_bytes = auth_file.read()
-    image = agent_image_for(pid, digest)
+    with checks.IMAGE_LOCK:
+        image = agent_image_for(pid, digest)
     outcome = execute_agent(image, pack_file, payload, auth_bytes, sha, proxy=proxy)
     encoded = json.dumps(outcome, ensure_ascii=False).encode("utf-8")
     result_file.seek(0)
@@ -834,9 +834,7 @@ def self_check():
     if checks.BROKER is None:
         raise Failure("issue_agent_broker_unavailable")
     req = json.dumps({"op": "self_check"}).encode("utf-8")
-    with checks.BROKER_LOCK:
-        socket.send_fds(checks.BROKER, [req], [])
-        raw = checks.BROKER.recv(65536)
+    raw = checks.BROKER.request(req)
     if not raw:
         raise Failure("issue_agent_broker_disconnected")
     ack = json.loads(raw.decode("utf-8"))
@@ -850,9 +848,7 @@ def has_test_image(pid, digest):
     if checks.BROKER is None:
         return True, f"local/menderbug-test-{pid}:{digest[:16]}"
     req = json.dumps({"op": "check_image", "pid": pid, "digest": digest}).encode("utf-8")
-    with checks.BROKER_LOCK:
-        socket.send_fds(checks.BROKER, [req], [])
-        raw = checks.BROKER.recv(65536)
+    raw = checks.BROKER.request(req)
     if not raw:
         raise Failure("issue_agent_broker_disconnected")
     ack = json.loads(raw.decode("utf-8"))
@@ -878,20 +874,11 @@ def solve(pid, sha, digest, pack_file, payload, *, before_send=None):
         req = json.dumps(
             {"op": "solve", "pid": pid, "sha": sha, "digest": digest}
         ).encode("utf-8")
-        with checks.BROKER_LOCK:
-            if before_send is not None:
-                before_send()
-            socket.send_fds(
-                checks.BROKER,
-                [req],
-                [
-                    pack_file.fileno(),
-                    payload_file.fileno(),
-                    auth_file.fileno(),
-                    result_file.fileno(),
-                ],
-            )
-            raw_ack = checks.BROKER.recv(65536)
+        raw_ack = checks.BROKER.request(
+            req,
+            [pack_file.fileno(), payload_file.fileno(), auth_file.fileno(), result_file.fileno()],
+            before_send=before_send,
+        )
         if not raw_ack:
             raise Failure("issue_agent_broker_disconnected")
         ack = json.loads(raw_ack.decode("utf-8"))
@@ -1126,7 +1113,8 @@ def run_review_agent(
     effort = payload.get("effort") or EFFORT
     auth_file.seek(0)
     auth_bytes = auth_file.read()
-    image = agent_image_for(pid, digest, fallback_base=True)
+    with checks.IMAGE_LOCK:
+        image = agent_image_for(pid, digest, fallback_base=True)
     outcome = execute_review_agent(
         image,
         pack_file,
@@ -1184,20 +1172,11 @@ def review_in_container(
                 "digest": digest,
             }
         ).encode("utf-8")
-        with checks.BROKER_LOCK:
-            if before_send is not None:
-                before_send()
-            socket.send_fds(
-                checks.BROKER,
-                [req],
-                [
-                    pack_file.fileno(),
-                    payload_file.fileno(),
-                    auth_file.fileno(),
-                    result_file.fileno(),
-                ],
-            )
-            raw_ack = checks.BROKER.recv(65536)
+        raw_ack = checks.BROKER.request(
+            req,
+            [pack_file.fileno(), payload_file.fileno(), auth_file.fileno(), result_file.fileno()],
+            before_send=before_send,
+        )
         if not raw_ack:
             raise Failure("review_agent_broker_disconnected")
         ack = json.loads(raw_ack.decode("utf-8"))

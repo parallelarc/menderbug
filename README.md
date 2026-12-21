@@ -52,6 +52,8 @@ Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and
 
 <img align="right" src="docs/assets/states/05-mending.gif" width="88" alt="">
 
+Menderbug can work on two different Issues at once, even in the same repository. Each has its own Codex session, container and branch. Reviews share the two slots and run one at a time. New replies on a running Issue are handled after the current attempt.
+
 When an open Issue is assigned to the bot, Menderbug first posts numbered clarifying questions if the requirements are ambiguous (up to 3 rounds, accepting replies from repository collaborators only; issues opened by non-collaborators have their initial text pinned on pickup).
 
 Once clear, a separate broker spawns a disposable read-only container with no `.env` or repository tokens to run `codex exec`. Repositories with [container tests](docs/checks.md) configured must pass verification in a network-disabled test container (up to 2 repair retries) before Menderbug pushes `menderbug/issue-<N>` and opens a PR or MR linked with `Closes #<N>`. Because the coding container needs outbound network access to reach the model API, enable [issue handling](docs/configuration.md#自动处理-issue) only for fully trusted repositories.

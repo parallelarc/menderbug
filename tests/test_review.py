@@ -310,7 +310,7 @@ class AgentReview(unittest.TestCase):
 
         try:
             with (
-                patch.object(checks, "BROKER", client_sock),
+                patch.object(checks, "BROKER", checks.BrokerPool([client_sock])),
                 patch.object(checks, "ACTIVE_PROFILES", {}),
                 patch.object(agent.Path, "home", return_value=home),
                 patch.object(agent, "run_self_check", return_value={"ok": True}) as probe,

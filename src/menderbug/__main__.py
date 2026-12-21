@@ -16,7 +16,7 @@ from menderbug import paths, projects, service
 from menderbug.issues import agent as issue_agent
 from menderbug.projects import Failure
 from menderbug.publication import feishu
-from menderbug.review import checks, codex
+from menderbug.review import admission, checks, codex
 
 
 def serve(
@@ -169,6 +169,23 @@ def serve(
         channel.sendall(json.dumps(result, ensure_ascii=False).encode())
 
 
+def serve_channels(channels, profiles, **options):
+    """Run a bounded set of independent channels inside the single Docker broker."""
+    stopped = threading.Event()
+
+    def run(channel):
+        try:
+            with channel:
+                serve(channel, profiles, **options)
+        finally:
+            # A lost channel must stop the broker so the service can restart.
+            stopped.set()
+
+    for channel in channels:
+        threading.Thread(target=run, args=(channel,), daemon=True).start()
+    stopped.wait()
+
+
 def monitor(pid):
     os.waitpid(pid, 0)
     print("Test broker exited, stopping listener", file=sys.stderr, flush=True)
@@ -182,10 +199,12 @@ def start_broker(
     review_projects=frozenset(),
     proxy="",
 ):
-    client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    count = admission.MAX_PARALLEL_JOBS if issue_projects else 1
+    pairs = [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(count)]
     pid = os.fork()
     if not pid:
-        client.close()
+        for client, _ in pairs:
+            client.close()
         # Native volumes retain the staging UID. On UID-mapping mounts use a
         # dedicated non-root user. Neither case gets the listener's home group.
         owner = (checks.CONFIG.parent / "trusted-deps").stat().st_uid
@@ -195,16 +214,17 @@ def start_broker(
             raise Failure("test broker must not have access to listener credentials")
         os.environ.clear()
         os.environ.update(HOME="/nonexistent", PATH="/usr/local/bin:/usr/bin:/bin")
-        serve(
-            server,
+        serve_channels(
+            [server for _, server in pairs],
             profiles,
             issue_projects=issue_projects,
             review_projects=review_projects,
             proxy=proxy,
         )
         raise SystemExit(0)
-    server.close()
-    checks.BROKER = client
+    for _, server in pairs:
+        server.close()
+    checks.BROKER = checks.BrokerPool(client for client, _ in pairs)
     return pid
 
 

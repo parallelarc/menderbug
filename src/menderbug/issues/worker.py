@@ -449,7 +449,7 @@ def scan(project):
                 records[iid] = rec
             if rec and rec.get("status") == "pr_opened":
                 continue
-            is_active = jobs.active == (project.id, iid)
+            is_active = jobs.is_active(project, iid)
             latest_cid = _latest_trusted_cid(replies)
             stale_active_snapshot = is_active and (latest_cid or 0) < int(
                 (rec or {}).get("attempted_seen_comment_id") or 0
@@ -1962,7 +1962,7 @@ def run_worker():
         project, iid, _ = jobs.get()
         attempt_ctx = {}
         try:
-            with admission.EXECUTION_LOCK:
+            with admission.EXECUTION_SLOTS:
                 process(project, iid, _attempt=attempt_ctx)
         except (
             Failure,
@@ -1989,9 +1989,16 @@ def run_worker():
                     type(book_exc).__name__,
                 )
         finally:
-            jobs.task_done()
+            jobs.task_done(project, iid)
 
 
 def start():
     REPORTS.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=run_worker, daemon=True, name="issues").start()
+    threads = [
+        threading.Thread(target=run_worker, daemon=True, name=f"issues-{index}")
+        for index in range(admission.MAX_PARALLEL_JOBS)
+    ]
+    for thread in threads:
+        thread.start()
+    log.info("ISSUE_WORKERS_STARTED count=%d", len(threads))
+    return threads

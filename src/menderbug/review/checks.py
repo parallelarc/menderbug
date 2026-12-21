@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import queue
 import socket
 import subprocess
 import tempfile
@@ -17,9 +18,34 @@ from menderbug.review.context import pack_commit
 
 DOCKER = "docker"
 BROKER = None
-BROKER_LOCK = threading.Lock()
+# Protect shared Docker tags during image selection/build, never during container runs.
+IMAGE_LOCK = threading.Lock()
 CONFIG = APP / "checks.toml"
 ACTIVE_PROFILES = None
+
+
+class BrokerPool:
+    """Reserve a private request/response channel through the entire RPC."""
+
+    def __init__(self, channels):
+        self.channels = tuple(channels)
+        self.available = queue.Queue()
+        for channel in self.channels:
+            self.available.put(channel)
+
+    def request(self, request, fds=(), *, before_send=None, limit=65536):
+        channel = self.available.get()
+        try:
+            if before_send is not None:
+                before_send()
+            socket.send_fds(channel, [request], fds)
+            return channel.recv(limit)
+        finally:
+            self.available.put(channel)
+
+    def close(self):
+        for channel in self.channels:
+            channel.close()
 
 
 def load_config():
@@ -238,11 +264,10 @@ def verify(repo, pid, sha, *, before_send=None):
     with tempfile.TemporaryFile() as archive:
         pack_commit(repo, sha, archive)
         request = json.dumps([pid, sha, digest]).encode()
-        with BROKER_LOCK:
-            if before_send is not None:
-                before_send()
-            socket.send_fds(BROKER, [request], [archive.fileno()])
-            result = json.loads(BROKER.recv(256 * 1024))
+        raw = BROKER.request(
+            request, [archive.fileno()], before_send=before_send, limit=256 * 1024
+        )
+        result = json.loads(raw)
         if "failure" in result:
             raise Failure(result["failure"])
         if result.get("sha") != sha:
@@ -252,7 +277,8 @@ def verify(repo, pid, sha, *, before_send=None):
 
 def run_checks(pid, sha, digest, profile, archive):
     try:
-        image = image_for(pid, digest)
+        with IMAGE_LOCK:
+            image = image_for(pid, digest)
     except (Failure, OSError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
         return {"status": "环境不可用", "sha": sha, "reason": reason}

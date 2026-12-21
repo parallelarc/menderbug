@@ -8,7 +8,9 @@ from collections import OrderedDict
 from menderbug import paths
 
 log = logging.getLogger("menderbug")
-EXECUTION_LOCK = threading.Lock()
+# Bound aggregate resource use across the single reviewer and all Issue workers.
+MAX_PARALLEL_JOBS = 2
+EXECUTION_SLOTS = threading.BoundedSemaphore(MAX_PARALLEL_JOBS)
 
 
 def rotation_path(project):

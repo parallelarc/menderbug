@@ -52,6 +52,8 @@
 
 <img align="right" src="docs/assets/states/05-mending.gif" width="88" alt="">
 
+Menderbug 可以同时处理两个不同的 Issue，包括同一仓库中的两个 Issue。每个 Issue 都有独立的 Codex 会话、容器和开发分支。审查与开发共用两个执行名额，同时最多进行一次审查。同一 Issue 的新回复会等当前处理结束后再跟进。
+
 将开放的普通 Issue 指派给机器人后，若需求存在歧义，会先在评论区列出编号问题等待确认（最多 3 轮，仅采信仓库协作者的回复；非协作者提的 Issue 会在接手时固定正文快照）。
 
 需求明确后，独立调度进程拉起无 `.env`、无仓库令牌、只读根文件系统的一次性容器运行 `codex exec` 修改代码。配了[容器测试](docs/checks.md)的仓库须先在断网测试容器中通过验证（失败最多自动修两轮），随后推送 `menderbug/issue-<编号>` 分支并创建关联 `Closes #<编号>` 的 PR 或 MR。因运行期一次性容器需联网调用模型接口，请仅对完全可信的仓库开启[自动处理 Issue](docs/configuration.md#自动处理-issue)。

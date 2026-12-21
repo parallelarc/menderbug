@@ -489,7 +489,7 @@ class IssueFlow(unittest.TestCase):
             ):
                 worker.process(project, "15")
         finally:
-            worker.jobs.task_done()
+            worker.jobs.task_done(project, active_iid)
         do_push.assert_not_called()
         project.create_pull_request.assert_not_called()
         self.assertIn((project.id, "15"), worker.jobs.waiting)
@@ -696,6 +696,116 @@ class IssueFlow(unittest.TestCase):
         self.assertNotIn("glpat-", redacted)
         self.assertNotIn("/Users/alice", redacted)
 
+    def test_concurrent_issues_isolate_requeues_and_out_of_order_completion(self):
+        project = self.make_github_project()
+        q = worker.jobs
+        q.submit_batch(project, [("1", "a"), ("2", "b")])
+        self.assertEqual(q.get()[1], "1")
+        self.assertEqual(q.get()[1], "2")
+        q.submit_batch(project, [("1", "a"), ("2", "b")])
+        self.assertFalse(q.requeue)
+        q.submit_batch(project, [("1", "a2"), ("2", "b2")], partial=True)
+        q.submit(project, "1", "a3")
+        self.assertFalse(q.waiting)
+        q.task_done(project, "2")
+        self.assertTrue(q.is_active(project, "1"))
+        self.assertEqual(q.get()[1:], ("2", "b2"))
+        q.discard(project, "2")
+        q.task_done(project, "1")
+        self.assertEqual(q.get()[1:], ("1", "a3"))
+        q.task_done(project, "1")
+        q.task_done(project, "2")
+        self.assertFalse(q.active or q.waiting or q.requeue)
+
+    def test_release_channel_after_live_check_failure_and_broker_error(self):
+        client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        pool = checks.BrokerPool([client])
+        broker = threading.Thread(
+            target=cli.serve_channels, args=([server], {}),
+            kwargs={"issue_projects": {"github-7"}}, daemon=True,
+        )
+        broker.start()
+        try:
+            with (
+                patch.object(checks, "BROKER", pool),
+                patch.object(agent, "run_self_check", return_value={"ok": True}) as check,
+            ):
+                with self.assertRaisesRegex(Failure, "unassigned"):
+                    pool.request(b'{"op":"self_check"}', before_send=Mock(side_effect=Failure("unassigned")))
+                self.assertEqual(pool.available.qsize(), 1)
+                failure = json.loads(pool.request(b'{"op":"solve"}'))
+                self.assertEqual(failure, {"failure": "invalid agent request"})
+                self.assertTrue(agent.self_check())
+                check.assert_called_once()
+        finally:
+            pool.close()
+            broker.join(timeout=5)
+        self.assertFalse(broker.is_alive())
+
+    def test_two_issues_share_base_but_run_concurrently_through_broker(self):
+        project = self.make_github_project()
+        issues = {
+            str(i): dict(number=i, title=f"Task {i}", state="open", body="Fix", assignees=[BOT_GH])
+            for i in (15, 17)
+        }
+        project.assigned_issues.return_value = list(issues.values())
+        project.issue.side_effect = lambda iid: issues[str(iid)]
+        project.issue_comments.return_value = []
+        worker.scan(project)
+        (self.root / ".codex").mkdir()
+        (self.root / ".codex/auth.json").write_text("{}")
+        barrier = threading.Barrier(2, timeout=5)
+
+        def execute(image, pack, payload, auth, sha, **kwargs):
+            # Both workers must reach the Docker boundary before either can return.
+            barrier.wait()
+            return {"result": {
+                "decision": "clarify", "summary": "Need a detail",
+                "questions": [f"Clarify task {payload['issue_number']}?"],
+            }}
+
+        pairs = [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(2)]
+        pool = checks.BrokerPool(client for client, _ in pairs)
+        broker = threading.Thread(
+            target=cli.serve_channels, args=([server for _, server in pairs], {}),
+            kwargs={"issue_projects": {project.id}}, daemon=True,
+        )
+        broker.start()
+        # Exit the test workers after one real queue item each.
+        get = worker.jobs.get
+        local = threading.local()
+
+        def one_job():
+            if getattr(local, "done", False):
+                raise SystemExit
+            local.done = True
+            return get()
+
+        try:
+            with (
+                patch.object(worker.jobs, "get", one_job),
+                patch.object(checks, "BROKER", pool),
+                patch.object(Path, "home", return_value=self.root),
+                patch.object(agent, "agent_image_for", return_value="fake"),
+                patch.object(agent, "execute_agent", side_effect=execute),
+            ):
+                threads = worker.start()
+                for thread in threads:
+                    thread.join(timeout=8)
+                self.assertEqual(len(threads), 2)
+                self.assertFalse(any(t.is_alive() for t in threads))
+        finally:
+            pool.close()
+            broker.join(timeout=5)
+        self.assertFalse(broker.is_alive())
+        self.assertFalse(worker.jobs.active or worker.jobs.waiting)
+        self.assertEqual(project.post_issue_comment.call_count, 2)
+        for call in project.post_issue_comment.call_args_list:
+            iid, body = call.args
+            self.assertIn(f"Clarify task {iid}?", body)
+        records = worker.load_state(project)["issues"]
+        self.assertEqual([records[i]["status"] for i in issues], ["waiting_reply"] * 2)
+
     def test_queue_rotates_deferred_issues_fairly_under_queue_limit(self):
         project = self.make_github_project(queue_limit=1)
         q = worker.IssueQueue()
@@ -704,11 +814,11 @@ class IssueFlow(unittest.TestCase):
         self.assertEqual(len(q.order), 1)
         first = q.get()
         self.assertEqual(first[1], "1")
-        q.task_done()
+        q.task_done(project, first[1])
         q.submit_batch(project, [("1", "new:a"), ("2", "new:b")])
         second = q.get()
         self.assertEqual(second[1], "2")
-        q.task_done()
+        q.task_done(project, second[1])
 
     def test_pack_commit_excludes_submodule_gitlinks(self):
         fake_repo = Mock(repo=self.snapshot.repo)
@@ -845,7 +955,7 @@ class IssueFlow(unittest.TestCase):
         broker_thread.start()
         try:
             with (
-                patch.object(checks, "BROKER", client_sock),
+                patch.object(checks, "BROKER", checks.BrokerPool([client_sock])),
                 patch.object(agent, "agent_image_for", return_value="sha256:fakeimg"),
                 patch.object(agent.subprocess, "run", side_effect=fake_docker),
                 patch.object(Path, "home", return_value=self.root),
@@ -898,7 +1008,7 @@ class IssueFlow(unittest.TestCase):
                 self.assertIn("return 'hello'", (repo.repo / "app.py").read_text())
 
             with (
-                patch.object(checks, "BROKER", client_sock),
+                patch.object(checks, "BROKER", checks.BrokerPool([client_sock])),
                 patch.object(Path, "home", return_value=self.root),
                 tempfile.TemporaryFile() as pack,
                 self.assertRaisesRegex(Failure, "unconfigured project"),
@@ -993,13 +1103,13 @@ class IssueFlow(unittest.TestCase):
         self.assertEqual(item[1:], ("1", "new:aaaa1111bbbb"))
         # Same trigger during an overlapping scan must NOT schedule a follow-up.
         q.submit_batch(project, [("1", "new:aaaa1111bbbb")])
-        q.task_done()
+        q.task_done(project, "1")
         self.assertEqual(q.waiting, {})
         # A genuinely changed trigger during an active run MUST requeue.
         q.submit_batch(project, [("1", "new:aaaa1111bbbb")])
         q.get()
         q.submit_batch(project, [("1", "update:cccc2222dddd")])
-        q.task_done()
+        q.task_done(project, "1")
         self.assertIn((project.id, "1"), q.waiting)
 
         # Defense-in-depth: unchanged waiting_reply / blocked / retrying(backoff) records are skipped.
@@ -1259,7 +1369,7 @@ class IssueFlow(unittest.TestCase):
         broker_thread.start()
         try:
             with (
-                patch.object(checks, "BROKER", client_sock),
+                patch.object(checks, "BROKER", checks.BrokerPool([client_sock])),
                 patch.object(agent, "run_self_check", return_value={"ok": True}) as probe,
                 patch.object(agent, "_inspect_image_id", return_value=None),
                 patch.object(checks, "CONFIG", self.root / "checks.toml"),
@@ -2090,12 +2200,12 @@ class IssueFlow(unittest.TestCase):
         q1 = worker.IssueQueue(data_dir=lambda: self.root / "data")
         q1.submit_batch(p5, [("1", "new:a"), ("2", "new:b")], partial=True)
         self.assertEqual(q1.get()[1], "1")
-        q1.task_done()
+        q1.task_done(p5, "1")
         # Simulate service restart with fresh IssueQueue reading persisted rotation file.
         q2 = worker.IssueQueue(data_dir=lambda: self.root / "data")
         q2.submit_batch(p5, [("1", "new:a"), ("2", "new:b")], partial=True)
         self.assertEqual(q2.get()[1], "2")
-        q2.task_done()
+        q2.task_done(p5, "2")
 
         # 6. V3-22: real GitHubProject does not make duplicate find_pull_request call when find_any_pull_request returns None.
         gh_pol = Policy(
@@ -2159,7 +2269,7 @@ class IssueFlow(unittest.TestCase):
             worker.process(p8, "208")
         p8.react_issue.assert_called_once_with("208", "eyes", comment_id=None)
 
-        # 9. BROKER_LOCK before_send TOCTOU: issue closed while waiting on lock aborts before socket send.
+        # 9. Broker channel before_send TOCTOU: issue closed while waiting on lock aborts before socket send.
         fake_auth_home = self.root / "toctou-home"
         (fake_auth_home / ".codex").mkdir(parents=True, exist_ok=True)
         (fake_auth_home / ".codex" / "auth.json").write_text('{"token":"x"}', encoding="utf-8")
@@ -2169,9 +2279,9 @@ class IssueFlow(unittest.TestCase):
         p9.issue.side_effect = [open9, closed9]
         p9.issue_comments.return_value = []
         with (
-            patch.object(checks, "BROKER", Mock()),
+            patch.object(checks, "BROKER", checks.BrokerPool([Mock()])),
             patch.object(Path, "home", return_value=fake_auth_home),
-            patch.object(agent.socket, "send_fds") as send_fds_mock,
+            patch.object(socket, "send_fds") as send_fds_mock,
         ):
             worker.process(p9, "209")
         send_fds_mock.assert_not_called()
@@ -2334,7 +2444,7 @@ class IssueFlow(unittest.TestCase):
                 project, "301", "transient_agent_error", attempted_fp=attempt_ctx.get("conv_fp")
             )
         finally:
-            worker.jobs.task_done()
+            worker.jobs.task_done(project, active_iid)
 
         rec = worker.load_state(project)["issues"]["301"]
         self.assertEqual(rec.get("failures", 0), 0)
@@ -2428,7 +2538,7 @@ class IssueFlow(unittest.TestCase):
                 )
             rec_b = worker.load_state(project)["issues"]["301"]
             self.assertEqual(rec_b["failures"], expected_fail)
-        worker.jobs.task_done()
+        worker.jobs.task_done(project, next_iid)
         self.assertEqual(worker.load_state(project)["issues"]["301"]["status"], "blocked")
 
         # Reply C arrives, scan() queues C, then Reply D arrives BEFORE process() runs; failing D counts failure=1.
@@ -2452,7 +2562,7 @@ class IssueFlow(unittest.TestCase):
                 project, "301", "agent_fail_d", attempted_fp=attempt_ctx_d.get("conv_fp")
             )
         finally:
-            worker.jobs.task_done()
+            worker.jobs.task_done(project, cid_iid)
         rec_d = worker.load_state(project)["issues"]["301"]
         self.assertEqual(rec_d["failures"], 1)
         self.assertGreater(rec_d.get("retry_after", 0), 0)
@@ -2546,7 +2656,7 @@ class IssueFlow(unittest.TestCase):
                 project.post_issue_comment.return_value = ("500", "")
                 worker.process(project, "401")
         finally:
-            worker.jobs.task_done()
+            worker.jobs.task_done(project, iid)
         project.react_issue.assert_called_once_with("401", "eyes", comment_id=None)
 
         # Maintainer replies (comment id=501); scan() immediately reacts with eyes on comment 501!
@@ -2562,7 +2672,7 @@ class IssueFlow(unittest.TestCase):
         worker.scan(project)
         project.react_issue.assert_called_once_with("401", "eyes", comment_id=501)
         _, _, _ = worker.jobs.get()
-        worker.jobs.task_done()
+        worker.jobs.task_done(project, "401")
 
         # 2. V5-3: Prior requirement had failures=2; after backoff expires, maintainer posts a new reply
         # between scan() and process() — _claim_live_fp resets failures=0 so one transient error hits failures=1 (not 3!).
@@ -2600,7 +2710,7 @@ class IssueFlow(unittest.TestCase):
                 project, "401", "transient_502", attempted_fp=ctx_502.get("conv_fp")
             )
         finally:
-            worker.jobs.task_done()
+            worker.jobs.task_done(project, "401")
         rec_502 = worker.load_state(project)["issues"]["401"]
         self.assertEqual(rec_502["failures"], 1)
         self.assertEqual(rec_502["status"], "retrying")

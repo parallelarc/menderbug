@@ -18,8 +18,7 @@ class IssueQueue:
         self.cond = threading.Condition()
         self.order = deque()
         self.waiting = {}
-        self.active = None
-        self.active_trigger = None
+        self.active = {}  # (project ID, issue number) -> running trigger
         self.requeue = {}
         self.rotation = {}
         self.projects = {}
@@ -93,8 +92,8 @@ class IssueQueue:
             eligible = []
             for iid, trigger in ordered:
                 key = (pid, iid)
-                if self.active == key:
-                    if trigger != self.active_trigger:
+                if key in self.active:
+                    if trigger != self.active[key]:
                         self.requeue[key] = (project, iid, trigger)
                         if accepted is not None:
                             accepted.add(iid)
@@ -128,7 +127,7 @@ class IssueQueue:
                         ],
                     )
                 if enqueued:
-                    self.cond.notify()
+                    self.cond.notify(enqueued)
                 return enqueued
 
             selected = eligible[:limit]
@@ -161,7 +160,7 @@ class IssueQueue:
                 ],
             )
             if enqueued:
-                self.cond.notify()
+                self.cond.notify(enqueued)
             return len(selected)
 
     def submit(self, project, iid, trigger_key):
@@ -169,8 +168,8 @@ class IssueQueue:
         key = (project.id, iid)
         with self.cond:
             self.projects[project.id] = project
-            if self.active == key:
-                if trigger_key != self.active_trigger:
+            if key in self.active:
+                if trigger_key != self.active[key]:
                     self.requeue[key] = (project, iid, trigger_key)
                 return
             if key in self.waiting:
@@ -198,8 +197,7 @@ class IssueQueue:
                     key = self.order.popleft()
                     item = self.waiting.pop(key, None)
                     if item is not None:
-                        self.active = key
-                        self.active_trigger = item[2]
+                        self.active[key] = item[2]
                         pid, iid = key
                         if pid not in self.rotation:
                             self.rotation[pid] = self._load_rotation(pid)
@@ -209,18 +207,14 @@ class IssueQueue:
                         return item
                 self.cond.wait()
 
-    def task_done(self):
+    def is_active(self, project, iid):
         with self.cond:
-            finished = self.active
-            self.active = None
-            self.active_trigger = None
-            follow = self.requeue.pop(finished, None) if finished is not None else None
+            return (project.id, iid) in self.active
+
+    def task_done(self, project, iid):
+        key = (project.id, iid)
+        with self.cond:
+            del self.active[key]
+            follow = self.requeue.pop(key, None)
             if follow is not None:
-                project, iid, trigger = follow
-                key = (project.id, iid)
-                if key not in self.waiting:
-                    queued = sum(1 for pid, _ in self.waiting if pid == project.id)
-                    if queued < project.policy.queue_limit:
-                        self.waiting[key] = follow
-                        self.order.append(key)
-                        self.cond.notify()
+                self.submit(*follow)

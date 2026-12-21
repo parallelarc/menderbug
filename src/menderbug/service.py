@@ -96,8 +96,7 @@ def run(policies):
     wakes = {p.label: threading.Event() for p in policies}
     webhook.start(policies, wakes)
     worker.start()
-    if any(p.auto_issues for p in policies):
-        issue_worker.start()
+    issue_threads = issue_worker.start() if any(p.auto_issues for p in policies) else []
     threads = [
         threading.Thread(
             target=listen,
@@ -109,7 +108,8 @@ def run(policies):
     ]
     for thread in threads:
         thread.start()
-    # A crashed listener must not leave a silently half-running service.
+    threads.extend(issue_threads)
+    # A crashed listener or worker must not leave a silently half-running service.
     while all(t.is_alive() for t in threads):
         if all(
             time.monotonic() - READY.get(p.label, float("-inf"))
@@ -118,4 +118,4 @@ def run(policies):
         ):
             Path("/tmp/subscriptions-ready").touch()
         time.sleep(5)
-    raise SystemExit("listener thread stopped")
+    raise SystemExit("listener or Issue worker thread stopped")
