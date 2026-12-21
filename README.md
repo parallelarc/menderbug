@@ -50,7 +50,7 @@ Each review refreshes reviewer feedback, developer replies and discussions from 
 
 Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and write a **local Markdown report** by default. For **fully trusted repositories (such as projects you built from scratch)**, you can optionally set [`review_mode = "agent"`](docs/configuration.md#自动审查与发布) so Codex explores callers, history, and targeted tests inside a disposable container without repository tokens (note that temporary Codex API credentials and outbound network access are present during the run). With [publishing enabled](docs/configuration.md#自动审查与发布), Menderbug maintains one summary per PR or MR, records verified fixes in the original inline threads, and resolves discussions when permitted.
 
-When the current revision passes [container tests](docs/checks.md), the review summary uses complete unittest results to show how many tests passed and how many were skipped, if any.
+When the current revision passes [container tests](docs/checks.md) and the report contains a single complete unittest result, the review summary shows how many tests passed and how many were skipped, if any.
 
 <br clear="right">
 

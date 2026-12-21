@@ -16,7 +16,7 @@ ACCOUNT = {"id": 42}
 
 
 class ReviewSummary(unittest.TestCase):
-    def summary(
+    def plan(
         self, *outputs, provider="github", status="通过", command="python -m unittest",
         baseline=None,
     ):
@@ -30,15 +30,18 @@ class ReviewSummary(unittest.TestCase):
         proof = {"sha": HEAD, "status": status, "runs": runs}
         if baseline is not None:
             proof["comparison"] = {"sha": BASE, "status": "通过", "runs": [step(baseline)]}
-        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / f"{HEAD}.md"
-        path.write_text(
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / f"{HEAD}.md"
+        self.path.write_text(
             f"# {policy.title(1)} · {HEAD[:12]}\n\n"
             f"- 增量 · {policy.platform} 版本 2 · 0 个文件\n"
             f"- 比较 `{BASE}` → `{HEAD}`，{policy.mr_kind} 基准 `{BASE}`\n"
             "- 审查方式 无净变化，未调用模型\n\n"
             + checks.section(proof) + "\n"
         )
-        return notes.Plan(project, 1, HEAD, path).summary().splitlines()
+        return notes.Plan(project, 1, HEAD, self.path)
+
+    def summary(self, *outputs, **kwargs):
+        return self.plan(*outputs, **kwargs).summary().splitlines()
 
     def test_unittest_success_in_docker_section(self):
         for provider, count, noun in (("github", 5, "tests"), ("gitlab", 1, "test")):
@@ -53,6 +56,40 @@ class ReviewSummary(unittest.TestCase):
                 output = f"Ran 5 tests in 0.012s\n\nOK (skipped={skipped})"
                 summary = self.summary(output, provider=provider)
                 self.assertIn(f"Docker 测试通过 · {passed} 项通过 · {skipped} 项跳过", summary)
+
+    def test_unittest_ignores_unrelated_ran_logs_but_not_another_result(self):
+        output = "Ran 5 tests in 0.012s\n\nOK (skipped=2)"
+        summary = self.summary("Ran setup hook\nRan 2 testcases", output)
+        self.assertIn("Docker 测试通过 · 3 项通过 · 2 项跳过", summary)
+        self.assertIn("Docker 检查通过", self.summary("Ran 1 test in 0.001s", output))
+
+    def test_retry_upgrades_only_exact_pending_unittest_previews(self):
+        for provider, result in (("github", "OK"), ("gitlab", "OK (skipped=2)")):
+            with self.subTest(provider=provider):
+                plan = self.plan(f"Ran 5 tests in 0.012s\n\n{result}", provider=provider)
+                pending = self.path.with_suffix(".pending.md")
+                current = plan.preview() + "\n"
+                old = current.replace(plan.report.tests, "Docker 检查通过")
+                self.assertNotEqual(old, current)
+                for changed in (old.rstrip(), old + " ", old.replace(plan.marker, "changed")):
+                    pending.write_text(changed)
+                    with self.assertRaisesRegex(Failure, "pending_note_changed"):
+                        delivery.stage_note(plan, pending)
+                    self.assertEqual(pending.read_text(), changed)
+                pending.write_text(old)
+                for _ in range(2):
+                    retry = notes.Plan(plan.project, 1, HEAD, self.path)
+                    delivery.stage_note(retry, pending)
+                    self.assertEqual(pending.read_text(), current)
+
+    def test_retry_rejects_generic_pending_preview_for_pytest(self):
+        plan = self.plan("3 passed, 2 skipped in 0.12s", command="pytest")
+        pending = self.path.with_suffix(".pending.md")
+        changed = plan.preview().replace(plan.report.tests, "Docker 检查通过") + "\n"
+        pending.write_text(changed)
+        with self.assertRaisesRegex(Failure, "pending_note_changed"):
+            delivery.stage_note(plan, pending)
+        self.assertEqual(pending.read_text(), changed)
 
     def test_unittest_unreliable_skips_keep_check_status(self):
         run = "Ran 5 tests in 0.012s\n\n"
@@ -163,6 +200,7 @@ class Publication(unittest.TestCase):
         item = notes.Finding("P2", "V1-1", "Guard", "新增", "parse.py",
                              7, False, "Check src/home/my_file.py", HEAD, BASE)
         self.report.changes.append(item)
+        self.report.tests = "Docker 检查通过"
         plan = notes.Plan(self.project, 1, HEAD, self.path)
         pending = self.path.with_suffix(".pending.md")
         pending.parent.mkdir(parents=True)
@@ -178,6 +216,18 @@ class Publication(unittest.TestCase):
         self.assertNotEqual(pending.read_text(), legacy)
         self.assertEqual(pending.read_text(), plan.preview() + "\n")
         delivery.stage_note(plan, pending)
+
+        # Both inline formats existed before unittest counts were shown.
+        previous = pending.read_text()
+        self.report.legacy_tests = self.report.tests
+        self.report.tests = "Docker 测试通过 · 5 项通过"
+        for body in (legacy, previous):
+            pending.write_text(body.replace("Check", "Changed"))
+            with self.assertRaisesRegex(Failure, "pending_note_changed"):
+                delivery.stage_note(plan, pending)
+            pending.write_text(body)
+            delivery.stage_note(plan, pending)
+            self.assertEqual(pending.read_text(), plan.preview() + "\n")
         self.project.api.assert_not_called()
 
     def test_readback_failure_retries_without_posting_a_second_summary(self):
