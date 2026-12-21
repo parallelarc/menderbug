@@ -14,6 +14,7 @@ import time
 from urllib.parse import quote
 
 from menderbug import paths
+from menderbug.github.assignment import assign_new
 from menderbug.projects import WEBHOOK_SECRET_PATTERN, Failure, is_draft, secret
 
 log = logging.getLogger("menderbug.github")
@@ -40,7 +41,9 @@ def sha(value):
 def request(token, path, payload=None, method=None, cache=None):
     quota = hashlib.sha256(token.encode()).digest()
     if BACKOFF.get(quota, 0) > time.time():
-        raise RateLimited(BACKOFF[quota])
+        error = RateLimited(BACKOFF[quota])
+        error.before_send = True
+        raise error
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "menderbug",
@@ -60,6 +63,7 @@ def request(token, path, payload=None, method=None, cache=None):
         except OSError as exc:
             conn.close()
             if not isinstance(exc, ssl.SSLEOFError) or attempt == 3:
+                exc.before_send = True
                 raise
             log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
             time.sleep(attempt)
@@ -258,7 +262,9 @@ class GitHubProject:
     def remote_branch_exists(self, branch):
         return self.remote_branch_sha(branch) is not None
 
-    def verify_pull_request(self, number, branch, expected_sha, target_branch):
+    def verify_pull_request(
+        self, number, branch, expected_sha, target_branch, *, newly_created=False
+    ):
         pr = self.pull(number)
         head = pr.get("head") or {}
         base = pr.get("base") or {}
@@ -272,6 +278,8 @@ class GitHubProject:
             or (base.get("repo") or {}).get("id") != self.policy.project_id
         ):
             raise Failure("pull_request_verification_failed")
+        if newly_created and self.policy.auto_assign:
+            assign_new(self, pr, self.bot_account())
         return str(pr["number"]), pr["html_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
@@ -428,7 +436,7 @@ class GitHubProject:
         )
         number = str(res["number"])
         return self.verify_pull_request(
-            number, head_branch, expected_sha, base_branch
+            number, head_branch, expected_sha, base_branch, newly_created=True
         )
 
     def pull(self, iid):
@@ -483,13 +491,20 @@ class GitHubProject:
         try:
             # Preserve PR event collection for listen-only (features=[]) as well as review-enabled repos;
             # skip open-PR polling only for issue-only repositories.
+            snapshot = json.loads(self.state_file.read_text()) if self.state_file.exists() else None
+            if snapshot and not self.policy.auto_assign:
+                if {"auto_assign_since", "auto_assign_through"} & snapshot.keys():
+                    snapshot.pop("auto_assign_since", None)
+                    snapshot.pop("auto_assign_through", None)
+                    save(self.state_file, snapshot)
             if self.policy.auto_review or not self.policy.auto_issues:
-                snapshot = (
-                    json.loads(self.state_file.read_text())
-                    if self.state_file.exists()
-                    else None
-                )
                 last = snapshot["open"] if snapshot else {}
+                # PR numbers are repository-local and monotonic. Include closed
+                # requests so reopening an old PR cannot turn it into a new one.
+                through = (snapshot or {}).get("auto_assign_through")
+                if self.policy.auto_assign and through is None:
+                    newest = next(iter(self.pages("/pulls?state=all&sort=created&direction=desc")), None)
+                    through = int(newest["number"]) if newest else 0
                 # Older snapshots may have several revisions of the same PR.
                 pending = {
                     iid: row["head"] for iid, row in last.items() if row.get("deferred")
@@ -503,6 +518,8 @@ class GitHubProject:
                     head = sha(row["head"]["sha"])
                     prior = last.get(iid)
                     draft = is_draft(row)
+                    if self.policy.auto_assign and int(iid) > through and not draft:
+                        row = assign_new(self, row, bot)
                     assigned = (
                         self.is_assigned(row, bot=bot)
                         if self.policy.auto_review
@@ -593,6 +610,8 @@ class GitHubProject:
                     checkpoint=snapshot or {},
                 )
                 state["open"] = opened
+                if self.policy.auto_assign:
+                    state["auto_assign_through"] = through
                 if state != snapshot:
                     save(self.state_file, state)
                 for iid, head in state["pending"]:

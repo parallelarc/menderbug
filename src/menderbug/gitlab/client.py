@@ -4,6 +4,7 @@ import base64
 import hashlib
 import http.client
 import json
+import logging
 import time
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -203,10 +204,13 @@ class GitLabProject:
     def remote_branch_exists(self, branch):
         return self.remote_branch_sha(branch) is not None
 
-    def verify_pull_request(self, number, branch, expected_sha, target_branch):
+    def verify_pull_request(
+        self, number, branch, expected_sha, target_branch, *, expected_assignee=None
+    ):
         mr = self.get(f"/{int(number)}")
         if (
-            mr.get("state") != "opened"
+            mr.get("iid") != int(number)
+            or mr.get("state") != "opened"
             or is_draft(mr)
             or mr.get("source_branch") != branch
             or (expected_sha is not None and mr.get("sha") != expected_sha)
@@ -215,6 +219,13 @@ class GitLabProject:
             or mr.get("target_project_id") != self.id
         ):
             raise Failure("pull_request_verification_failed")
+        if expected_assignee is not None:
+            log = logging.getLogger("menderbug.gitlab")
+            if self.is_assigned(mr, bot=expected_assignee):
+                log.info("AUTO_ASSIGNED project=%s !%s", self.id, number)
+            else:
+                # Do not recreate the MR or overwrite a manual change.
+                log.warning("AUTO_ASSIGN_FAILED project=%s !%s reason=not_assigned", self.id, number)
         return str(mr["iid"]), mr["web_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
@@ -398,21 +409,20 @@ class GitLabProject:
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
         self.verify()
-        _, token = identity(self)
-        res = gitlab(
-            f"projects/{self.id}/merge_requests",
-            token,
-            {
-                "title": title,
-                "source_branch": head_branch,
-                "target_branch": base_branch,
-                "description": body,
-            },
-            "POST",
-        )
+        account, token = identity(self)
+        payload = {
+            "title": title,
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "description": body,
+        }
+        if self.policy.auto_assign:
+            payload["assignee_ids"] = [account["id"]]
+        res = gitlab(f"projects/{self.id}/merge_requests", token, payload, "POST")
         number = str(res["iid"])
         return self.verify_pull_request(
-            number, head_branch, expected_sha, base_branch
+            number, head_branch, expected_sha, base_branch,
+            expected_assignee=account if self.policy.auto_assign else None,
         )
 
     def get(self, endpoint):

@@ -24,7 +24,9 @@
 > *“修修标志牌，补补灯柱，要我说让它们坏吧！修得越多，我的手艺就越精湛。我有时候真怀疑，整个圣巢还有哪只虫子能比我更快乐。”*
 > —— 《空洞骑士》[维修虫的日记](https://hkss.huijiwiki.com/wiki/%E7%BB%B4%E4%BF%AE%E8%99%AB)（[Hollow Knight Wiki](https://hollowknight.wiki/w/Menderbug)）
 
-不接入仓库 CI，也不扫描未指派的请求。只有将开放中的 PR / MR 或 Issue 指派（Assign）给机器人账号时，Menderbug 才会在入队时点上 `👀` 开始工作，发完评论或提完 PR 后点上 `🚀`；取消指派立即停止排队与发布。
+无需接入仓库 CI。只有将开放中的 PR / MR 或 Issue 指派（Assign）给机器人账号时，Menderbug 才会在入队时点上 `👀` 开始工作，发完评论或提完 PR 后点上 `🚀`；取消指派立即停止排队与发布。
+
+按仓库启用 [`auto_assign = true`](docs/configuration.md#自动指派) 后，Menderbug 会在创建 PR/MR 时指派给自己的账号。GitHub 上，该账号通过网页或命令行提交的同仓库新 PR 也会自动指派。人工取消后不会重新指派。
 
 ## 审查 PR 与 MR
 

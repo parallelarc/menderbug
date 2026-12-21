@@ -24,7 +24,9 @@
 > *“Fixing signs, mending posts, let them break, I say! I'm a better mender for all that repairing. I sometimes doubt there's a single bug in Hallownest happier than me.”*
 > — [Menderbug's Diary](https://hollowknight.wiki/w/Menderbug), *Hollow Knight*
 
-No CI changes and no noise on unassigned work. Menderbug only runs when an open PR/MR or Issue is explicitly assigned to its bot account—reacting with `👀` when queued and `🚀` once comments are posted or a fix PR is opened. Unassigning cancels queued work immediately.
+No CI changes required. Menderbug only runs when an open PR/MR or Issue is explicitly assigned to its bot account—reacting with `👀` when queued and `🚀` once comments are posted or a fix PR is opened. Unassigning cancels queued work immediately.
+
+Enable [`auto_assign = true`](docs/configuration.md#自动指派) per repository to have Menderbug assign its own PRs and MRs to the configured account. On GitHub, this also covers new same-repository PRs opened by that account through the web or CLI. Removing the assignment stops automatic pickup for that request.
 
 ## Reviewing PRs and MRs
 

@@ -356,7 +356,7 @@ def check_projects(policies, profiles):
             f"✓ {policy.path} id={project.id} assignee={assignee} "
             f"features={','.join(policy.features) or 'none'} "
             f"review={policy.review_mrs if policy.auto_review else 'off'} "
-            f"review_mode={policy.review_mode} "
+            f"review_mode={policy.review_mode} auto_assign={policy.auto_assign} "
             f"publish={policy.publish or 'off'} checks={policy.key in profiles} "
             f"queue_limit={policy.queue_limit} fork_approvals={len(policy.fork_approvals)}"
         )
