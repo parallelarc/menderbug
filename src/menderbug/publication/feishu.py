@@ -236,6 +236,7 @@ def should_notify(policy, summary):
         return False
     return (
         any(not f.fixed for f in summary.items)
+        or bool(summary.report.open_discussions)
         or bool(summary.report.changes)
         or "检查失败" in summary.report.tests
     )
