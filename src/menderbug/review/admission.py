@@ -1,4 +1,4 @@
-"""Bounded per-project queues for the single review worker."""
+"""Bounded per-project review queues with one running job per PR/MR."""
 
 import json
 import logging
@@ -8,7 +8,9 @@ from collections import OrderedDict
 from menderbug import paths
 
 log = logging.getLogger("menderbug")
-EXECUTION_LOCK = threading.Lock()
+# Separate fixed-size worker pools enforce independent limits across repositories.
+REVIEW_WORKERS = 4
+ISSUE_WORKERS = 4
 
 
 def rotation_path(project):
@@ -33,7 +35,7 @@ class ReviewQueue:
     def __init__(self):
         self.changed = threading.Condition()
         self.waiting = OrderedDict()
-        self.running = None
+        self.running = {}
         self.rotation = {}
         self.unsaved = set()
 
@@ -55,9 +57,19 @@ class ReviewQueue:
             self.unsaved.add(project.id)
             log.error("ROTATION_SAVE_FAILED project=%s", project.id)
 
-    def discard(self, project, iid):
+    def discard(self, project, iid, *, ordinary_only=False):
         with self.changed:
-            self.waiting.pop((project.id, iid), None)
+            key = (project.id, iid)
+            if ordinary_only and key in self.waiting:
+                from menderbug.review.acceptance import Job
+                if isinstance(self.waiting[key][3], Job):
+                    return
+            self.waiting.pop(key, None)
+
+    def handling(self, project, iid):
+        with self.changed:
+            key = (project.id, iid)
+            return key in self.running or key in self.waiting
 
     def batch(self, project, candidates, unchecked, previous):
         limit = project.policy.queue_limit
@@ -78,16 +90,13 @@ class ReviewQueue:
             order = OrderedDict.fromkeys(
                 iid for iid in prior + outstanding if iid in heads
             )
-            active = (
-                self.running[1:3]
-                if self.running and self.running[0].id == project.id
-                else None
-            )
-            if active and heads.get(active[0]) == active[1]:
+            for (pid, iid), job in self.running.items():
+                if pid != project.id or heads.get(iid) != job[2]:
+                    continue
                 # The branch may have moved back to the running commit.
-                if active[0] not in unchecked:
-                    self.waiting.pop((project.id, active[0]), None)
-                order.move_to_end(active[0])
+                if iid not in unchecked:
+                    self.waiting.pop((pid, iid), None)
+                order.move_to_end(iid)
             queued = {iid for pid, iid in self.waiting if pid == project.id}
             self._remember(project, list(order))
         ranks = {iid: rank for rank, iid in enumerate(order)}
@@ -104,7 +113,8 @@ class ReviewQueue:
     def submit(self, project, iid, sha, path, *, recovery=False):
         key = project.id, iid
         with self.changed:
-            if self.running and self.running[3] == path:
+            active = self.running.get(key)
+            if active and (recovery or active[2] == sha):
                 if not recovery:
                     self.waiting.pop(key, None)
                 return False
@@ -131,9 +141,13 @@ class ReviewQueue:
 
     def get(self):
         with self.changed:
-            self.changed.wait_for(lambda: self.waiting)
-            _, job = self.waiting.popitem(last=False)
-            self.running = job
+            # A newer commit stays queued until its predecessor finishes.
+            # Other PRs behind it can use any free worker immediately.
+            key = self.changed.wait_for(
+                lambda: next((k for k in self.waiting if k not in self.running), None)
+            )
+            job = self.waiting.pop(key)
+            self.running[key] = job
             project, iid, _, _ = job
             order = self.rotation.get(project.id, [])
             if len(order) > 1 and iid in order:
@@ -141,6 +155,9 @@ class ReviewQueue:
                 self._remember(project, [i for i in order if i != iid] + [iid])
             return job
 
-    def task_done(self):
+    def task_done(self, project, iid):
+        key = project.id, iid
         with self.changed:
-            self.running = None
+            del self.running[key]
+            if key in self.waiting:
+                self.changed.notify()

@@ -1,4 +1,4 @@
-"""Supervise repository listeners, the review worker and service health."""
+"""Supervise repository listeners, the worker pools and service health."""
 
 import fcntl
 import json
@@ -66,6 +66,8 @@ def main(policies):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("another listener owns the state directory") from None
+        from menderbug import paths
+        paths.prepare_scratch(DATA)
         run(policies)
 
 
@@ -95,9 +97,9 @@ def run(policies):
     )
     wakes = {p.label: threading.Event() for p in policies}
     webhook.start(policies, wakes)
-    worker.start()
+    workers = worker.start() if any(p.auto_review or p.auto_issues for p in policies) else []
     if any(p.auto_issues for p in policies):
-        issue_worker.start()
+        workers.extend(issue_worker.start())
     threads = [
         threading.Thread(
             target=listen,
@@ -109,7 +111,8 @@ def run(policies):
     ]
     for thread in threads:
         thread.start()
-    # A crashed listener must not leave a silently half-running service.
+    threads.extend(workers)
+    # A crashed listener or worker must not leave a silently half-running service.
     while all(t.is_alive() for t in threads):
         if all(
             time.monotonic() - READY.get(p.label, float("-inf"))
@@ -118,4 +121,4 @@ def run(policies):
         ):
             Path("/tmp/subscriptions-ready").touch()
         time.sleep(5)
-    raise SystemExit("listener thread stopped")
+    raise SystemExit("listener or worker thread stopped")

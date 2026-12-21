@@ -8,10 +8,16 @@ github_bot_login = "menderbug-bot"
 features = ["review"] # Combine any of: "review", "issues", "feishu"
 
 # --- Optional settings (defaults shown) ---
+# auto_assign = false   # Assign new same-repo PRs by github_bot_login to that account.
+# Both modes send selected review threads and linked same-repository Issue discussions to Codex.
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]
-# queue_limit = 10
+# queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
+# With "issues", configure checks.toml for independent review before human merge.
+# Issue and review sessions resume separately. See docs/operations.md for retention.
+# issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
+# issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # webhook = true        # Immediate wake via signed /github webhook (127.0.0.1:8765)
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 

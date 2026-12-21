@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -81,14 +82,20 @@ class _LiveChangedAbort(Exception):
 
 
 @contextmanager
-def issue_lock(folder):
+def issue_lock(folder, *, blocking=True):
     """Process-lifetime exclusive lock automatically released by the OS on crash/restart."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock_file = folder / ".issue.lock"
     with lock_file.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
         try:
-            yield
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+            return
+        try:
+            yield True
         finally:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
@@ -242,7 +249,7 @@ def trusted_comments(project, comments, bot_id, *, member_cache=None):
 def merge_record(saved, recovered):
     if not saved:
         return dict(recovered) if recovered else None
-    if not recovered:
+    if not recovered or saved.get("cycle") or saved.get("origin"):
         return dict(saved)
     if recovered.get("status") == "pr_opened":
         return {**saved, **recovered}
@@ -379,16 +386,31 @@ def scan(project):
     project.verify()
     bot = project.identity()
     bot_id = bot["id"]
+    from menderbug.issues import cycle
+    from menderbug.review import worker as reviews
+
+    if not project.policy.auto_review and project.policy.provider == "gitlab":
+        from menderbug import sessions
+        sessions.sweep(project)
     assigned = project.assigned_issues(bot)
+    snapshot = load_state(project)
+    linked = {
+        iid: rec for iid, rec in snapshot["issues"].items()
+        if rec.get("cycle") and rec.get("status") == "pr_opened"
+    }
+    followups = []
     seen = set()
     member_cache = {}
     snapshots = {}
     complete_scan = True
-    for issue in assigned:
-        iid = project.policy.issue_id(issue)
-        if not is_open_and_assigned(project, issue, bot_id):
+    # Resolve assignment for the entire list before comment/API lookups.
+    # An interrupted comment scan must not hide later assigned Issues.
+    live = {project.policy.issue_id(issue): issue for issue in assigned
+            if is_open_and_assigned(project, issue, bot_id)}
+    seen.update(live)
+    for iid, issue in live.items():
+        if iid in linked:
             continue
-        seen.add(iid)
         try:
             comments = project.issue_comments(iid)
             recovered = recover_from_comments(project, iid, comments, bot_id)
@@ -430,9 +452,32 @@ def scan(project):
             continue
         snapshots[iid] = (issue, conv_fp, legacy_fp, trusted_author, recovered, replies)
 
+    # Bound per-scan API fan-out even with many requests awaiting a human.
+    keys = sorted(iid for iid, rec in linked.items()
+                  if rec["cycle"]["phase"] not in cycle.TERMINAL or rec["cycle"].get("outbox"))
+    cursor = snapshot.get("cycle_cursor", "")
+    keys = [i for i in keys if i > cursor] + [i for i in keys if i <= cursor]
+    batch = keys[:min(10, project.policy.queue_limit)]
+    for iid in batch:
+        rec = linked[iid]
+        try:
+            trigger = cycle.poll(project, iid, rec, bot, iid in seen, live.get(iid))
+            if not trigger:
+                jobs.discard(project, iid)
+                reviews.jobs.discard(project, rec["pr_number"])
+            elif not reviews.jobs.handling(project, rec["pr_number"]):
+                # Leave all development slots available while a review owns
+                # this issue's lock. A later scan rechecks any newer revision.
+                followups.append((iid, trigger))
+        except (Failure, OSError, ValueError, KeyError, TypeError):
+            complete_scan = False
+            log.warning("ISSUE_FOLLOWUP_UNAVAILABLE project=%s #%s", project.id, iid)
+
     def _merge(state):
+        if len(batch) < len(keys):
+            state["cycle_cursor"] = batch[-1]
         records = state["issues"]
-        candidates = []
+        candidates = list(followups)
         ack_targets = []
         now = time.time()
         for iid, (
@@ -449,7 +494,7 @@ def scan(project):
                 records[iid] = rec
             if rec and rec.get("status") == "pr_opened":
                 continue
-            is_active = jobs.active == (project.id, iid)
+            is_active = jobs.is_active(project, iid)
             latest_cid = _latest_trusted_cid(replies)
             stale_active_snapshot = is_active and (latest_cid or 0) < int(
                 (rec or {}).get("attempted_seen_comment_id") or 0
@@ -586,11 +631,15 @@ def scan(project):
         for old_iid in known_ids:
             if old_iid not in seen:
                 jobs.discard(project, old_iid)
+    if len(batch) < len(keys) or not complete_scan:
+        # Partial protection only applies to tasks that we could not check.
+        for inactive in snapshots.keys() - {iid for iid, _ in candidates}:
+            jobs.discard(project, inactive)
     accepted_iids = set()
     queued = jobs.submit_batch(
         project,
         candidates,
-        partial=not complete_scan,
+        partial=not complete_scan or len(batch) < len(keys),
         accepted=accepted_iids,
     )
     for iid, rec_snap, conv_fp, latest_cid in ack_targets:
@@ -952,6 +1001,15 @@ def _finish_pending_comment(project, iid, bot_id, rec):
     """Verify the PR still matches the tested commit and post only the missing completion comment."""
     comments = project.issue_comments(iid)
     recovered = recover_from_comments(project, iid, comments, bot_id)
+    if rec.get("cycle"):
+        if rec["cycle"]["bot_id"] != bot_id:
+            raise Failure("bot_identity_changed")
+        recovered = next((
+            {"status": "pr_opened", "last_comment_id": str(note["id"])}
+            for note in comments
+            if project.policy.author_id(note) == bot_id
+            and comment_body(note).strip() == rec["done_body"].strip()
+        ), None)
     if recovered and recovered.get("status") == "pr_opened":
         updated = {**rec, **recovered, "failures": 0}
         for stale_key in ("done_body", "paused", "retry_after", "retry_conv_fingerprint"):
@@ -994,6 +1052,8 @@ def _finish_pending_comment(project, iid, bot_id, rec):
         "files": rec.get("files", []),
         "failures": 0,
     }
+    if rec.get("cycle"):
+        final["cycle"] = rec["cycle"]
     _save_issue_record(project, iid, final)
     try:
         live_after = project.issue(iid)
@@ -1136,6 +1196,10 @@ def _deliver_commit(spec: DeliverySpec):
     iid = turn.iid
     bot_id = turn.bot_id
     host_prefix = f"https://{project.policy.host}/"
+    saved = load_state(project)["issues"].get(iid, {})
+    origin = saved.get("origin")
+    if origin and origin["bot_id"] != bot_id:
+        raise Failure("bot_identity_changed")
     existing = _find_existing_pr(
         project, spec.branch, spec.commit_sha, spec.default_branch
     )
@@ -1159,6 +1223,15 @@ def _deliver_commit(spec: DeliverySpec):
                 turn.seen_cid,
             )
             return
+        if origin:
+            # Only recover a lost creation response for our own durable create intent.
+            row = project.pull(ex_num)
+            body = row.get("body") or row.get("description") or ""
+            if not (
+                origin.get("creating") and origin["marker"] in body
+                and project.policy.author_id(row) == bot_id
+            ):
+                raise Failure("unverified_request_creation")
         pr_num, pr_url = project.verify_pull_request(
             ex_num, spec.branch, spec.commit_sha, spec.default_branch
         )
@@ -1196,13 +1269,25 @@ def _deliver_commit(spec: DeliverySpec):
         if _reschedule_if_default_branch_changed(turn, spec.default_branch):
             return
         _verify_repo_and_bot(project, bot_id)
-        pr_num, pr_url = project.create_pull_request(
-            spec.pr_title,
-            spec.branch,
-            spec.default_branch,
-            spec.pr_body,
-            expected_sha=spec.commit_sha,
-        )
+        if origin:
+            if origin.get("creating"):
+                raise Failure("request_creation_unconfirmed")
+            origin["creating"] = True
+            _save_issue_record(project, iid, saved)
+        try:
+            pr_num, pr_url = project.create_pull_request(
+                spec.pr_title,
+                spec.branch,
+                spec.default_branch,
+                spec.pr_body,
+                expected_sha=spec.commit_sha,
+                managed=bool(origin),
+            )
+        except (Failure, OSError) as exc:
+            if origin and getattr(exc, "creation_rejected", False):
+                origin.pop("creating", None)
+                _save_issue_record(project, iid, saved)
+            raise
     if not isinstance(pr_url, str) or not pr_url.startswith(host_prefix):
         raise Failure("invalid_pull_request_url")
     done_body = format_done_comment(
@@ -1231,6 +1316,19 @@ def _deliver_commit(spec: DeliverySpec):
         "done_body": done_body,
         "failures": 0,
     }
+    if origin:
+        pending["cycle"] = {
+            "phase": "assigning" if (
+                project.policy.provider == "gitlab"
+                or (project.policy.auto_assign and project.policy.allows(str(pr_num)))
+            ) else "assign",
+            "project": project.id, "issue": iid, "bot_id": bot_id,
+            "head": spec.commit_sha, "requirements": origin["requirements"],
+            "issue_fp": turn.issue_fp,
+            "history": [{"role": "developer", "sha": spec.commit_sha,
+                         "summary": spec.summary, "checks": spec.checks_status}],
+            "findings": {}, "threads": {}, "round": 0, "sequence": 0,
+        }
     _save_issue_record(project, iid, pending)
     _finish_pending_comment(project, iid, bot_id, pending)
 
@@ -1265,8 +1363,12 @@ def _run_agent(
     agent_payload = dict(payload)
     if commands:
         agent_payload["check_commands"] = commands
-    with tempfile.TemporaryFile() as pack:
+    from menderbug import paths
+    with tempfile.TemporaryFile(dir=paths.SCRATCH) as pack:
         workspace.pack_commit(snapshot, base_sha, pack)
+        if pack.seek(0, 2) > agent.MAX_PACK_BYTES:
+            raise Failure("repo_pack_too_large")
+        pack.seek(0)
         try:
             return agent.solve(
                 project.id,
@@ -1304,7 +1406,18 @@ def process(project, iid, *, _attempt=None):
     """Run one end-to-end issue clarification, implementation, or crash-recovery pass."""
     iid = str(int(iid))
     folder = REPORTS / str(project.id) / f"issue-{iid}"
-    with issue_lock(folder):
+    with issue_lock(folder, blocking=False) as acquired:
+        # A review can start after discovery. Leave the persistent turn for
+        # the next scan instead of holding a development slot behind it.
+        if not acquired:
+            return
+        current = load_state(project)["issues"].get(iid, {})
+        if current.get("status") == "pr_opened" and current.get("cycle"):
+            from menderbug.issues import cycle
+
+            cycle.advance(project, iid, current)
+            return
+
         def _begin_attempt(state):
             cur = state["issues"].get(iid)
             if not isinstance(cur, dict):
@@ -1454,6 +1567,9 @@ def process(project, iid, *, _attempt=None):
                     return
                 _deliver_commit(_spec_from_saved_delivery(saved_turn, rec))
                 return
+            if (rec.get("origin") or {}).get("creating"):
+                # A changed head or requirement cannot authorize a second open after a lost response.
+                raise Failure("request_creation_unconfirmed")
             if not req_changed:
                 if rec.get("paused") or rec.get("retry_after", 0) > now:
                     log.info(
@@ -1775,11 +1891,14 @@ def process(project, iid, *, _attempt=None):
                     summary,
                     checks_status,
                 )
+                marker = f"<!-- menderbug-delivery:{secrets.token_hex(16)} -->"
+                pr_body = check_outbound_field(pr_body + "\n\n" + marker, project.policy.host)
                 _save_issue_record(
                     project,
                     iid,
                     {
                         "status": "delivering",
+                        "origin": {"bot_id": bot_id, "requirements": payload, "marker": marker},
                         "rounds": rounds,
                         "seen_comment_id": seen_cid,
                         "conv_fingerprint": conv_fp,
@@ -1959,11 +2078,12 @@ def record_failure(project, iid, reason, *, attempted_fp=None):
 
 def run_worker():
     while True:
+        checks.check_broker()
         project, iid, _ = jobs.get()
+        checks.check_broker()
         attempt_ctx = {}
         try:
-            with admission.EXECUTION_LOCK:
-                process(project, iid, _attempt=attempt_ctx)
+            process(project, iid, _attempt=attempt_ctx)
         except (
             Failure,
             OSError,
@@ -1989,9 +2109,16 @@ def run_worker():
                     type(book_exc).__name__,
                 )
         finally:
-            jobs.task_done()
+            jobs.task_done(project, iid)
 
 
 def start():
     REPORTS.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=run_worker, daemon=True, name="issues").start()
+    threads = [
+        threading.Thread(target=run_worker, daemon=True, name=f"issues-{index}")
+        for index in range(admission.ISSUE_WORKERS)
+    ]
+    for thread in threads:
+        thread.start()
+    log.info("ISSUE_WORKERS_STARTED count=%d", len(threads))
+    return threads

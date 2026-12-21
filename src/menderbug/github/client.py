@@ -1,6 +1,7 @@
 """GitHub.com repository access and durable tracking of observed PR heads."""
 
 import base64
+from datetime import datetime
 import fcntl
 import hashlib
 import http.client
@@ -14,6 +15,7 @@ import time
 from urllib.parse import quote
 
 from menderbug import paths
+from menderbug.github.assignment import assign_new
 from menderbug.projects import WEBHOOK_SECRET_PATTERN, Failure, is_draft, secret
 
 log = logging.getLogger("menderbug.github")
@@ -37,10 +39,21 @@ def sha(value):
     return value
 
 
+class Page(list):
+    """Only carry a page number. Never follow a response-provided URL."""
+
+    def __init__(self, rows, links):
+        super().__init__(rows)
+        match = re.search(r'<[^>]*[?&]page=(\d+)(?:&[^>]*)?>;\s*rel="last"', links)
+        self.last = int(match[1]) if match else None
+
+
 def request(token, path, payload=None, method=None, cache=None):
     quota = hashlib.sha256(token.encode()).digest()
     if BACKOFF.get(quota, 0) > time.time():
-        raise RateLimited(BACKOFF[quota])
+        error = RateLimited(BACKOFF[quota])
+        error.before_send = True
+        raise error
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "menderbug",
@@ -60,6 +73,7 @@ def request(token, path, payload=None, method=None, cache=None):
         except OSError as exc:
             conn.close()
             if not isinstance(exc, ssl.SSLEOFError) or attempt == 3:
+                exc.before_send = True
                 raise
             log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
             time.sleep(attempt)
@@ -87,10 +101,14 @@ def request(token, path, payload=None, method=None, cache=None):
                 if reset.isdecimal() and res.getheader("X-RateLimit-Remaining") == "0":
                     until = max(until, int(reset) + 1)
                 BACKOFF[quota] = until
-                raise RateLimited(until)
+                error = RateLimited(until)
+                error.before_send = True
+                raise error
         if not 200 <= res.status < 300:
             raise Failure(f"github_http_{res.status}")
         data = json.load(res)
+        if isinstance(data, list) and isinstance(links := res.getheader("Link"), str):
+            data = Page(data, links)
         if cache is not None and res.getheader("ETag"):
             if path in cache:
                 cache.pop(path, None)
@@ -258,7 +276,9 @@ class GitHubProject:
     def remote_branch_exists(self, branch):
         return self.remote_branch_sha(branch) is not None
 
-    def verify_pull_request(self, number, branch, expected_sha, target_branch):
+    def verify_pull_request(
+        self, number, branch, expected_sha, target_branch, *, newly_created=False
+    ):
         pr = self.pull(number)
         head = pr.get("head") or {}
         base = pr.get("base") or {}
@@ -272,6 +292,8 @@ class GitHubProject:
             or (base.get("repo") or {}).get("id") != self.policy.project_id
         ):
             raise Failure("pull_request_verification_failed")
+        if newly_created and self.policy.auto_assign:
+            assign_new(self, pr, self.bot_account())
         return str(pr["number"]), pr["html_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
@@ -411,24 +433,95 @@ class GitHubProject:
             raise Failure("reaction_verification_failed")
         return True
 
-    def create_pull_request(
-        self, title, head_branch, base_branch, body, *, expected_sha=None
-    ):
-        self.verify()
-        res = self.api(
-            "/pulls",
-            {
-                "title": title,
-                "head": head_branch,
-                "base": base_branch,
-                "body": body,
-                "draft": False,
-            },
-            "POST",
+    def request_source(self, row):
+        return (
+            (row["head"].get("repo") or {}).get("id"), row["head"]["ref"], row["base"]["ref"]
         )
+
+    def conflicted(self, row):
+        return row.get("mergeable") is False or row.get("mergeable_state") == "dirty"
+
+    def assign_request(self, iid, bot, *, guard):
+        # The cycle already persisted its one allowed attempt. Do not
+        # override an intervening assignment removal or incomplete history.
+        for event in self.pages(f"/issues/{int(iid)}/events"):
+            if not isinstance(event, dict):
+                raise Failure("invalid_assignment_event")
+            if event.get("event") == "unassigned":
+                account = event.get("assignee")
+                if not isinstance(account, dict) or account.get("id") in (None, bot["id"]):
+                    raise Failure("assignment_removed")
+        # Pagination can take long enough for the Issue or PR to change.
+        if guard():
+            self.api(f"/issues/{int(iid)}/assignees", {"assignees": [bot["login"]]}, "POST")
+
+    def review_base(self, row):
+        base, head = sha(row["base"]["sha"]), sha(row["head"]["sha"])
+        comparison = self.api(f"/compare/{base}...{head}?per_page=1")
+        return sha(comparison["merge_base_commit"]["sha"])
+
+    def request_comments(self, iid):
+        return self.issue_comments(iid)
+
+    def post_request_comment(self, iid, body, *, bot_id):
+        return self.post_issue_comment(iid, body, bot_id=bot_id)
+
+    def discuss(self, iid, bot_id, body, guard, *, root=None, finding=None):
+        path = f"/pulls/{int(iid)}/comments"
+        for note in self.pages(path):
+            if (
+                self.policy.author_id(note) == bot_id and note["body"].strip() == body
+                and note.get("in_reply_to_id") == root
+            ):
+                return note["id"]
+        if root is None:
+            data = {"commit_id": finding["sha"], "path": finding["file"], "subject_type": "file"}
+        else:
+            data = {"in_reply_to": int(root)}
+        guard()
+        created = self.api(path, {"body": body, **data}, "POST")
+        saved = self.api(f"/pulls/comments/{int(created['id'])}")
+        if (
+            self.policy.author_id(saved) != bot_id or saved["body"].strip() != body
+            or saved.get("in_reply_to_id") != root
+            or (root is None and (
+                saved.get("path") != finding["file"] or saved.get("commit_id") != finding["sha"]
+            ))
+        ):
+            raise Failure("discussion_mismatch")
+        return saved["id"]
+
+    def create_pull_request(
+        self, title, head_branch, base_branch, body, *, expected_sha=None, managed=False
+    ):
+        try:
+            self.verify()
+        except (Failure, OSError) as exc:
+            exc.creation_rejected = True
+            raise
+        try:
+            res = self.api(
+                "/pulls",
+                {
+                    "title": title,
+                    "head": head_branch,
+                    "base": base_branch,
+                    "body": body,
+                    "draft": False,
+                },
+                "POST",
+            )
+        except (Failure, OSError) as exc:
+            # Only explicit rejections here. A later read-back failure cannot
+            # tell us whether creation succeeded.
+            if getattr(exc, "before_send", False) or str(exc) in {f"github_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
+                exc.creation_rejected = True
+            raise
+        if self.policy.author_id(res) != self.identity()["id"]:
+            raise Failure("pull_request_author_mismatch")
         number = str(res["number"])
         return self.verify_pull_request(
-            number, head_branch, expected_sha, base_branch
+            number, head_branch, expected_sha, base_branch, newly_created=True
         )
 
     def pull(self, iid):
@@ -441,7 +534,9 @@ class GitHubProject:
         return pr
 
     def require_head(self, iid, head):
-        self.policy.require_head(iid, head, self.pull(iid), bot=self.bot_account())
+        row = self.pull(iid)
+        self.policy.require_head(iid, head, row, bot=self.bot_account())
+        return row
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.
@@ -478,18 +573,51 @@ class GitHubProject:
         return self.record(pr, current)
 
     def scan(self, review):
+        from menderbug import sessions
+        sessions.sweep(self)
         opened = {}
         self._use_read_cache = True
         try:
             # Preserve PR event collection for listen-only (features=[]) as well as review-enabled repos;
             # skip open-PR polling only for issue-only repositories.
+            try:
+                snapshot = json.loads(self.state_file.read_text()) if self.state_file.exists() else None
+                if snapshot is not None and not isinstance(snapshot, dict):
+                    raise Failure("invalid_pr_snapshot")
+            except (Failure, OSError, ValueError):
+                if self.policy.auto_review or not self.policy.auto_issues:
+                    raise
+                log.warning("PR_SNAPSHOT_UNREADABLE project=%s", self.id)
+                snapshot = None
+            if snapshot and not self.policy.auto_assign:
+                if {"auto_assign_since", "auto_assign_through", "legacy_assign_since"} & snapshot.keys():
+                    snapshot.pop("auto_assign_since", None)
+                    snapshot.pop("legacy_assign_since", None)
+                    snapshot.pop("auto_assign_through", None)
+                    save(self.state_file, snapshot)
             if self.policy.auto_review or not self.policy.auto_issues:
-                snapshot = (
-                    json.loads(self.state_file.read_text())
-                    if self.state_file.exists()
-                    else None
-                )
                 last = snapshot["open"] if snapshot else {}
+                # PR numbers are repository-local and monotonic. Include closed
+                # requests so reopening an old PR cannot turn it into a new one.
+                through = (snapshot or {}).get("auto_assign_through")
+                legacy = (snapshot or {}).get("legacy_assign_since", (snapshot or {}).get("auto_assign_since"))
+                if type(through) is not int or through < 0:
+                    through = None
+                if legacy is not None and (type(legacy) not in (int, float)
+                                           or not 0 < legacy < 253402300800):
+                    log.warning("AUTO_ASSIGN_INVALID_BASELINE project=%s", self.id)
+                    legacy = None
+                if self.policy.auto_assign and through is None:
+                    # Only read the newest creation second, including ties
+                    # across pages. Never walk the history back to activation.
+                    through = 0
+                    newest = None
+                    for existing in self.pages("/pulls?state=all&sort=created&direction=desc"):
+                        if newest is None:
+                            newest = existing["created_at"]
+                        if existing["created_at"] != newest:
+                            break
+                        through = max(through, int(existing["number"]))
                 # Older snapshots may have several revisions of the same PR.
                 pending = {
                     iid: row["head"] for iid, row in last.items() if row.get("deferred")
@@ -503,6 +631,14 @@ class GitHubProject:
                     head = sha(row["head"]["sha"])
                     prior = last.get(iid)
                     draft = is_draft(row)
+                    new_request = self.policy.auto_assign and int(iid) > through
+                    if self.policy.auto_assign and not new_request and legacy is not None:
+                        # Preserve the old rule solely for requests that existed
+                        # at migration (including closed and draft requests).
+                        created = datetime.fromisoformat(row["created_at"])
+                        new_request = created.tzinfo is not None and created.timestamp() > legacy
+                    if new_request and not draft:
+                        row = assign_new(self, row, bot)
                     assigned = (
                         self.is_assigned(row, bot=bot)
                         if self.policy.auto_review
@@ -554,7 +690,7 @@ class GitHubProject:
                             )
                         continue
                     approved = self.policy.fork_approvals.get(iid) == head
-                    if snapshot is None and not approved:
+                    if snapshot is None and not approved and not new_request:
                         continue
                     was_unassigned = bool(prior and prior.get("unassigned"))
                     ready = prior and (
@@ -593,6 +729,10 @@ class GitHubProject:
                     checkpoint=snapshot or {},
                 )
                 state["open"] = opened
+                if self.policy.auto_assign:
+                    state["auto_assign_through"] = through
+                    if legacy is not None:
+                        state["legacy_assign_since"] = legacy
                 if state != snapshot:
                     save(self.state_file, state)
                 for iid, head in state["pending"]:

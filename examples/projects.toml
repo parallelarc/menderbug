@@ -6,11 +6,18 @@ project_id = 12345
 features = ["review"] # Combine any of: "review", "issues", "feishu"
 
 # --- Optional settings (defaults shown) ---
+# auto_assign = false   # Assign Menderbug-created MRs to its bot. Requires review, issues and review_mrs = "all".
 # gitlab_service_account_id = 24680 # Shared GitLab user ID. Import once with secret token gitlab-service 24680.
+# Both modes send selected review threads and linked same-repository Issue discussions to Codex.
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
+# A GitLab merge lock pauses delivery and keeps pending review comments for retry.
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]
-# queue_limit = 10
+# queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
+# With "issues", configure checks.toml for independent review before human merge.
+# Issue and review sessions resume separately. See docs/operations.md for retention.
+# issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
+# issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
 # --- Optional Feishu / Lark interactive cards (credentials in .env suffix 12345) ---

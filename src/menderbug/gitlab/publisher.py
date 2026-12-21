@@ -54,6 +54,9 @@ class GitLabPublisher(Publisher):
 
     def head(self):
         mr = gitlab(self.base, self.token)
+        if mr["state"] == "locked":
+            # A failing merge can return to opened with the very same head.
+            raise Failure("locked_mr")
         if mr["state"] != "opened" or mr["sha"] != self.plan.sha:
             raise Failure("stale_or_closed_mr")
         self.plan.project.policy.require_head(

@@ -4,8 +4,11 @@ import base64
 import hashlib
 import http.client
 import json
+import logging
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import quote
 
 from menderbug.paths import DATA
@@ -23,6 +26,11 @@ def _request(path, token, payload=None, method=None):
     # Never follow redirects with project credentials.
     conn = http.client.HTTPSConnection(HOST, timeout=30)
     try:
+        try:
+            conn.connect()
+        except OSError as exc:
+            exc.before_send = True
+            raise
         conn.request(
             method or ("GET" if payload is None else "POST"),
             path,
@@ -129,13 +137,23 @@ class GitLabProject:
     def state_file(self):
         return DATA / f"{self.id}.json"
 
+    def recent_version(self, iid, head, since):
+        cutoff = datetime.fromisoformat(since)
+        for version in self.pages(f"/{iid}/versions"):
+            sha = version.get("head_commit_sha") if isinstance(version, dict) else None
+            if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+                raise Failure("invalid_gitlab_version")
+            if sha == head and datetime.fromisoformat(version["created_at"]) >= cutoff:
+                return True
+        return False
+
     def versions(self, iid, head=None):
         return self.pages(f"/{iid}/versions")
 
     def require_head(self, iid, head):
-        self.policy.require_head(
-            iid, head, self.get(f"/{iid}"), bot=self.bot_account()
-        )
+        row = self.get(f"/{iid}")
+        self.policy.require_head(iid, head, row, bot=self.bot_account())
+        return row
 
     def check(self):
         self.get("?state=opened&per_page=1")
@@ -203,10 +221,13 @@ class GitLabProject:
     def remote_branch_exists(self, branch):
         return self.remote_branch_sha(branch) is not None
 
-    def verify_pull_request(self, number, branch, expected_sha, target_branch):
+    def verify_pull_request(
+        self, number, branch, expected_sha, target_branch, *, expected_assignee=None
+    ):
         mr = self.get(f"/{int(number)}")
         if (
-            mr.get("state") != "opened"
+            mr.get("iid") != int(number)
+            or mr.get("state") != "opened"
             or is_draft(mr)
             or mr.get("source_branch") != branch
             or (expected_sha is not None and mr.get("sha") != expected_sha)
@@ -215,6 +236,13 @@ class GitLabProject:
             or mr.get("target_project_id") != self.id
         ):
             raise Failure("pull_request_verification_failed")
+        if expected_assignee is not None:
+            log = logging.getLogger("menderbug.gitlab")
+            if self.is_assigned(mr, bot=expected_assignee):
+                log.info("AUTO_ASSIGNED project=%s !%s", self.id, number)
+            else:
+                # Do not recreate the MR or overwrite a manual change.
+                log.warning("AUTO_ASSIGN_FAILED project=%s !%s reason=not_assigned", self.id, number)
         return str(mr["iid"]), mr["web_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
@@ -394,35 +422,113 @@ class GitLabProject:
             raise Failure("reaction_verification_failed")
         return True
 
-    def create_pull_request(
-        self, title, head_branch, base_branch, body, *, expected_sha=None
-    ):
-        self.verify()
-        _, token = identity(self)
-        res = gitlab(
-            f"projects/{self.id}/merge_requests",
-            token,
-            {
-                "title": title,
-                "source_branch": head_branch,
-                "target_branch": base_branch,
-                "description": body,
-            },
-            "POST",
+    def pull(self, iid):
+        row = self.get(f"/{int(iid)}")
+        if row.get("iid") != int(iid) or row.get("target_project_id") != self.id:
+            raise Failure("gitlab_mr_mismatch")
+        return row
+
+    def request_source(self, row):
+        return row.get("source_project_id"), row["source_branch"], row["target_branch"]
+
+    def conflicted(self, row):
+        return row.get("has_conflicts") is True or row.get("detailed_merge_status") == "conflict"
+
+    def assign_request(self, iid, bot):
+        gitlab(
+            f"projects/{self.id}/merge_requests/{int(iid)}",
+            self.token, {"assignee_ids": [bot["id"]]}, "PUT",
         )
+
+    def review_base(self, row):
+        refs = row.get("diff_refs") or {}
+        if refs.get("head_sha") != row["sha"] or not refs.get("base_sha"):
+            raise Failure("diff_not_ready")
+        return refs["base_sha"]
+
+    def request_comments(self, iid):
+        return self.pages(f"/{int(iid)}/notes")
+
+    def post_request_comment(self, iid, body, *, bot_id):
+        path = f"projects/{self.id}/merge_requests/{int(iid)}/notes"
+        created = gitlab(path, self.token, {"body": body}, "POST")
+        saved = gitlab(f"{path}/{int(created['id'])}", self.token)
+        if self.policy.author_id(saved) != bot_id or saved["body"].strip() != body.strip():
+            raise Failure("request_comment_mismatch")
+        return saved["id"], ""
+
+    def discuss(self, iid, bot_id, body, guard, *, root=None, finding=None):
+        suffix = f"/{int(iid)}/discussions"
+        for discussion in self.pages(suffix):
+            if root is not None and discussion["id"] != root:
+                continue
+            if any(
+                self.policy.author_id(note) == bot_id and note["body"].strip() == body
+                for note in discussion["notes"]
+            ):
+                return discussion["id"]
+        path = f"projects/{self.id}/merge_requests{suffix}"
+        guard()
+        if root is None:
+            created = gitlab(path, self.token, {"body": body}, "POST")
+            root = created["id"]
+        else:
+            gitlab(f"{path}/{quote(root, safe='')}/notes", self.token, {"body": body}, "POST")
+        saved = gitlab(f"{path}/{quote(root, safe='')}", self.token)
+        if saved["id"] != root or not any(
+            self.policy.author_id(note) == bot_id and note["body"].strip() == body
+            for note in saved["notes"]
+        ):
+            raise Failure("discussion_mismatch")
+        return root
+
+    def create_pull_request(
+        self, title, head_branch, base_branch, body, *, expected_sha=None, managed=False
+    ):
+        try:
+            self.verify()
+            account, token = identity(self)
+        except (Failure, OSError) as exc:
+            exc.creation_rejected = True
+            raise
+        fields = {
+            "title": title,
+            "source_branch": head_branch,
+            "target_branch": base_branch,
+            "description": body,
+        }
+        # Legacy deliveries have no local ownership record for follow-up.
+        assign = managed or self.policy.auto_assign
+        if assign:
+            fields["assignee_ids"] = [account["id"]]
+        try:
+            res = gitlab(f"projects/{self.id}/merge_requests", token, fields, "POST")
+        except (Failure, OSError) as exc:
+            # Only explicit rejections here. A later read-back failure cannot
+            # tell us whether creation succeeded.
+            if getattr(exc, "before_send", False) or str(exc) in {f"gitlab_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
+                exc.creation_rejected = True
+            raise
+        if self.policy.author_id(res) != account["id"]:
+            raise Failure("pull_request_author_mismatch")
         number = str(res["iid"])
         return self.verify_pull_request(
-            number, head_branch, expected_sha, base_branch
+            number, head_branch, expected_sha, base_branch,
+            expected_assignee=account if assign else None,
         )
 
     def get(self, endpoint):
         return gitlab(f"projects/{self.id}/merge_requests{endpoint}", self.token)
 
-    def pages(self, endpoint):
+    def pages(self, endpoint, *, issue=None):
         sep = "&" if "?" in endpoint else "?"
         page = 1
         while True:
-            rows = self.get(f"{endpoint}{sep}per_page=100&page={page}")
+            path = f"{endpoint}{sep}per_page=100&page={page}"
+            if issue is None:
+                rows = self.get(path)
+            else:
+                rows = gitlab(f"projects/{self.id}/issues/{int(issue)}{path}", self.token)
             if not isinstance(rows, list):
                 raise Failure("unexpected GitLab response")
             yield from rows

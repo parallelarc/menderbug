@@ -18,6 +18,14 @@ flowchart TD
     AgentBox -->|需求待确认| Clarify[回复编号澄清问题，等待成员补充]
     AgentBox -->|产出补丁| Gate[路径与凭证扫描及可选断网容器复验]
     Gate --> OpenPR[推送 menderbug/issue-N 分支，创建 PR/MR 并回复 rocket]
+    OpenPR --> Assigned[指派机器人并读回确认]
+    Assigned --> Accept[断网验证及独立只读验收]
+    Accept -->|有待处理项| Repair[开发容器逐项修复或提供反例]
+    Repair -->|验证后追加提交或一次异议| Accept
+    Accept -->|明确通过| Human[等待人工合并]
+    Human -->|新提交| Accept
+    Accept -->|冲突或无法收敛| Pause[请求人工介入]
+    Pause -->|有权限的成员确认继续| Accept
 ```
 
 ## 从哪里开始读
@@ -32,13 +40,18 @@ flowchart TD
 | 断网工作区初始化、标准输入导密与 `--replace` 换密 | [secrets.py](../src/menderbug/secrets.py) |
 | 服务启动、监听重连、日志与健康检查 | [service.py](../src/menderbug/service.py) |
 | 本机配置、凭证、审查范围和 Fork 授权 | [projects.py](../src/menderbug/projects.py) 与 [paths.py](../src/menderbug/paths.py) |
-| GitHub 的 PR/Issue 同步、Webhook 和评论 | [github/](../src/menderbug/github/) |
+| GitHub 的 PR/Issue 同步、[自动指派](../src/menderbug/github/assignment.py)、Webhook 和评论 | [github/](../src/menderbug/github/) |
 | GitLab 项目机器人和共享服务账号校验、MR/Issue 订阅、补查和讨论 | [gitlab/](../src/menderbug/gitlab/) |
 | 排队、去重、轮转与重启恢复 | [admission.py](../src/menderbug/review/admission.py) 与 [worker.py](../src/menderbug/review/worker.py) |
 | Git 快照、检查与只读模型执行器 | [context.py](../src/menderbug/review/context.py)、[checks.py](../src/menderbug/review/checks.py)、[codex.py](../src/menderbug/review/codex.py)、[runner.py](../src/menderbug/runner.py) |
+| 讨论筛选与平台数据来源 | [discussions.py](../src/menderbug/review/discussions.py)、[GitHub](../src/menderbug/github/discussions.py)、[GitLab](../src/menderbug/gitlab/discussions.py) |
 | 历史问题、行内定位与待发恢复 | [notes.py](../src/menderbug/publication/notes.py)、[threads.py](../src/menderbug/publication/threads.py)、[delivery.py](../src/menderbug/publication/delivery.py) |
 | 飞书 / Lark 审查与 Issue 互动卡片通知 | [feishu.py](../src/menderbug/publication/feishu.py) |
 | Issue 监听、一次性容器 Agent 与 PR/MR 交付 | [issues/](../src/menderbug/issues/) |
+
+监听进程按已启用的功能分别启动 4 个 Issue 工作线程和 4 个 PR/MR 审查线程。两类队列分别按仓库和请求编号去重，跟踪运行中任务和后续更新。审查线程完成发布后才释放相应请求的执行权。调度进程通过最多 8 对独立的 Unix 套接字接收请求。每次调用独占一条通道直至收到响应，即使两个任务使用同一个提交，也能分别传递输入和结果文件。只有调度进程可以访问 Docker 引擎。
+
+[Issue 后续处理](../src/menderbug/issues/cycle.py)沿用有界 Issue 队列、每个 Issue 的文件锁和原子 JSON 状态。创建前保存意图，创建后记录请求编号、身份、分支、提交及脱敏需求。每次推进一轮开发或[独立验收](../src/menderbug/review/acceptance.py)。推送前保存候选提交，发布前保存待发内容，重启时核对远端分支和机器人已有回复。普通审查队列跳过这些请求。
 
 两个平台各自处理身份、字段和远端写入。修改共用的审查或 Issue 规则时，同时检查两种平台的行为。修改发布逻辑时，使用模拟接口覆盖重复事件、写入中断、提交变化和讨论状态变化。
 
@@ -59,3 +72,7 @@ flowchart TD
 - 根目录保留统一 [Compose 文件](../compose.yaml)和可选的 [Webhook](../compose.webhook.yaml) 叠加文件。示例统一放在 [examples/](../examples/)，机器人头像、GitHub Social Preview（[`social-preview.png`](assets/social-preview.png)）与像素动画资源存放在 [docs/assets/](assets/)。
 - [docker/](../docker/) 存放镜像配方（包括 [Menderbug.Dockerfile](../docker/Menderbug.Dockerfile)、[Agent.Dockerfile](../docker/Agent.Dockerfile) 与 [Deps.Dockerfile](../docker/Deps.Dockerfile)）和构建脚本。[.dockerignore](../.dockerignore) 控制发送给构建器的文件。新增运行时资源时，核对生产镜像中的文件。
 - 凭证、Git 缓存和[运行数据](operations.md#本地数据)只保存在本机。验证新版本时使用独立的目录和镜像标签，避免同时启动两个实例处理同一批请求。
+
+### 原会话恢复
+
+[监听器](../src/menderbug/sessions.py)持有任务文件锁，原子保存最近一次成功的检查点。工作区和授权每次重新建立。[会话读写模块](../src/menderbug/session_io.py)只保留当前任务恢复所需的记录，格式与镜像固定的 CLI 版本配套。升级 CLI 时同步核验格式并运行 `./tests/smoke-sessions`。此测试使用四个断外网的一次性容器和容器内模拟响应，验证开发、审查分别续接相同 ID，保留输出约束且上下文互不混用。首次构建镜像可能需要联网。

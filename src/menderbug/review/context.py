@@ -6,10 +6,15 @@ import os
 import posixpath
 import re
 import subprocess
+import selectors
+import time
 from pathlib import PurePosixPath
 
 from menderbug.paths import DATA
 from menderbug.projects import Failure
+
+
+STATIC_DIFF_LIMIT = 8 * 1024 * 1024
 
 
 def git_auth_env(project):
@@ -53,7 +58,7 @@ def pack_commits(repo_wrapper, commits, out_file):
     out_file.seek(0)
     out_file.truncate(0)
     subprocess.run(
-        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
+        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet", "--threads=1", "--window-memory=32m"],
         input=("".join(obj_id + "\n" for obj_id in seen_objects)).encode("utf-8"),
         cwd=repo_wrapper.repo,
         stdout=out_file,
@@ -146,11 +151,46 @@ class Snapshot:
             stderr=subprocess.DEVNULL,
         ).stdout.decode("utf-8", "replace")
 
-    def changes(self, start, head):
+    def changes(self, start, head, *, preview=None):
         args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames")
         paths = self.git(*args, "--name-only", "-z", start, head, "--").split("\0")[:-1]
-        patch = self.git(*args, "--unified=5", start, head, "--")
-        return paths, patch
+        return paths, self._patch((*args, "--unified=5", start, head, "--"), preview)
+
+    def has_binary(self, start, head):
+        stats = self.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                         "--numstat", "-z", start, head, "--")
+        return any(row.startswith("-\t-\t") for row in stats.split("\0"))
+
+    def _patch(self, args, preview):
+        # A pipe bounds both memory and disk usage, even for highly compressible blobs.
+        limit = (preview + 1) * 4 if preview else STATIC_DIFF_LIMIT
+        cmd = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c",
+               "core.quotePath=false", *args]
+        raw = bytearray()
+        deadline = time.monotonic() + 180
+        with subprocess.Popen(
+            cmd, cwd=self.repo, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as proc, selectors.DefaultSelector() as ready:
+            try:
+                ready.register(proc.stdout, selectors.EVENT_READ)
+                while len(raw) <= limit:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not ready.select(remaining):
+                        raise subprocess.TimeoutExpired(cmd, 180)
+                    chunk = os.read(proc.stdout.fileno(), min(65536, limit + 1 - len(raw)))
+                    if not chunk:
+                        if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                            raise subprocess.CalledProcessError(proc.returncode, cmd)
+                        break
+                    raw.extend(chunk)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        if not preview and len(raw) > limit:
+            raise Failure("static_diff_too_large")
+        patch = raw.decode("utf-8", "replace")
+        return patch[:preview + 1] if preview else patch
 
     def files(self, sha):
         return set(self.git("ls-tree", "-rz", "--name-only", sha).split("\0")[:-1])

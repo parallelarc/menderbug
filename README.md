@@ -24,7 +24,9 @@
 > *“Fixing signs, mending posts, let them break, I say! I'm a better mender for all that repairing. I sometimes doubt there's a single bug in Hallownest happier than me.”*
 > — [Menderbug's Diary](https://hollowknight.wiki/w/Menderbug), *Hollow Knight*
 
-No CI changes and no noise on unassigned work. Menderbug only runs when an open PR/MR or Issue is explicitly assigned to its bot account—reacting with `👀` when queued and `🚀` once comments are posted or a fix PR is opened. Unassigning cancels queued work immediately.
+No CI changes required. Menderbug only runs when an open PR/MR or Issue is explicitly assigned to its bot account—reacting with `👀` when queued and `🚀` once comments are posted or a fix PR is opened. Unassigning cancels queued work immediately.
+
+Enable [`auto_assign = true`](docs/configuration.md#自动指派) per repository to have Menderbug assign its own PRs and MRs to the configured account. On GitHub, this also covers new same-repository PRs opened by that account through the web or CLI. Removing the assignment stops automatic pickup for that request.
 
 ## Reviewing PRs and MRs
 
@@ -44,6 +46,8 @@ The first review checks the full diff from the merge base, and follow-up pushes 
 >
 > **Fixed in [`33333333`](docs/review-example.md#修复提交)** · The new check returns `None` before division.
 
+Each review refreshes reviewer feedback, developer replies and discussions from explicitly linked issues in the same repository. Codex checks these claims against the current code and tests, cites discussions that affect its findings and avoids repeating existing feedback. Comments alone do not trigger a review.
+
 Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and write a **local Markdown report** by default. For **fully trusted repositories (such as projects you built from scratch)**, you can optionally set [`review_mode = "agent"`](docs/configuration.md#自动审查与发布) so Codex explores callers, history, and targeted tests inside a disposable container without repository tokens (note that temporary Codex API credentials and outbound network access are present during the run). With [publishing enabled](docs/configuration.md#自动审查与发布), Menderbug maintains one summary per PR or MR, records verified fixes in the original inline threads, and resolves discussions when permitted.
 
 <br clear="right">
@@ -52,9 +56,15 @@ Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and
 
 <img align="right" src="docs/assets/states/05-mending.gif" width="88" alt="">
 
+Across all repositories, Menderbug can develop up to four Issues and review up to four PRs or MRs at the same time. The two limits are independent. Each Issue has its own Codex session, container and branch. Updates to the same Issue or PR/MR wait for the current attempt to finish.
+
 When an open Issue is assigned to the bot, Menderbug first posts numbered clarifying questions if the requirements are ambiguous (up to 3 rounds, accepting replies from repository collaborators only; issues opened by non-collaborators have their initial text pinned on pickup).
 
 Once clear, a separate broker spawns a disposable read-only container with no `.env` or repository tokens to run `codex exec`. Repositories with [container tests](docs/checks.md) configured must pass verification in a network-disabled test container (up to 2 repair retries) before Menderbug pushes `menderbug/issue-<N>` and opens a PR or MR linked with `Closes #<N>`. Because the coding container needs outbound network access to reach the model API, enable [issue handling](docs/configuration.md#自动处理-issue) only for fully trusted repositories.
+
+Issue development and PR/MR review resume separate Codex sessions across restarts. Each turn uses a fresh workspace. Waiting releases the worker and disposable container. See [session retention and recovery](docs/operations.md#会话恢复与清理).
+
+Keep the Issue assigned. Menderbug assigns its new same-repository PR/MR to the bot and runs an independent read-only review against the original requirements, full diff and isolated tests. The developer replies in the original discussions and pushes fixes to the same branch. Each new commit needs a fresh review. Only an explicit pass with successful configured tests and no outstanding findings leads to **ready for human merge**. Menderbug never merges. If tests are missing or the loop stalls, it asks for help on the Issue. After addressing the blocker, a project member can start a new Issue comment with `继续修复` on its own line to resume. The defaults allow four repair rounds and two retries per failed step.
 
 <br clear="right">
 
@@ -86,7 +96,7 @@ Never ask for secrets in chat.
 Verify each repo and show the bot account and report paths.
 ```
 
-**What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
+**What leaves your Mac?** Codex receives the diff, selected code and docs, a summary of past findings, selected discussion excerpts and any configured test results. Only connect repositories that allow this. [Data and permissions](SECURITY.md#english)
 
 **Where’s my first report?** The first sync records a baseline. Assign an open non-draft PR or MR from the same repository to the bot account (you can use [`docs/assets/menderbug-avatar.png`](docs/assets/menderbug-avatar.png) as your bot or Feishu app avatar): Menderbug reacts with `👀` when queued, then writes the report under `reports/` in the install directory. Reports, comments and the [installation guide](INSTALL.md) are currently in Chinese.
 
@@ -99,7 +109,7 @@ Verify each repo and show the bot account and report paths.
 
 - Both PR/MR reviews and Issue jobs run only when assigned to the bot account. Menderbug reacts with `👀` on queue entry and `🚀` once comments are published or a fix PR/MR is opened. Unassigning or converting back to draft cancels queued work and defers pending notes.
 - For **GitHub.com**, authenticated repositories poll every 20 seconds using conditional `ETag` requests (300 seconds for anonymous reads), or wake immediately via an optional [webhook](docs/configuration.md#可选的-github-webhook).
-- For **GitLab**, the service subscribes to events over an outbound WebSocket and syncs every 20 seconds.
+- For **GitLab**, the service subscribes to events over an outbound WebSocket and syncs every 20 seconds. Pending review comments wait while GitLab locks an MR for merging.
 - Same-repository branches are eligible by default. Forks need [approval for the exact commit](docs/configuration.md#来源与排队).
 
 <br clear="right">

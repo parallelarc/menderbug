@@ -1,0 +1,91 @@
+#!/bin/sh
+# Exercise the pinned Codex binary with synthetic responses and no network or host mounts.
+set -eu
+CDPATH='' cd -P "$(dirname "$0")/.."
+work=$(mktemp -d)
+image="local/menderbug-session-test:$$"
+trap 'rm -rf "$work"; docker image rm --no-prune "$image" >/dev/null 2>&1 || true' EXIT
+docker build --quiet --load --target menderbug -t "$image" -f docker/Menderbug.Dockerfile . >/dev/null
+cat > "$work/probe" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from menderbug import session_io, sessions
+
+seen = []
+
+
+class Fake(BaseHTTPRequestHandler):
+    def do_POST(self):
+        seen.append(self.rfile.read(int(self.headers["content-length"])))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        answer = {"type": "message", "id": "m", "role": "assistant",
+                  "content": [{"type": "output_text", "text": '{"ok":true}'}]}
+        events = [
+            {"type": "response.created", "response": {"id": "r"}},
+            {"type": "response.output_item.done", "item": answer},
+            {"type": "response.completed", "response": {"id": "r", "output": []}},
+        ]
+        for event in events:
+            self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+
+
+server = HTTPServer(("127.0.0.1", 8888), Fake)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+home = Path("/tmp/home")
+home.mkdir()
+role, other = sys.argv[1:]
+schema = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+          "required": ["ok"], "additionalProperties": False}
+Path("schema.json").write_text(json.dumps(schema))
+cmd = [
+    "codex", "exec", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
+    "--sandbox", "read-only", "--disable", "shell_tool", "--output-schema", "schema.json",
+    "-o", "result", "-c", 'model_provider="fake"', "-c",
+    'model_providers.fake={name="fake",base_url="http://127.0.0.1:8888",wire_api="responses"}',
+    "-m", "gpt-5.4",
+]
+previous = json.load(sys.stdin)
+if previous:
+    cmd.extend(["resume", session_io.restore(home, previous)])
+prompt = "verify again" if previous else role
+subprocess.run(cmd + ["-"], input=prompt, env=dict(os.environ, CODEX_HOME=str(home)),
+               text=True, timeout=45, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+assert json.loads(Path("result").read_text()) == {"ok": True}
+assert other.encode() not in seen[-1]
+if previous and role == "review-sentinel":
+    assert b"b" * 40 in seen[-1] and role.encode() not in seen[-1]
+else:
+    assert role.encode() in seen[-1]
+assert b"json_schema" in seen[-1]
+state = session_io.capture(home)
+sessions.validate(state)
+if previous:
+    assert previous["name"] == state["name"]
+    assert previous["rows"] == state["rows"][:len(previous["rows"])]
+    assert len(state["rows"]) > len(previous["rows"])
+if role == "review-sentinel":
+    sessions.review_history(state, len(previous["rows"]) if previous else 1, "b" * 40)
+    sessions.validate(state)
+print(json.dumps(state))
+PY
+echo null > "$work/dev"
+echo null > "$work/review"
+turn() {
+    docker run --rm --network none -i --read-only --user 65534:65534 --cap-drop ALL \
+        --tmpfs /tmp:mode=1777 -w /tmp -e HOME=/tmp --entrypoint python "$image" \
+        -c "$(cat "$work/probe")" "$1-sentinel" "$2-sentinel" < "$work/$1" > "$work/out"
+    mv "$work/out" "$work/$1"
+    echo "verified $1"
+}
+turn dev review
+turn review dev
+turn dev review
+turn review dev

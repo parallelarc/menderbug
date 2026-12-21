@@ -16,6 +16,7 @@ from menderbug.issues.agent import (
     decode_patch_bytes,
     validate_changed_paths,
 )
+from menderbug import paths
 from menderbug.projects import Failure
 from menderbug.review import context
 
@@ -47,7 +48,7 @@ def pack_commit(repo_wrapper, sha, out_file):
     out_file.seek(0)
     out_file.truncate(0)
     subprocess.run(
-        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet"],
+        ["/usr/bin/git", "pack-objects", "--stdout", "--quiet", "--threads=1", "--window-memory=32m"],
         input=(sha + "\n" + root + objects).encode("utf-8"),
         cwd=repo_wrapper.repo,
         stdout=out_file,
@@ -382,6 +383,24 @@ class CandidateRepo:
         ).decode("utf-8", "replace")
 
 
+def _case_collision(snapshot, base_sha, patch_bytes):
+    names = snapshot.git("ls-tree", "-rz", "--name-only", base_sha).split("\0")
+    try:
+        stats = CandidateRepo(snapshot.repo).git(
+            "apply", "--numstat", "-z", "--binary", input_bytes=patch_bytes
+        )
+    except subprocess.CalledProcessError as exc:
+        raise Failure("patch_apply_failed") from exc
+    names.extend(row.split("\t", 2)[2] for row in stats.split("\0") if row)
+    seen = {}
+    for name in names:
+        while name:
+            if seen.setdefault(name.casefold(), name) != name:
+                return True
+            name = name.rpartition("/")[0]
+    return False
+
+
 @contextmanager
 def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
     """Apply a unified diff from the disposable agent container and create a verified commit."""
@@ -391,9 +410,16 @@ def candidate_commit(snapshot, base_sha, patch_text, commit_message, bot):
     )
     author_login = bot.get("login") or bot.get("username") or "menderbug"
     author_email = f"{author_login}@users.noreply.local"
+    checkout_root = paths.SCRATCH
+    if checkout_root:
+        # A macOS bind mount may alias names that differ only by case.
+        with tempfile.NamedTemporaryFile(dir=checkout_root, prefix="case-probe-") as probe:
+            if Path(probe.name).with_name(Path(probe.name).name.upper()).exists():
+                if _case_collision(snapshot, base_sha, patch_bytes):
+                    checkout_root = None  # Linux container tmpfs
     with (
-        tempfile.TemporaryDirectory(prefix="issue-apply-") as tmp_dir,
-        tempfile.TemporaryFile() as pack,
+        tempfile.TemporaryDirectory(prefix="issue-apply-", dir=checkout_root) as tmp_dir,
+        tempfile.TemporaryFile(dir=paths.SCRATCH) as pack,
     ):
         pack_commit(snapshot, base_sha, pack)
         repo = CandidateRepo(tmp_dir)
@@ -509,3 +535,23 @@ def push_branch(project, repo, commit_sha, branch):
 
 def fetch_snapshot(project, base_sha):
     return context.Snapshot(project, base_sha)
+
+
+def append_commit(project, repo, commit_sha, branch, parent):
+    """Only publish a single child of the reviewed head, with normal fast-forward checks."""
+    if not re.fullmatch(r"menderbug/issue-[1-9][0-9]*(?:-v[2-9]|-v10)?", branch):
+        raise Failure("invalid_issue_branch")
+    if repo.git("show", "-s", "--format=%P", commit_sha).strip() != parent:
+        raise Failure("unexpected_repair_parent")
+    if project.remote_branch_sha(branch) != parent:
+        raise Failure("remote_branch_changed")
+    try:
+        repo.git(
+            "push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{parent}",
+            remote_url(project), f"{commit_sha}:refs/heads/{branch}",
+            extra=auth_env(project),
+        )
+    except subprocess.CalledProcessError as exc:
+        raise Failure("git_push_failed") from exc
+    if project.remote_branch_sha(branch) != commit_sha:
+        raise Failure("repair_push_unconfirmed")

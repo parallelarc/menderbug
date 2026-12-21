@@ -92,6 +92,10 @@ class Listener:
         cutoff = datetime.now(UTC) - timedelta(seconds=30)
         pending = dict(snapshot.get("pending", []))
         pending.update(snapshot.get("deferred", {}))
+        # Keep the original eligibility window for a failed final-version
+        # lookup even after the project-wide synchronization cursor advances.
+        recent_since = dict(snapshot.get("recent_since", {}))
+        provisional = {i: pending.pop(i) for i in recent_since if i in pending}
         pending.update(departed or {})
         updated = []
         if self.full_review:
@@ -110,6 +114,8 @@ class Listener:
         closed_after_draft = set()
         closed_after_unassigned = set()
         blocked = set()
+        closed = set()
+        locked = set()
         for row in updated:
             iid = str(row["iid"])
             if is_draft(row):
@@ -120,9 +126,13 @@ class Listener:
             ):
                 unassigned.add(iid)
                 continue
-            if not self.project.policy.trusted(iid, row["sha"], row):
+            if not self.project.policy.trusted(iid, row.get("sha"), row):
                 blocked.add(iid)
                 continue
+            if row.get("state") in ("closed", "merged"):
+                closed.add(iid)
+            elif row.get("state") == "locked":
+                locked.add(iid)
             if (
                 iid in drafts
                 or iid in previous_drafts
@@ -147,12 +157,13 @@ class Listener:
                 if iid in pending or row["sha"] != baseline:
                     pending[iid] = row["sha"]
                 continue
-            if iid in pending or any(
-                version["head_commit_sha"] == row["sha"]
-                and datetime.fromisoformat(version["created_at"]) >= since
-                for version in self.project.pages(f"/{iid}/versions")
-            ):
+            if iid not in closed and iid not in locked:
+                continue
+            if iid in pending:
                 pending[iid] = row["sha"]
+            else:
+                recent_since.setdefault(iid, since.isoformat())
+                provisional[iid] = row["sha"]
         if self.full_review and (updated or drafts or unassigned):
             self.refresh("reconcile")
         # The open-MR refresh may be newer than the updated-since response.
@@ -168,14 +179,26 @@ class Listener:
                 blocked.add(iid)
             elif iid in pending or mr["sha"] != mr["baseline"]:
                 pending[iid] = mr["sha"]
+        # An open refresh can supersede the recent closed/locked response.
+        # Do not let an unverified version bypass an unchanged open baseline.
+        cutoffs = {}
+        for iid, head in provisional.items():
+            if iid not in self.state and iid not in pending:
+                pending[iid] = head
+                cutoffs[iid] = recent_since[iid]
         skipped = drafts | unassigned | blocked
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
+        versions = worker.VersionChecks()
         state = worker.plan(
             self.project,
             pending,
             observed,
             skipped,
             checkpoint=snapshot,
+            closed=closed - self.state.keys(),
+            locked=locked - self.state.keys(),
+            recent_since=cutoffs,
+            versions=versions,
         )
         # Keep in-scope draft/unassigned transitions even if the MR leaves the open list
         # before the first project-wide scan. Only that scan advances "since".
@@ -192,8 +215,10 @@ class Listener:
         if self.full_review:
             state["since"] = max(cutoff, since).isoformat()
         save(path, state)
+        from menderbug import sessions
+        sessions.sweep(self.project)
         for iid, sha in state["pending"]:
-            worker.enqueue(self.project, iid, sha)
+            worker.enqueue(self.project, iid, sha, versions=versions)
         worker.resume_notes(self.project, skipped)
         now = time.monotonic()
         if (

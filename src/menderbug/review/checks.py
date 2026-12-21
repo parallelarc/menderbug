@@ -2,7 +2,10 @@
 
 import hashlib
 import json
+import logging
 import os
+import queue
+import select
 import socket
 import subprocess
 import tempfile
@@ -12,14 +15,84 @@ import tomllib
 import uuid
 
 from menderbug.paths import APP
+from menderbug import paths
 from menderbug.projects import Failure
 from menderbug.review.context import pack_commit
 
 DOCKER = "docker"
 BROKER = None
-BROKER_LOCK = threading.Lock()
+# Protect shared Docker tags during image selection/build, never during container runs.
+IMAGE_LOCK = threading.Lock()
 CONFIG = APP / "checks.toml"
 ACTIVE_PROFILES = None
+
+
+RECHECK = b"recheck"
+
+
+def confirm_start(channel):
+    channel.sendall(RECHECK)
+    if channel.recv(16) != b"ok":
+        raise Failure("cancelled_before_start")
+
+
+def check_broker():
+    if isinstance(BROKER, BrokerPool) and BROKER.supervised:
+        BROKER.check_channels()
+
+
+class BrokerPool:
+    """Reserve a private request/response channel through the entire RPC."""
+
+    def __init__(self, channels):
+        self.supervised = False
+        self.channels = tuple(channels)
+        self.available = queue.Queue()
+        for channel in self.channels:
+            self.available.put(channel)
+
+    def check_channels(self):
+        # The broker shuts down all endpoints before draining Docker calls.
+        # HUP/ERR are reported even without subscribing to readable data.
+        poll = select.poll()
+        for channel in self.channels:
+            poll.register(channel, 0)
+        if poll.poll(0):
+            logging.getLogger("menderbug").error("BROKER_DRAINING suspending worker until supervisor exits")
+            # Only enabled with the child monitor installed. It exits the
+            # listener when cleanup finishes, without charging a task retry.
+            threading.Event().wait()
+
+    def request(self, request, fds=(), *, before_send=None, limit=65536):
+        channel = self.available.get()
+        try:
+            if before_send is not None:
+                before_send()
+            socket.send_fds(channel, [request], fds)
+            response = channel.recv(limit)
+            while response == RECHECK:
+                try:
+                    if before_send is not None:
+                        before_send()
+                except BaseException:
+                    channel.sendall(b"cancel")
+                    channel.recv(limit)  # drain this RPC before reusing the channel
+                    raise
+                channel.sendall(b"ok")
+                response = channel.recv(limit)
+            if not response and self.supervised:
+                self.check_channels()
+            return response
+        except OSError:
+            if self.supervised:
+                self.check_channels()
+            raise
+        finally:
+            self.available.put(channel)
+
+    def close(self):
+        for channel in self.channels:
+            channel.close()
 
 
 def load_config():
@@ -235,14 +308,13 @@ def verify(repo, pid, sha, *, before_send=None):
         ):
             return {"status": "环境不可用", "sha": sha, "reason": "缺少有效的 uv.lock"}
         digest = hashlib.sha256(repo.git("show", f"{sha}:uv.lock").encode()).hexdigest()
-    with tempfile.TemporaryFile() as archive:
+    with tempfile.TemporaryFile(dir=paths.SCRATCH) as archive:
         pack_commit(repo, sha, archive)
         request = json.dumps([pid, sha, digest]).encode()
-        with BROKER_LOCK:
-            if before_send is not None:
-                before_send()
-            socket.send_fds(BROKER, [request], [archive.fileno()])
-            result = json.loads(BROKER.recv(256 * 1024))
+        raw = BROKER.request(
+            request, [archive.fileno()], before_send=before_send, limit=256 * 1024
+        )
+        result = json.loads(raw)
         if "failure" in result:
             raise Failure(result["failure"])
         if result.get("sha") != sha:
@@ -250,13 +322,18 @@ def verify(repo, pid, sha, *, before_send=None):
         return result
 
 
-def run_checks(pid, sha, digest, profile, archive):
+def run_checks(pid, sha, digest, profile, archive, *, recheck=None):
     try:
-        image = image_for(pid, digest)
+        with IMAGE_LOCK:
+            image = image_for(pid, digest)
     except (Failure, OSError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
         return {"status": "环境不可用", "sha": sha, "reason": reason}
-    runs = [execute(image, archive, cmd, sha) for cmd in profile["commands"]]
+    runs = []
+    for cmd in profile["commands"]:
+        if recheck:
+            recheck()
+        runs.append(execute(image, archive, cmd, sha))
     return {
         "sha": sha,
         "image": image,

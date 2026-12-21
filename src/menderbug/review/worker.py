@@ -13,7 +13,7 @@ from menderbug.paths import REPORTS
 from menderbug.projects import Failure, is_draft
 from menderbug.publication import delivery, feishu
 from menderbug.publication.notes import preferred
-from menderbug.review import admission, checks
+from menderbug.review import acceptance, admission, checks, discussions
 from menderbug.review.codex import (
     AGENT_PATCH_PREVIEW_LIMIT,
     EFFORT,
@@ -22,32 +22,45 @@ from menderbug.review.codex import (
     run_agent_codex,
     run_codex,
 )
-from menderbug.review.context import Snapshot
+from menderbug.review.context import STATIC_DIFF_LIMIT, Snapshot
 
 log = logging.getLogger("menderbug")
 ACK_EMOJI = "eyes"
 jobs = admission.ReviewQueue()
 
 
-def history(project, iid, sha, path):
-    versions = sorted(
-        project.versions(iid, sha), key=lambda v: int(v["id"]), reverse=True
-    )
+def _valid_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value)
+
+
+def comparison_versions(project, iid, sha, path):
+    versions = list(project.versions(iid, sha))
+    for row in versions:
+        if (
+            not isinstance(row, dict)
+            or not re.fullmatch(r"[0-9]+", str(row.get("id")))
+            or not _valid_sha(row.get("head_commit_sha"))
+        ):
+            raise ReviewError("invalid_review_version")
+    versions.sort(key=lambda v: int(v["id"]), reverse=True)
     current = next((v for v in versions if v["head_commit_sha"] == sha), None)
-    if not current or not current.get("base_commit_sha"):
+    if not current or not _valid_sha(current.get("base_commit_sha")):
         raise ReviewError("version_not_ready")
     earlier = []
     for v in versions:
         old = v["head_commit_sha"]
-        if (
-            int(v["id"]) >= int(current["id"])
-            or old == sha
-            or not re.fullmatch("[a-f0-9]{40}", old)
-        ):
+        if int(v["id"]) >= int(current["id"]) or old == sha:
             continue
         report = preferred(path.parent / f"{old}.md")
         if report.is_file() and report.stat().st_size:
+            if not _valid_sha(v.get("base_commit_sha")):
+                raise ReviewError("version_not_ready")
             earlier.append((v, report))
+    return current, earlier
+
+
+def history(project, iid, sha, path):
+    current, earlier = comparison_versions(project, iid, sha, path)
     issues = {}
     for version, current_report in reversed(earlier):
         # Rechecking the same SHA cannot prove that older findings were fixed.
@@ -121,10 +134,70 @@ def read_report(path):
     return cached.read_text() if cached.is_file() else ""
 
 
-def inspect_report(project, iid, sha, *, current=True, recovery=False):
+def managed_request(project, iid, sha=None):
+    if not project.policy.auto_issues:
+        return False
+    from menderbug.issues.worker import load_state
+
+    row = None
+    for rec in load_state(project)["issues"].values():
+        if rec.get("cycle") and rec.get("pr_number") == str(iid):
+            return True
+        origin = rec.get("origin") or {}
+        if not origin.get("creating") or (sha is not None and rec.get("commit_sha") != sha):
+            continue
+        if row is None:
+            row = project.pull(iid)
+        if (project.policy.author_id(row) == origin["bot_id"]
+                and project.request_source(row) == (
+                    project.policy.project_id, rec["branch"], rec["default_branch"])
+                and project.policy.request_head(row) == rec["commit_sha"]
+                and origin["marker"] in (row.get("body") or row.get("description") or "")):
+            # A local delivery intent may be waiting for creation read-back.
+            # Defer ordinary review, without granting write access.
+            return True
+    return False
+
+
+def _rate_limited(exc):
+    return bool(getattr(exc, "retry_seconds", 0)) or str(exc) == "gitlab_http_429"
+
+
+class VersionChecks:
+    """Share only comparison keys and rate limits for one scan of one project."""
+
+    def __init__(self):
+        self.limited = False
+        self._keys = {}
+
+    def blocked(self, project, iid, sha, path):
+        if path not in self._keys:
+            if self.limited:
+                return True
+            version, earlier = comparison_versions(project, iid, sha, path)
+            start, _ = review_range(version, earlier[0][0] if earlier else None)
+            self._keys[path] = static_key(version, start)
+        # A worker may have updated this marker after planning.
+        return path.with_suffix(".oversize").read_text() == self._keys[path]
+
+
+def inspect_report(
+    project, iid, sha, *, current=True, recovery=False, closed=False, since=None, versions=None
+):
     """Keep an unreadable report intact for retry without stopping a scan."""
+    versions = versions or VersionChecks()
     path = report_path(project, iid, sha)
     try:
+        if closed:
+            if path.with_suffix(".oversize").is_file():
+                return "skip"
+            if since is not None:
+                if versions.limited:
+                    return "deferred"
+                if not project.recent_version(iid, sha, since):
+                    return "skip"
+        if managed_request(project, iid, sha):
+            return "skip"
         if recovery:
             if (
                 not project.policy.publishes(iid)
@@ -132,19 +205,24 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False):
                 or path.with_suffix(".sent.md").is_file()
             ):
                 return "skip"
-        elif not needs_work(project, iid, sha, current=current):
-            return "skip"
+        else:
+            status = work_status(project, iid, sha, current=current, versions=versions)
+            if status != "ready":
+                return status
         read_report(path)
         return "ready"
-    except (OSError, UnicodeError) as exc:
-        log.error(
-            "REPORT_UNREADABLE project=%s mr=%s sha=%s reason=%s",
+    except (Failure, ReviewError, OSError, ValueError, TypeError, KeyError, AttributeError,
+            OverflowError, RecursionError) as exc:
+        log.warning(
+            "REVIEW_INSPECTION_DEFERRED project=%s mr=%s sha=%s reason=%s",
             project.id,
             iid,
             sha,
             type(exc).__name__,
         )
-        return "unreadable"
+        if _rate_limited(exc):
+            versions.limited = True
+        return "deferred"
 
 
 def _redact_verification_run(run):
@@ -214,6 +292,23 @@ def _agent_review_context(project, repo, sha):
     return digest, commands
 
 
+def review_range(version, previous):
+    base = version["base_commit_sha"]
+    start = base
+    mode = "首次全量"
+    if previous:
+        if previous["base_commit_sha"] == base:
+            start = previous["head_commit_sha"]
+            mode = "增量"
+        else:
+            mode = "合并基准变更，重新全量核对"
+    return start, mode
+
+
+def static_key(version, start):
+    return f"{version['base_commit_sha']} {start} {STATIC_DIFF_LIMIT}"
+
+
 def review(project, iid, sha, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     if "## Docker 验证" in read_report(path):
@@ -225,19 +320,30 @@ def review(project, iid, sha, path):
     label = project.policy.title(iid)
     version, previous, known = history(project, iid, sha, path)
     base = version["base_commit_sha"]
-    start = base
-    mode = "首次全量"
-    if previous:
-        if previous["base_commit_sha"] == base:
-            start = previous["head_commit_sha"]
-            mode = "增量"
-        else:
-            mode = "合并基准变更，重新全量核对"
-    repo = Snapshot(project, base, start, sha)
+    start, mode = review_range(version, previous)
     platform = project.policy.platform
-    changed, patch = repo.changes(start, sha)
     is_fork = str(iid) in project.policy.fork_approvals
     use_agent = project.policy.review_mode == "agent" and not is_fork
+    marker = path.with_suffix(".oversize")
+    # The base or previous reviewed revision can change while this head waits.
+    # Check the actual range before fetching objects or generating a static diff.
+    if not use_agent and marker.is_file() and marker.read_text() == static_key(version, start):
+        raise Failure("static_diff_too_large")
+    repo = Snapshot(project, base, start, sha)
+    try:
+        changed, patch = repo.changes(
+            start, sha, preview=AGENT_PATCH_PREVIEW_LIMIT if use_agent else None
+        )
+    except Failure as exc:
+        if str(exc) == "static_diff_too_large" and not use_agent:
+            marker.write_text(static_key(version, start))
+        raise
+    marker.unlink(missing_ok=True)
+    binary = (
+        repo.has_binary(start, sha)
+        if use_agent and len(patch) > AGENT_PATCH_PREVIEW_LIMIT
+        else "Binary files " in patch
+    )
     if project.policy.review_mode == "agent" and is_fork:
         log.info("REVIEW_AGENT_FORK_FALLBACK %s sha=%s", label, sha)
     docs, omitted = ({}, []) if use_agent else repo.context(base, sha, changed)
@@ -275,9 +381,11 @@ def review(project, iid, sha, path):
             log.error(
                 "CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, run["sha"], reason
             )
+    discussion_header = ""
     if changed:
         # Docker checks may finish long after the job was dequeued.
-        project.require_head(iid, sha)
+        request = project.require_head(iid, sha)
+        discussion = discussions.collect(project, iid, request)
         if use_agent:
             digest, check_commands = _agent_review_context(project, repo, sha)
             patch_truncated = len(patch) > AGENT_PATCH_PREVIEW_LIMIT
@@ -294,6 +402,7 @@ def review(project, iid, sha, path):
                 "patch": patch[:AGENT_PATCH_PREVIEW_LIMIT],
                 "patch_truncated": patch_truncated,
                 "history": known,
+                "discussion": discussion,
             }
             if check_commands:
                 agent_data["check_commands"] = check_commands
@@ -305,6 +414,7 @@ def review(project, iid, sha, path):
                 sha,
                 digest,
                 agent_data,
+                iid=iid,
                 before_send=lambda: project.require_head(iid, sha),
             )
             engine = (
@@ -322,12 +432,28 @@ def review(project, iid, sha, path):
                 "context": docs,
                 "limited_context": omitted,
                 "history": known,
+                "head_sha": sha,
+                "discussion": discussion,
             }
-            result = run_codex(data)
+            project.require_head(iid, sha)
+            result = run_codex(
+                data,
+                session=None if is_fork else (project.id, "review", iid),
+                guard=lambda: project.require_head(iid, sha),
+            )
             engine = f"OpenAI Codex review-agent · {SKILL_REV[:12]} · effort={EFFORT}"
             refs_line = ", ".join(docs) or "无"
         body = render(result, known, changed, version["id"])
+        discussion_header = discussions.report_header(discussion, result)
     else:
+        if previous:
+            old = previous["head_commit_sha"]
+            prior = read_report(path.parent / f"{old}.md").partition("\n- 参考文件 ")[0]
+            prior = prior.partition("\n\n## ")[0]
+            discussion_header = "".join(
+                line + "\n" for line in prior.splitlines()
+                if line.startswith(("- 待核实讨论 ", "- 讨论范围 "))
+            )
         engine = "无净变化，未调用模型"
         body = "两个提交间无文件净变化，未调用模型。"
         refs_line = "无" if use_agent else (", ".join(docs) or "无")
@@ -339,11 +465,12 @@ def review(project, iid, sha, path):
         f"- 比较 `{start}` → `{sha}`，{kind} 基准 `{base}`\n"
         f"- 审查方式 {engine}\n"
         f"- 关联历史问题 {len(known)} 项。Docker 验证{proof['status']}。\n"
+        f"{discussion_header}"
         f"- 参考文件 {refs_line}\n"
     )
     if omitted:
         header += f"- 受上下文长度限制，截取或略过 {', '.join(omitted)}\n"
-    if "Binary files " in patch:
+    if binary:
         header += "- 二进制文件未做内容审查。\n"
     tmp = path.with_suffix(".tmp")
     tmp.write_text(header + "\n" + body + "\n\n" + checks.section(proof) + "\n")
@@ -403,7 +530,11 @@ def acknowledge_review(project, iid, sha):
 
 
 def needs_work(project, iid, sha, *, current=True):
-    """Retain scan retries until the report and any note are durable."""
+    return work_status(project, iid, sha, current=current) == "ready"
+
+
+def work_status(project, iid, sha, *, current, versions=None):
+    """Keep blocked comparisons in the scan checkpoint without taking queue slots."""
     path = report_path(project, iid, sha)
     policy = project.policy
     if (
@@ -412,19 +543,26 @@ def needs_work(project, iid, sha, *, current=True):
         and path.with_suffix(".feishu.deferred").is_file()
         and not path.with_suffix(".feishu.json").is_file()
     ):
-        return True
+        return "ready"
     if path.with_suffix(".sent.md").is_file():
-        return False
+        return "skip"
+    marker = path.with_suffix(".oversize")
+    if marker.is_file() and (
+        policy.review_mode != "agent" or str(iid) in policy.fork_approvals
+    ):
+        if (versions or VersionChecks()).blocked(project, iid, sha, path):
+            return "deferred"
     if not preferred(path).is_file():
-        return True
+        return "ready"
     if policy.provider != "github" or not current:
-        return False
-    return (
+        return "skip"
+    publish = (
         policy.publish == "queue" or policy.publishes(iid)
     ) and not path.with_suffix(".pending.md").is_file()
+    return "ready" if publish else "skip"
 
 
-def recheck_missing(project, pending, observed, skipped, after):
+def recheck_missing(project, pending, observed, skipped, after, terminal, locked, versions):
     # Most of these requests have already closed. Limit detail requests per
     # scan and remember progress even if the provider asks us to back off.
     missing = sorted(pending.keys() - observed, key=lambda i: (int(i) <= after, int(i)))
@@ -432,18 +570,33 @@ def recheck_missing(project, pending, observed, skipped, after):
     for iid in missing[: project.policy.queue_limit]:
         after = int(iid)
         try:
-            if project.policy.provider == "github":
-                row = project.pull(iid)
-                head = row["head"]["sha"]
-            else:
-                row = project.get(f"/{int(iid)}")
-                head = row["sha"]
+            row = project.pull(iid)
+            closed = (
+                row["state"] in ("closed", "merged")
+                or row.get("merged_at")
+                or row.get("merged") is True
+            )
+            if project.policy.provider == "gitlab" and row["state"] == "locked":
+                locked.add(iid)
+            elif not closed and row["state"] != project.policy.open_state:
+                raise Failure("unknown_request_state")
+            head = project.policy.request_head(row)
+            # GitLab can close between scans after one last push. Only the
+            # actual final head matters, not the previous deferred revision.
+            if closed:
+                if project.policy.provider == "github" or not _valid_sha(head):
+                    unchecked.pop(iid)
+                    skipped.add(iid)
+                    continue
+                terminal.add(iid)
+            if not _valid_sha(head):
+                raise Failure("invalid_request_head")
             allowed = (
                 not is_draft(row)
                 and project.is_assigned(row)
                 and project.policy.trusted(iid, head, row)
             )
-        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+        except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             if isinstance(exc, Failure) and str(exc) in (
                 "github_http_404",
                 "gitlab_http_404",
@@ -457,7 +610,8 @@ def recheck_missing(project, pending, observed, skipped, after):
                 iid,
                 str(exc) if isinstance(exc, Failure) else type(exc).__name__,
             )
-            if getattr(exc, "retry_seconds", 0) or str(exc) == "gitlab_http_429":
+            if _rate_limited(exc):
+                versions.limited = True
                 break
             continue
         unchecked.pop(iid)
@@ -468,23 +622,36 @@ def recheck_missing(project, pending, observed, skipped, after):
     return unchecked, after
 
 
-def plan(project, pending, observed, skipped, *, checkpoint):
+def plan(
+    project, pending, observed, skipped, *, checkpoint, closed=(), locked=(),
+    recent_since=None, versions=None,
+):
     """Build the next checkpoint, including a bounded batch for the worker."""
     pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
+    terminal = set(closed)
+    locked = set(locked)
+    cutoffs = recent_since or {}
+    versions = versions or VersionChecks()
     unchecked, after = recheck_missing(
-        project, pending, observed, skipped, checkpoint.get("recheck_after", 0)
+        project, pending, observed, skipped, checkpoint.get("recheck_after", 0),
+        terminal, locked, versions,
     )
     for iid in skipped:
-        jobs.discard(project, iid)
-    candidates, unreadable = [], {}
+        jobs.discard(project, iid, ordinary_only=True)
+    candidates, blocked = [], {}
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
-        status = inspect_report(project, iid, sha, current=iid in observed)
-        if status in ("skip", "unreadable"):
-            jobs.discard(project, iid)
-            if status == "unreadable":
-                unreadable[iid] = sha
+        # A GitLab merge lock is transient. Keep the observed head and
+        # original eligibility window without reviewing it mid-transition.
+        status = "deferred" if iid in locked else inspect_report(
+            project, iid, sha, current=iid in observed, closed=iid in terminal,
+            since=cutoffs.get(iid), versions=versions,
+        )
+        if status != "ready":
+            jobs.discard(project, iid, ordinary_only=True)
+            if status == "deferred":
+                blocked[iid] = sha
             continue
         candidates.append([iid, sha])
     waiting, deferred = jobs.batch(
@@ -495,13 +662,21 @@ def plan(project, pending, observed, skipped, *, checkpoint):
         skipped.update(unchecked)
         state["recheck_after"] = after
         deferred.update(unchecked)
-    deferred.update(unreadable)
+    deferred.update(blocked)
     if deferred:
         state["deferred"] = deferred
+    unresolved = {
+        iid: cutoff for iid, cutoff in cutoffs.items()
+        if iid in unchecked or (iid in blocked and (iid in terminal or iid in locked))
+    }
+    if unresolved:
+        state["recent_since"] = unresolved
+    # Pause pending notes too, but retain the locked head for the next scan.
+    skipped.update(locked)
     return state
 
 
-def enqueue(project, iid, sha, *, recovery=False):
+def enqueue(project, iid, sha, *, recovery=False, versions=None):
     iid = str(iid)
     if (
         not re.fullmatch("[1-9][0-9]*", iid)
@@ -511,10 +686,10 @@ def enqueue(project, iid, sha, *, recovery=False):
     ):
         return
     path = report_path(project, iid, sha)
-    status = inspect_report(project, iid, sha, recovery=recovery)
-    if status in ("unreadable", "skip"):
+    status = inspect_report(project, iid, sha, recovery=recovery, versions=versions)
+    if status != "ready":
         if not recovery:
-            jobs.discard(project, iid)
+            jobs.discard(project, iid, ordinary_only=True)
         return
     accepted = jobs.submit(project, iid, sha, path, recovery=recovery)
     if accepted and not recovery:
@@ -532,119 +707,141 @@ def resume_notes(project, skipped):
 
 def worker():
     while True:
+        checks.check_broker()
         project, iid, sha, path = jobs.get()
+        checks.check_broker()
         try:
+            if isinstance(path, acceptance.Job):
+                try:
+                    path.run(project, iid, sha)
+                except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+                    log.error("ACCEPTANCE_FAILED project=%s request=%s reason=%s",
+                              project.id, iid, type(exc).__name__)
+                continue
             for attempt in range(1, 4):
                 retry_delay = 0
-                with admission.EXECUTION_LOCK:
-                    step = "REVIEW"
-                    try:
-                        # The author can switch back to draft while a job is waiting or retrying.
-                        project.require_head(iid, sha)
-                        review(project, iid, sha, path)
-                        comment_url = None
-                        can_notify = True
-                        if project.policy.publish == "queue" or project.policy.publishes(iid):
-                            step = "NOTE"
-                            comment_url = delivery.publish(project, iid, sha, path)
-                            if (
-                                project.policy.publishes(iid)
-                                and not path.with_suffix(".sent.md").is_file()
-                            ):
-                                can_notify = False
-                        if can_notify and project.policy.notifies_feishu(iid):
-                            step = "FEISHU"
-                            feishu.notify(project, iid, sha, path, comment_url=comment_url)
+                step = "REVIEW"
+                try:
+                    if managed_request(project, iid, sha):
                         break
-                    except (
-                        Failure,
-                        OSError,
-                        subprocess.SubprocessError,
-                        ReviewError,
-                        ValueError,
-                        KeyError,
-                        TypeError,
-                    ) as exc:
-                        reason = (
-                            str(exc)
-                            if isinstance(exc, (ReviewError, Failure))
-                            else type(exc).__name__
-                        )
-                        if reason == "draft_mr":
-                            log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
-                            break
-                        if reason == "unassigned_mr":
-                            log.info(
-                                "UNASSIGNED_SKIPPED %s sha=%s",
-                                project.policy.title(iid),
-                                sha,
-                            )
-                            break
-                        if reason in ("untrusted_source", "superseded_head"):
-                            if reason == "superseded_head":
-                                pending = path.with_suffix(".pending.md")
-                                try:
-                                    if pending.is_file():
-                                        pending.replace(path.with_suffix(".stale.md"))
-                                except OSError:
-                                    log.error(
-                                        "NOTE_STALE_FAILED %s sha=%s",
-                                        project.policy.title(iid),
-                                        sha,
-                                    )
-                            log.info(
-                                "REVIEW_DEFERRED %s sha=%s reason=%s",
-                                project.policy.title(iid),
-                                sha,
-                                reason,
-                            )
-                            break
-                        if step == "NOTE":
-                            log.error(
-                                "NOTE_%s project=%s mr=%s sha=%s reason=%s",
-                                "PENDING"
-                                if path.with_suffix(".pending.md").exists()
-                                else "FAILED",
-                                project.id,
-                                iid,
-                                sha,
-                                reason,
-                            )
-                            break
-                        if step == "FEISHU":
-                            log.error(
-                                "FEISHU_FAILED project=%s mr=%s sha=%s reason=%s",
-                                project.id,
-                                iid,
-                                sha,
-                                reason,
-                            )
-                            break
-                        if getattr(exc, "retry_seconds", 0):
-                            log.warning(
-                                "REVIEW_DEFERRED %s sha=%s reason=%s",
-                                project.policy.title(iid),
-                                sha,
-                                reason,
-                            )
-                            break
-                        log.log(
-                            logging.WARNING if attempt < 3 else logging.ERROR,
-                            "REVIEW_%s %s sha=%s attempt=%d reason=%s",
-                            "RETRY" if attempt < 3 else "FAILED",
+                    # The author can switch back to draft while a job is waiting or retrying.
+                    project.require_head(iid, sha)
+                    review(project, iid, sha, path)
+                    if managed_request(project, iid, sha):
+                        break
+                    comment_url = None
+                    can_notify = True
+                    if project.policy.publish == "queue" or project.policy.publishes(iid):
+                        step = "NOTE"
+                        comment_url = delivery.publish(project, iid, sha, path)
+                        if (
+                            project.policy.publishes(iid)
+                            and not path.with_suffix(".sent.md").is_file()
+                        ):
+                            can_notify = False
+                    if can_notify and project.policy.notifies_feishu(iid):
+                        step = "FEISHU"
+                        feishu.notify(project, iid, sha, path, comment_url=comment_url)
+                    break
+                except (
+                    Failure,
+                    OSError,
+                    subprocess.SubprocessError,
+                    ReviewError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ) as exc:
+                    reason = (
+                        str(exc)
+                        if isinstance(exc, (ReviewError, Failure))
+                        else type(exc).__name__
+                    )
+                    if reason == "static_diff_too_large":
+                        log.error("REVIEW_OVERSIZE %s sha=%s", project.policy.title(iid), sha)
+                        break
+                    if reason == "draft_mr":
+                        log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
+                        break
+                    if reason == "unassigned_mr":
+                        log.info(
+                            "UNASSIGNED_SKIPPED %s sha=%s",
                             project.policy.title(iid),
                             sha,
-                            attempt,
+                        )
+                        break
+                    if reason in ("untrusted_source", "superseded_head"):
+                        if reason == "superseded_head":
+                            pending = path.with_suffix(".pending.md")
+                            try:
+                                if pending.is_file():
+                                    pending.replace(path.with_suffix(".stale.md"))
+                            except OSError:
+                                log.error(
+                                    "NOTE_STALE_FAILED %s sha=%s",
+                                    project.policy.title(iid),
+                                    sha,
+                                )
+                        log.info(
+                            "REVIEW_DEFERRED %s sha=%s reason=%s",
+                            project.policy.title(iid),
+                            sha,
                             reason,
                         )
-                        if attempt < 3:
-                            retry_delay = 10 * attempt
+                        break
+                    if step == "NOTE":
+                        log.error(
+                            "NOTE_%s project=%s mr=%s sha=%s reason=%s",
+                            "PENDING"
+                            if path.with_suffix(".pending.md").exists()
+                            else "FAILED",
+                            project.id,
+                            iid,
+                            sha,
+                            reason,
+                        )
+                        break
+                    if step == "FEISHU":
+                        log.error(
+                            "FEISHU_FAILED project=%s mr=%s sha=%s reason=%s",
+                            project.id,
+                            iid,
+                            sha,
+                            reason,
+                        )
+                        break
+                    if getattr(exc, "retry_seconds", 0):
+                        log.warning(
+                            "REVIEW_DEFERRED %s sha=%s reason=%s",
+                            project.policy.title(iid),
+                            sha,
+                            reason,
+                        )
+                        break
+                    log.log(
+                        logging.WARNING if attempt < 3 else logging.ERROR,
+                        "REVIEW_%s %s sha=%s attempt=%d reason=%s",
+                        "RETRY" if attempt < 3 else "FAILED",
+                        project.policy.title(iid),
+                        sha,
+                        attempt,
+                        reason,
+                    )
+                    if attempt < 3:
+                        retry_delay = 10 * attempt
                 if retry_delay:
                     time.sleep(retry_delay)
         finally:
-            jobs.task_done()
+            jobs.task_done(project, iid)
 
 
 def start():
     REPORTS.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=worker, daemon=True, name="review").start()
+    threads = [
+        threading.Thread(target=worker, daemon=True, name=f"review-{index}")
+        for index in range(admission.REVIEW_WORKERS)
+    ]
+    for thread in threads:
+        thread.start()
+    log.info("REVIEW_WORKERS_STARTED count=%d", len(threads))
+    return threads

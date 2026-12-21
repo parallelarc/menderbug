@@ -52,11 +52,133 @@ class Inputs(unittest.TestCase):
         (files / "parse.py").write_text("value = 1")
         head = tree()
         (files / "parse.py").write_text("unsaved")
-        changed, _ = repo.changes(base, head)
+        changed, full = repo.changes(base, head)
+        subset, preview = repo.changes(base, head, preview=24)
+        self.assertEqual(subset, changed)
+        self.assertEqual(preview, full[:25])
         docs, _ = repo.context(base, head, changed)
         self.assertEqual(docs["base/AGENTS.md"], "base rules")
         self.assertIn("head/cards/guide.md", docs)
         self.assertEqual(docs["head/parse.py"], "value = 1")
+
+    def test_bounded_diff_and_binary_after_preview(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(context, "DATA", root):
+            repo = context.Snapshot(Mock(id=7, policy=Policy("team/demo", 7)))
+        base = repo.git("write-tree").strip()
+        files = root / "files"
+        files.mkdir()
+        (files / "a.txt").write_text("a\n" * 100000)
+        (files / "z.bin").write_bytes(b"\0abc")
+        repo.git(f"--work-tree={files}", "add", "-A")
+        head = repo.git("write-tree").strip()
+        with patch.object(context, "STATIC_DIFF_LIMIT", 512):
+            with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+                repo.changes(base, head)
+        _, preview = repo.changes(base, head, preview=32)
+        self.assertEqual(len(preview), 33)
+        self.assertNotIn("Binary files", preview)
+        self.assertTrue(repo.has_binary(base, head))
+
+    def test_review_redacts_each_field_without_destroying_following_evidence(self):
+        from menderbug import runner
+
+        sample = "-----BEGIN PRIVATE KEY-----\n+" + ("A" * 48)
+        data = {
+            "patch": "+" + sample + "\n+def parse(value):\n+    return value.strip()",
+            "context": {"base/test": sample, "head/app": "public evidence"},
+            "history": {"V1-1": {"title": "guard input", "evidence": "test"}},
+            "discussion": {"body": "recheck input /Users/someone/work " + "ghp_" + "X" * 32},
+        }
+        with (
+            patch.object(codex, "_load_verified_skill", return_value="trusted"),
+            patch.object(runner, "run_structured") as model,
+            patch.object(context, "pack_commits"),
+            patch.object(agent, "review_in_container") as isolated,
+        ):
+            codex.run_codex(data)
+            codex.run_agent_codex(Mock(), "github-7", BASE, BASE, FIRST, None, data)
+        for prompt in (model.call_args.args[0], isolated.call_args.args[6]):
+            evidence = json.loads(prompt.splitlines()[-1])
+            self.assertIn("def parse(value):", evidence["patch"])
+            self.assertIn("return value.strip()", evidence["patch"])
+            self.assertEqual(evidence["history"], data["history"])
+            self.assertEqual(evidence["context"]["head/app"], "public evidence")
+            self.assertIn("recheck input", evidence["discussion"]["body"])
+            for secret in ("A" * 48, "X" * 32, "/Users/someone", "BEGIN PRIVATE KEY"):
+                self.assertNotIn(secret, prompt)
+
+    def test_truncated_indented_pem_in_diff_does_not_leak_or_hide_later_code(self):
+        for sign in ("+", "-", " "):
+            with self.subTest(sign=sign):
+                lines = [
+                    "key: |", "    -----BEGIN RSA PRIVATE KEY-----",
+                    "    Proc-Type: 4,ENCRYPTED", "    DEK-Info: AES-256-CBC,00112233",
+                    "", *["    " + "B" * 64] * 5, "public: still-visible",
+                ]
+                diff = "\r\n".join(sign + line for line in lines)
+                data = {"changed": ["test.yml"], "patch": diff}
+                with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+                    for build in (codex.review_prompt, codex.agent_review_prompt):
+                        prompt = build(data)
+                        self.assertIn("public: still-visible", prompt)
+                        for private in ("BEGIN RSA", "ENCRYPTED", "00112233", "B" * 32):
+                            self.assertNotIn(private, prompt)
+
+    def test_review_compact_json_paths_stay_within_linear_processing_budget(self):
+        import time
+
+        path = "src/home/components.tsx"
+        # No whitespace separates these tokens. Re-scanning the prefix for
+        # each path would visit over 100 million characters on this one line.
+        line = json.dumps(["/home/user/private"] * 3200, separators=(",", ":"))
+        data = {"changed": [path], "patch": f"+++ b/{path}\n+{line}"}
+        with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+            start = time.process_time()
+            prompt = codex.review_prompt(data)
+            cpu = time.process_time() - start
+        self.assertNotIn("/home/user", prompt)
+        self.assertIn(path, prompt)
+        self.assertLess(cpu, 1.0)
+
+    def test_review_keeps_distinct_unchanged_rules_and_imports_after_redaction(self):
+        rules = {"base/src/home/AGENTS.md": "parent", "base/src/home/sub/AGENTS.md": "child"}
+        imports = {"head/src/home/lib.py": "lib", "head/src/home/impl.py": "implementation"}
+        data = {
+            "changed": ["src/home/sub/app.py"],
+            "base_rules": rules, "context": dict(imports), "limited_context": list(rules),
+        }
+        for letter in ("A", "B"):
+            data["context"]["head/lib/" + "ghp_" + letter * 30] = "file-" + letter
+        with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+            for build in (codex.review_prompt, codex.agent_review_prompt):
+                prompt = build(data)
+                clean = json.loads(prompt.splitlines()[-1])
+                self.assertEqual(clean["base_rules"], rules)
+                self.assertEqual(clean["limited_context"], list(rules))
+                self.assertCountEqual(clean["context"].values(), [*imports.values(), "file-A", "file-B"])
+                self.assertTrue(imports.items() <= clean["context"].items())
+                self.assertNotIn("ghp_", prompt)
+
+    def test_relative_paths_map_back_to_findings_in_both_modes(self):
+        path = "src/home/components.tsx"
+        data = {
+            "changed": [path],
+            "patch": "+++ b/" + path + "\n+return False",
+            "context": {"head/" + path: "read /home/alice/private"},
+            "limited_context": ["base/" + path],
+            "discussion": {"body": "read /Users/alice/work"},
+        }
+        with patch.object(codex, "_load_verified_skill", return_value="trusted"):
+            for build in (codex.review_prompt, codex.agent_review_prompt):
+                prompt = build(data)
+                clean = json.loads(prompt.splitlines()[-1])
+                self.assertEqual(clean["changed"], [path])
+                self.assertIn("head/" + path, clean["context"])
+                self.assertIn(path, clean["patch"])
+                self.assertNotIn("alice", prompt)
+                result = {"issues": [dict(ISSUE, file=clean["changed"][0])], "limits": ""}
+                self.assertIn(path, worker.render(result, {}, [path], 1))
 
     def test_model_is_read_only_and_receives_no_repository_tokens(self):
         def fake_codex(cmd, *, env, **kwargs):
@@ -97,6 +219,21 @@ class Review(unittest.TestCase):
         path = self.root / f"{head}.md"
         worker.review(self.project, "1", head, path)
         return path
+
+    def test_oversize_static_retry_requires_different_comparison_or_mode(self):
+        from dataclasses import replace
+
+        self.snapshot.return_value.changes.side_effect = Failure("static_diff_too_large")
+        path = self.root / f"{FIRST}.md"
+        with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+            self.review(FIRST)
+        with patch.object(worker, "report_path", return_value=path):
+            self.assertFalse(worker.needs_work(self.project, "1", FIRST))
+            self.project.policy = replace(self.project.policy, review_mode="agent")
+            self.assertTrue(worker.needs_work(self.project, "1", FIRST))
+            self.project.policy = replace(self.project.policy, review_mode="static")
+            self.project.versions.return_value[0]["base_commit_sha"] = NEXT
+            self.assertTrue(worker.needs_work(self.project, "1", FIRST))
 
     def test_incremental_history_suppresses_duplicates_and_preserves_finding_id(self):
         self.review(FIRST, ISSUE)
@@ -305,13 +442,15 @@ class AgentReview(unittest.TestCase):
                 ],
                 "limits": "Verified callers across /work/repo/cli.py.",
             }
-            out = b"AGENT_RESULT_BEGIN\n" + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            from test_sessions import checkpoint
+            out = json.dumps(checkpoint()).encode() + b"\nAGENT_RESULT_BEGIN\n" + json.dumps(payload, ensure_ascii=False).encode("utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=b"")
 
         try:
             with (
-                patch.object(checks, "BROKER", client_sock),
+                patch.object(checks, "BROKER", checks.BrokerPool([client_sock])),
                 patch.object(checks, "ACTIVE_PROFILES", {}),
+                patch("menderbug.paths.DATA", self.root),
                 patch.object(agent.Path, "home", return_value=home),
                 patch.object(agent, "run_self_check", return_value={"ok": True}) as probe,
                 patch.object(agent, "agent_image_for", return_value="sha256:fakeimg"),
@@ -397,7 +536,7 @@ class AgentReview(unittest.TestCase):
                 self.assertNotIn("/Users/alice", redacted_run["output"])
                 self.assertEqual(
                     sorted(seen_tar_names),
-                    ["auth.json", "prompt.txt", "repo.pack", "schema.json"],
+                    ["auth.json", "checkpoint.json", "prompt.txt", "repo.pack", "schema.json", "session_io.py"],
                 )
                 self.assertIn(BASE, seen_cmd)
                 self.assertIn(FIRST, seen_cmd)

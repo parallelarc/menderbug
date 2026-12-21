@@ -1,6 +1,7 @@
 """Linux container entry point. Only a dedicated test broker has the Docker group."""
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -16,7 +17,7 @@ from menderbug import paths, projects, service
 from menderbug.issues import agent as issue_agent
 from menderbug.projects import Failure
 from menderbug.publication import feishu
-from menderbug.review import checks, codex
+from menderbug.review import admission, checks, codex
 
 
 def serve(
@@ -26,6 +27,9 @@ def serve(
     review_projects=frozenset(),
     proxy="",
 ):
+    def recheck():
+        checks.confirm_start(channel)
+
     while True:
         data, fds, flags, _ = socket.recv_fds(channel, 4096, 4)
         if not data:
@@ -95,6 +99,7 @@ def serve(
                         auth_file,
                         result_file,
                         proxy=proxy,
+                        recheck=recheck,
                     )
             elif isinstance(msg, dict) and msg.get("op") == "solve":
                 if len(fds) != 4:
@@ -132,6 +137,7 @@ def serve(
                         auth_file,
                         result_file,
                         proxy=proxy,
+                        recheck=recheck,
                     )
             else:
                 if len(fds) != 1:
@@ -151,7 +157,7 @@ def serve(
                 if not stat.S_ISREG(os.fstat(fds[0]).st_mode):
                     raise Failure("invalid pack")
                 with os.fdopen(fds[0], "rb", closefd=False) as pack:
-                    result = checks.run_checks(pid, sha, digest, profile, pack)
+                    result = checks.run_checks(pid, sha, digest, profile, pack, recheck=recheck)
         except Failure as exc:
             result = {"failure": str(exc)}
         except (
@@ -166,13 +172,61 @@ def serve(
         finally:
             for fd in fds:
                 os.close(fd)
-        channel.sendall(json.dumps(result, ensure_ascii=False).encode())
+        # SOCK_SEQPACKET has a per-message ceiling. JSON escaping can
+        # expand bounded command output sixfold. Fail just this request.
+        response = json.dumps(result, ensure_ascii=False).encode()
+        limit = 256 * 1024 if "runs" in result else 64 * 1024
+        if len(response) <= limit:
+            try:
+                channel.sendall(response)
+                continue
+            except OSError as exc:
+                if exc.errno != errno.EMSGSIZE:
+                    raise
+        channel.sendall(b'{"failure":"broker_response_too_large"}')
+
+
+def serve_channels(channels, profiles, **options):
+    """Run a bounded set of independent channels inside the single Docker broker."""
+    stopped = threading.Event()
+
+    def run(channel):
+        try:
+            with channel:
+                serve(channel, profiles, **options)
+        except OSError:
+            pass  # Peer disconnected or another channel is shutting down.
+        finally:
+            # A lost channel must stop the broker so the service can restart.
+            stopped.set()
+
+    threads = [threading.Thread(target=run, args=(channel,)) for channel in channels]
+    for thread in threads:
+        thread.start()
+    stopped.wait()
+    # Stop admission, wake blocked reads and let in-flight Docker calls
+    # finish their normal timeout/cleanup path before the broker exits.
+    for channel in channels:
+        try:
+            channel.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    for thread in threads:
+        thread.join()
 
 
 def monitor(pid):
     os.waitpid(pid, 0)
     print("Test broker exited, stopping listener", file=sys.stderr, flush=True)
     os._exit(1)
+
+
+def broker_channels(profiles, issue_projects, review_projects):
+    # Static reviews may need a channel for a configured offline test as well.
+    count = (admission.ISSUE_WORKERS if issue_projects else 0) + (
+        admission.REVIEW_WORKERS if review_projects or profiles else 0
+    )
+    return [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(count)]
 
 
 def start_broker(
@@ -182,10 +236,11 @@ def start_broker(
     review_projects=frozenset(),
     proxy="",
 ):
-    client, server = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    pairs = broker_channels(profiles, issue_projects, review_projects)
     pid = os.fork()
     if not pid:
-        client.close()
+        for client, _ in pairs:
+            client.close()
         # Native volumes retain the staging UID. On UID-mapping mounts use a
         # dedicated non-root user. Neither case gets the listener's home group.
         owner = (checks.CONFIG.parent / "trusted-deps").stat().st_uid
@@ -195,16 +250,17 @@ def start_broker(
             raise Failure("test broker must not have access to listener credentials")
         os.environ.clear()
         os.environ.update(HOME="/nonexistent", PATH="/usr/local/bin:/usr/bin:/bin")
-        serve(
-            server,
+        serve_channels(
+            [server for _, server in pairs],
             profiles,
             issue_projects=issue_projects,
             review_projects=review_projects,
             proxy=proxy,
         )
         raise SystemExit(0)
-    server.close()
-    checks.BROKER = client
+    for _, server in pairs:
+        server.close()
+    checks.BROKER = checks.BrokerPool(client for client, _ in pairs)
     return pid
 
 
@@ -312,7 +368,7 @@ def check_projects(policies, profiles):
             f"✓ {policy.path} id={project.id} assignee={assignee} "
             f"features={','.join(policy.features) or 'none'} "
             f"review={policy.review_mrs if policy.auto_review else 'off'} "
-            f"review_mode={policy.review_mode} "
+            f"review_mode={policy.review_mode} auto_assign={policy.auto_assign} "
             f"publish={policy.publish or 'off'} checks={policy.key in profiles} "
             f"queue_limit={policy.queue_limit} fork_approvals={len(policy.fork_approvals)}"
         )
@@ -454,6 +510,7 @@ def start():
         raise Failure("listener must not have Docker socket access")
     if broker is not None and not args.check:
         threading.Thread(target=monitor, args=(broker,), daemon=True).start()
+        checks.BROKER.supervised = True
 
     if any(p.auto_review or p.auto_issues for p in policies):
         check_codex()

@@ -9,6 +9,7 @@ from menderbug.projects import HOST, Failure
 from menderbug.review.context import Snapshot
 
 SHA = r"[0-9a-f]{40}"
+HOME_COMPONENT = re.compile(r"[/／](?:Users|home)/", re.I)
 ENTRY = re.compile(
     r"^### \[(P[0-3])\] \[([VS]\d+-\d+)\] ([^\n]+)\n\n"
     r"\*\*(新增|复发|风险加重|已修复)\*\* · `([^`\n]+):([1-9]\d*)`(（删除行）)?\n\n([^\n]+)",
@@ -22,7 +23,16 @@ def plain(value):
 
 
 def prose(value):
-    # Format simple identifiers without letting model text inject Markdown or commands.
+    if HOME_COMPONENT.search(value):
+        # Keep path segments together. Inserting inline code around an
+        # identifier would be indistinguishable from user-supplied markup.
+        text = plain(value)
+        return text.replace("/", "／", 1) if text.startswith("/") else text
+    return _inline_prose(value)
+
+
+def _inline_prose(value):
+    # This was also the original renderer for details with path components.
     parts = re.split(
         r"([a-zA-Z]\w*(?:\.\w+)*(?:\(\)|=\d+)?|\d+)", value, flags=re.ASCII
     )
@@ -35,9 +45,29 @@ def prose(value):
     return text.replace("/", "／", 1) if text.startswith("/") else text
 
 
+def _has_local_home(body, host):
+    # Only exempt syntactically relative paths and repository blob links.
+    # An absolute path, command flag or file URI still requires inspection.
+    if not HOME_COMPONENT.search(body):
+        return False
+    # Undo Markdown escaping only. Backticks always delimit tokens, even
+    # when a complete inline identifier precedes an absolute path.
+    text = re.sub(r"\\([_\x60])", r"\1", body)
+    for token in re.split(r"[\s\x60'\"<>()\[\]，。；、：]+", text):
+        if not HOME_COMPONENT.search(token):
+            continue
+        if host and re.fullmatch(
+            rf"https://{re.escape(host)}/[\w./-]+/blob/{SHA}/[^?#]+#L[0-9]+", token
+        ):
+            continue
+        if not re.fullmatch(r"\w[\w.-]*(?:/\w[\w.-]*)+(?::[0-9]+)?", token, re.ASCII):
+            return True
+    return False
+
+
 def checked(body, host=HOST):
-    if len(body) > 30000 or re.search(
-        rf"(?i)glpat-|github_pat_|gh[pousr]_[A-Za-z0-9]{{12,}}|-----BEGIN [A-Z ]*PRIVATE KEY|/(?:Users|home)/|https?://(?!{re.escape(host)}/)",
+    if len(body) > 30000 or _has_local_home(body, host) or re.search(
+        rf"(?i)glpat-|github_pat_|gh[pousr]_[A-Za-z0-9]{{12,}}|-----BEGIN [A-Z ]*PRIVATE KEY|https?://(?!{re.escape(host)}/)",
         body,
     ):
         raise Failure("review_note_requires_manual_check")
@@ -62,7 +92,11 @@ class Finding:
         return self.kind == "已修复"
 
     def message(self):
-        text = prose(self.detail)
+        return checked(self._render(prose))
+
+    def _render(self, formatter):
+        checked(self.title)
+        text = formatter(checked(self.detail))
         if not self.fixed:
             text = re.sub(
                 r"([。！？，])建议[：:]?",
@@ -70,7 +104,7 @@ class Finding:
                 text,
                 count=1,
             )
-        return checked(f"**[{self.priority}] {plain(self.title)}**\n\n{text}")
+        return f"**[{self.priority}] {plain(self.title)}**\n\n{text}"
 
 
 @dataclass
@@ -83,6 +117,8 @@ class Report:
     tests: str
     changes: list
     review_mode: str = "static"
+    discussion_notice: str = ""
+    open_discussions: str = ""
 
 
 def parse(project, iid, sha, body):
@@ -164,6 +200,9 @@ def parse(project, iid, sha, body):
         )
     ):
         raise Failure("unparseable_findings")
+    metadata = header.partition("\n- 参考文件 ")[0]
+    notice = re.search(r"(?m)^- 讨论范围 ([\w #、，。]+)$", metadata)
+    open_refs = re.search(r"(?m)^- 待核实讨论 ([a-zA-Z0-9 #、-]+)$", metadata)
     return Report(
         sha,
         int(version[2]),
@@ -173,6 +212,8 @@ def parse(project, iid, sha, body):
         tests,
         entries,
         "agent" if " · mode=agent\n" in header else "static",
+        notice[1] if notice else "",
+        open_refs[1] if open_refs else "",
     )
 
 
@@ -254,6 +295,8 @@ def summarize_findings(items, report, current_sha):
         headline = f"仍有 {counts}，建议修复后再合并"
     elif active:
         headline = f"尚有 {len(active)} 项建议待处理"
+    elif report.open_discussions:
+        headline = "仍有讨论需要核实"
     else:
         headline = "未发现待处理的审查问题"
     if "检查失败" in report.tests:
@@ -354,12 +397,34 @@ class Plan:
                 "",
                 f.message(),
             ]
+        if r.open_discussions:
+            lines += ["", "待核实讨论 " + plain(r.open_discussions)]
+        if r.discussion_notice:
+            lines += ["", "讨论范围 " + plain(r.discussion_notice)]
         lines += ["", r.tests, "", self.marker]
         return checked("\n".join(lines), self.project.policy.host)
 
     def preview(self):
+        return self._preview(Finding.message)
+
+    def original_message(self, key, original):
+        """Migrate an old rendered root only if the local finding proves its exact text."""
+        if HOME_COMPONENT.search(original):
+            for report in self.series:
+                for item in report.changes:
+                    if item.key == key and not item.fixed and item._render(_inline_prose) == original:
+                        return item.message()
+        return original
+
+    def matches_legacy_preview(self, saved):
+        # Old formatting is for byte-for-byte comparison only. The current
+        # checked preview is the only text ever staged for publication.
+        legacy = self._preview(lambda finding: finding._render(_inline_prose))
+        return saved == (legacy + "\n").encode("utf-8")
+
+    def _preview(self, render):
         sections = [self.summary()]
         for f in self.items:
             if not f.fixed:
-                sections.append(f"[行内讨论]({self.link(f)})\n\n" + f.message())
+                sections.append(f"[行内讨论]({self.link(f)})\n\n" + render(f))
         return "\n\n---\n\n".join(sections)

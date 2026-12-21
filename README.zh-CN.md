@@ -24,7 +24,9 @@
 > *“修修标志牌，补补灯柱，要我说让它们坏吧！修得越多，我的手艺就越精湛。我有时候真怀疑，整个圣巢还有哪只虫子能比我更快乐。”*
 > —— 《空洞骑士》[维修虫的日记](https://hkss.huijiwiki.com/wiki/%E7%BB%B4%E4%BF%AE%E8%99%AB)（[Hollow Knight Wiki](https://hollowknight.wiki/w/Menderbug)）
 
-不接入仓库 CI，也不扫描未指派的请求。只有将开放中的 PR / MR 或 Issue 指派（Assign）给机器人账号时，Menderbug 才会在入队时点上 `👀` 开始工作，发完评论或提完 PR 后点上 `🚀`；取消指派立即停止排队与发布。
+无需接入仓库 CI。只有将开放中的 PR / MR 或 Issue 指派（Assign）给机器人账号时，Menderbug 才会在入队时点上 `👀` 开始工作，发完评论或提完 PR 后点上 `🚀`；取消指派立即停止排队与发布。
+
+按仓库启用 [`auto_assign = true`](docs/configuration.md#自动指派) 后，Menderbug 会在创建 PR/MR 时指派给自己的账号。GitHub 上，该账号通过网页或命令行提交的同仓库新 PR 也会自动指派。人工取消后不会重新指派。
 
 ## 审查 PR 与 MR
 
@@ -44,6 +46,8 @@
 >
 > **已修复 · [`33333333`](docs/review-example.md#修复提交)**　遇到空列表时，函数会在执行除法前返回 `None`。
 
+每次审查都会重新读取审查意见、开发者回复和同仓库明确关联的 Issue 讨论。Codex 对照当前代码和测试核实各方说法，引用影响结论的讨论，避免重复已有意见。单独发表评论不会触发审查。
+
 审查默认（`review_mode = "static"`）在禁用 Shell 的只读沙箱中运行，只生成**本地 Markdown 报告**；对于**完全信任的仓库（如自己从零开始搭建的项目）**，也可开启 [`review_mode = "agent"`](docs/configuration.md#自动审查与发布)，在无仓库令牌的一次性隔离容器内允许 Codex 自由检索全库调用方与验证边界。开启[自动发布](docs/configuration.md#自动审查与发布)后，每个请求保留一条汇总评论，具体问题标在对应代码行；核实修复后在原讨论补充提交与依据，权限允许时自动解决讨论。
 
 <br clear="right">
@@ -52,9 +56,15 @@
 
 <img align="right" src="docs/assets/states/05-mending.gif" width="88" alt="">
 
+所有仓库合计最多同时开发 4 个 Issue、审查 4 个 PR/MR，开发与审查各有独立名额。同一仓库的不同请求也可并行。每个 Issue 都有独立的 Codex 会话、容器和开发分支。同一 Issue 的新回复或同一 PR/MR 的新提交会等当前任务结束后再处理。
+
 将开放的普通 Issue 指派给机器人后，若需求存在歧义，会先在评论区列出编号问题等待确认（最多 3 轮，仅采信仓库协作者的回复；非协作者提的 Issue 会在接手时固定正文快照）。
 
 需求明确后，独立调度进程拉起无 `.env`、无仓库令牌、只读根文件系统的一次性容器运行 `codex exec` 修改代码。配了[容器测试](docs/checks.md)的仓库须先在断网测试容器中通过验证（失败最多自动修两轮），随后推送 `menderbug/issue-<编号>` 分支并创建关联 `Closes #<编号>` 的 PR 或 MR。因运行期一次性容器需联网调用模型接口，请仅对完全可信的仓库开启[自动处理 Issue](docs/configuration.md#自动处理-issue)。
+
+开发和审查分别续接各自的 Codex 会话，服务重启后也能恢复。每轮使用新的工作区，等待时释放执行名额和一次性容器。参见[会话恢复与清理](docs/operations.md#会话恢复与清理)。
+
+保持 Issue 指派即可。机器人会将新建的同仓库 PR/MR 指派给自己，由独立只读会话对照原始需求、完整差异和断网测试复审。开发会话在原讨论逐条回复并向原分支追加修复。新提交会使旧结论失效。只有已配置的测试通过、没有待处理项且独立审查明确通过，才会通知**待人工合并**。机器人不会合并。默认最多修复 4 轮，每个失败步骤最多重试 2 次。测试缺失或修复停滞时会在 Issue 请求帮助。处理后，项目成员可在新评论首行单独写 `继续修复` 恢复。
 
 <br clear="right">
 
@@ -85,7 +95,7 @@ https://github.com/parallelarc/menderbug
 逐个验证仓库，告诉我指派哪个账号触发以及报告保存在哪里。
 ```
 
-**哪些数据会发给 Codex？** 代码差异、相关源码和文档、历史问题摘要，以及已配置的测试结果。请只接入允许这样处理的仓库。[数据与权限](SECURITY.md#使用时的权限与数据)
+**哪些数据会发给 Codex？** 代码差异、相关源码和文档、历史问题摘要、讨论摘录和已配置的测试结果。请只接入允许这样处理的仓库。[数据与权限](SECURITY.md#使用时的权限与数据)
 
 **在哪里看第一份报告？** 首次同步会把已有请求记为基线。接入后，把同仓库分支上的非草稿 PR 或 MR 指派给机器人账号（可将 [`docs/assets/menderbug-avatar.png`](docs/assets/menderbug-avatar.png) 设为该机器人或飞书应用头像）：Menderbug 入队时点上 `👀`，完成后到安装目录的 `reports/` 下查看报告。报告、评论和[安装指南](INSTALL.md)目前使用中文。
 
@@ -98,7 +108,7 @@ https://github.com/parallelarc/menderbug
 
 - PR/MR 审查与 Issue 处理均只在指派给机器人账号时运行。入队时回复 `👀`，发布评论或创建修复 PR/MR 后回复 `🚀`；中途取消指派或转为草稿会立即移出队列并暂缓待发内容。
 - **GitHub.com** 配置令牌后默认每 20 秒通过 `ETag` 条件请求同步一次（`304` 不消耗主配额），也可以启用本地 [Webhook](docs/configuration.md#可选的-github-webhook)。
-- **GitLab** 通过出站 WebSocket 订阅事件，并每 20 秒补查一次。
+- **GitLab** 通过出站 WebSocket 订阅事件，并每 20 秒补查一次。合并期间 MR 被锁定时，系统保留待发审查意见并暂停发布。
 - 默认只处理同仓库分支，Fork 需要[按提交授权](docs/configuration.md#来源与排队)。
 
 <br clear="right">
