@@ -67,7 +67,6 @@ def _resume(project, iid, cycle):
                     project.policy.provider == "github"
                     and project.policy.author_id(note) == cycle["bot_id"]
                     and note.get("author_association") == "OWNER"
-                    and note["body"].strip() == "继续修复"
                 )
             )
         ):
@@ -87,6 +86,8 @@ def poll(project, iid, rec, bot, assigned):
         return None
     terminal = _terminal(row)
     changed_base = cycle.get("target") != _target(row)
+    if terminal and phase == terminal and cycle.get("retry_after", 0) > time.time():
+        return None
     if not terminal and phase == "ready" and (head != cycle["head"] or changed_base):
         # Revoke the decision during discovery, even if the queue is full or the PR is now a draft.
         def revoke(state):
@@ -236,6 +237,7 @@ class Turn:
             self.live()
             if target != "issue":
                 self.react("rocket")
+            c["failures"] = 0
             c["outbox"].pop(0)
             self.save()
 
@@ -337,7 +339,8 @@ class Turn:
         c = self.c
         c.pop("proposal", None)
         c["head"] = proposal["sha"]
-        c["round"] += 1
+        if c["phase"] != "pushing" or c.pop("count_on_confirmation", False):
+            c["round"] += 1
         c["history"].append(proposal)
         notes = [
             (key, f"**开发回复 {key} · {proposal['checks']}**\n\n{self.text(evidence)}")
@@ -402,6 +405,7 @@ class Turn:
                 self.save()
                 raise Failure("verification_unavailable_or_failed")
             proposal.update(sha=sha, files=files, checks="断网验证通过")
+            c["count_on_confirmation"] = True
             c["proposal"] = proposal
             self.transition("pushing")
             self.live()
@@ -416,6 +420,8 @@ class Turn:
         row, head = self.live(initial=True)
         terminal = _terminal(row)
         if terminal:
+            if c["phase"] == terminal and c.get("retry_after", 0) > time.time():
+                return
             if c["phase"] != terminal:
                 c["head"] = head
                 message = "已合并，后续关闭由平台关联机制处理。" if terminal == "merged" else "变更请求未合并即关闭，已停止自动修复。"
@@ -429,6 +435,10 @@ class Turn:
         elif (head != c["head"] or c["phase"] == "superseded"
               or (c["phase"] in ("ready", "review", "repair") and c.get("target")
                   and _target(row) != c["target"])):
+            if c["phase"] == "pushing" and c.pop("count_on_confirmation", False):
+                # The parent moved again before read-back. Count the attempt
+                # conservatively but never claim that our candidate landed.
+                c["round"] += 1
             c.pop("target", None)
             was_ready = c["phase"] in ("ready", "superseded")
             c["head"] = head
@@ -449,6 +459,8 @@ class Turn:
         elif c["phase"] == "pushing":
             # A crash before the push left the reviewed parent intact. Never replay a stale push.
             c.pop("proposal")
+            if not c.pop("count_on_confirmation", False):
+                c["round"] = max(0, c["round"] - 1)
             self.transition("repair")
         if c["phase"] in ("assign", "assigning"):
             self.assign(row)
@@ -467,7 +479,8 @@ class Turn:
             c.update(round=0, stalled=False, watermark=int(note["id"]))
             self.transition("review")
         if p.conflicted(row):
-            self.pause("源分支与目标分支冲突，请先解决冲突。")
+            notices = [n for n in c.get("outbox", []) if n[0] == "request" and "旧版通过结论已失效" in n[1]]
+            self.pause("源分支与目标分支冲突，请先解决冲突。", discussions=notices)
         self.flush()
         if c["phase"] in ("review", "repair"):
             if c["phase"] == "review":
@@ -515,7 +528,12 @@ def advance(project, iid, record):
             turn.save()
             return
         if c["phase"] in (*TERMINAL, "paused", "assignment_failed"):
-            c["outbox"] = []
+            if c.get("watermark", 0) is None and c.get("outbox"):
+                # An unreadable comment stream must not permanently remove
+                # the only way to resume. Retry the notice at low frequency.
+                c["retry_after"] = time.time() + 3600
+            else:
+                c["outbox"] = []
             turn.save()
             return
         message = (

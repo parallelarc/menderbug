@@ -448,6 +448,8 @@ def scan(project):
     keys = [i for i in keys if i > cursor] + [i for i in keys if i <= cursor]
     batch = keys[:min(10, project.policy.queue_limit)]
     for iid in batch:
+        if not complete_scan and iid not in seen:
+            continue
         rec = linked[iid]
         try:
             trigger = cycle.poll(project, iid, rec, bot, iid in seen)

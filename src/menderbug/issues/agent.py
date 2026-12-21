@@ -380,7 +380,7 @@ def check_symlink(entry):
     if not cur.resolve(strict=False).is_relative_to(repo):
         raise SystemExit("unsafe_symlink")
 
-if decision.get("decision") == "implement":
+if decision.get("decision") in ("implement", "dispute"):
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = [d for d in dirnames if d != ".git"]
         for name in (*dirnames, *filenames):
@@ -819,6 +819,8 @@ def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy=""):
     patch = envelope.get("patch") or ""
     patch_b64 = envelope.get("patch_b64") or ""
     files = envelope.get("files") or []
+    if result["decision"] == "dispute" and (patch or patch_b64 or files):
+        raise Failure("dispute_with_changes")
     if result["decision"] == "implement":
         if patch_b64 and not patch:
             if not isinstance(patch_b64, str):
