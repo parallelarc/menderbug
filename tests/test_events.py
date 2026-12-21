@@ -190,6 +190,89 @@ class Events(unittest.TestCase):
             self.assertEqual(self.scan("gitlab", [], review_mode="agent"), [])
             detail.assert_not_called()
 
+    def test_reopened_unchanged_baseline_does_not_inherit_a_provisional_closed_task(self):
+        row = request("gitlab", B)
+        self.assertEqual(self.scan("gitlab", [row]), [])
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+
+        def pages(query):
+            if "state=all" in query:
+                return [dict(row, state="closed")]
+            if query.startswith("/"):
+                return [{"head_commit_sha": B, "created_at": "2000-01-01T00:00:00Z"}]
+            return [row]
+
+        with patch.object(gitlab.GitLabProject, "pages", side_effect=pages):
+            session = listener.Listener(Mock(), project)
+            session.refresh("connect")
+            session.reconcile()
+            self.assertFalse(worker.jobs.handling(project, "1"))
+        self.assertEqual(self.scan("gitlab", [request("gitlab", C)]), [("1", C)])
+
+    def test_gitlab_rate_limit_stops_version_lookups_and_resumes_after_restart(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True,
+                        review_mrs="all", queue_limit=40)
+        project = gitlab.GitLabProject(policy, 7)
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch.object(listener, "datetime", clock):
+            self.scan("gitlab", [])
+        clock.now.return_value = datetime(2026, 1, 2, tzinfo=UTC)
+        rows = {str(n): dict(request("gitlab", C, number=n), state="merged")
+                for n in range(1, 31)}
+        calls = []
+
+        def pages(query):
+            if query.startswith("/"):
+                calls.append(query)
+                if limited:
+                    raise Failure("gitlab_http_429")
+                return [{"head_commit_sha": C, "created_at": "2026-01-01T02:00:00Z"}]
+            if limited and "state=all" in query:
+                return list(rows.values())
+            return []
+
+        with (
+            patch.object(gitlab.GitLabProject, "pages", side_effect=pages),
+            patch.object(gitlab.GitLabProject, "pull", side_effect=rows.__getitem__),
+            patch.object(listener, "datetime", clock),
+        ):
+            for limited in (True, False):
+                calls.clear()
+                session = listener.Listener(Mock(), project)
+                session.refresh("connect")
+                session.reconcile()
+                self.assertEqual(len(calls), 1 if limited else len(rows))
+                self.assertEqual(len(worker.jobs.waiting), 0 if limited else len(rows))
+
+    def test_gitlab_locked_until_merge_keeps_original_cutoff_across_restart(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch.object(listener, "datetime", clock):
+            self.scan("gitlab", [])
+        clock.now.return_value = datetime(2026, 1, 2, tzinfo=UTC)
+
+        def pages(query):
+            if query.startswith("/"):
+                self.assertEqual(phase, "merged")
+                return [{"head_commit_sha": C, "created_at": "2026-01-01T02:00:00Z"}]
+            if "state=all" in query:
+                return [dict(request("gitlab", C), state=phase)]
+            return []
+
+        with (
+            patch.object(gitlab.GitLabProject, "pages", side_effect=pages),
+            patch.object(listener, "datetime", clock),
+        ):
+            for phase in ("locked", "locked", "merged"):
+                session = listener.Listener(Mock(), project)
+                session.refresh("connect")
+                session.reconcile()
+                self.assertEqual(worker.jobs.handling(project, "1"), phase == "merged")
+
     def test_overlapping_gitlab_updates_filter_closed_heads_before_querying_versions(self):
         self.scan("gitlab", [])
         policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")

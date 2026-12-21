@@ -159,15 +159,27 @@ def managed_request(project, iid, sha=None):
     return False
 
 
-def inspect_report(project, iid, sha, *, current=True, recovery=False, closed=False, since=None):
+def _rate_limited(exc):
+    return bool(getattr(exc, "retry_seconds", 0)) or str(exc) == "gitlab_http_429"
+
+
+def inspect_report(
+    project, iid, sha, *, current=True, recovery=False, closed=False, since=None, limited=False
+):
     """Keep an unreadable report intact for retry without stopping a scan."""
     path = report_path(project, iid, sha)
     try:
         if closed:
             if path.with_suffix(".oversize").is_file():
                 return "skip"
-            if since is not None and not project.recent_version(iid, sha, since):
-                return "skip"
+            if since is not None:
+                if limited:
+                    return "deferred"
+                if not project.recent_version(iid, sha, since):
+                    return "skip"
+        elif limited and path.with_suffix(".oversize").is_file():
+            # Re-checking a blocked comparison would also fetch versions.
+            return "deferred"
         if managed_request(project, iid, sha):
             return "skip"
         if recovery:
@@ -192,7 +204,7 @@ def inspect_report(project, iid, sha, *, current=True, recovery=False, closed=Fa
             sha,
             type(exc).__name__,
         )
-        return "deferred"
+        return "limited" if _rate_limited(exc) else "deferred"
 
 
 def _redact_verification_run(run):
@@ -530,11 +542,12 @@ def work_status(project, iid, sha, *, current):
     return "ready" if publish else "skip"
 
 
-def recheck_missing(project, pending, observed, skipped, after, terminal):
+def recheck_missing(project, pending, observed, skipped, after, terminal, locked):
     # Most of these requests have already closed. Limit detail requests per
     # scan and remember progress even if the provider asks us to back off.
     missing = sorted(pending.keys() - observed, key=lambda i: (int(i) <= after, int(i)))
     unchecked = {iid: pending[iid] for iid in missing}
+    limited = False
     for iid in missing[: project.policy.queue_limit]:
         after = int(iid)
         try:
@@ -544,7 +557,9 @@ def recheck_missing(project, pending, observed, skipped, after, terminal):
                 or row.get("merged_at")
                 or row.get("merged") is True
             )
-            if not closed and row["state"] != project.policy.open_state:
+            if project.policy.provider == "gitlab" and row["state"] == "locked":
+                locked.add(iid)
+            elif not closed and row["state"] != project.policy.open_state:
                 raise Failure("unknown_request_state")
             head = project.policy.request_head(row)
             # GitLab can close between scans after one last push. Only the
@@ -576,7 +591,8 @@ def recheck_missing(project, pending, observed, skipped, after, terminal):
                 iid,
                 str(exc) if isinstance(exc, Failure) else type(exc).__name__,
             )
-            if getattr(exc, "retry_seconds", 0) or str(exc) == "gitlab_http_429":
+            if _rate_limited(exc):
+                limited = True
                 break
             continue
         unchecked.pop(iid)
@@ -584,16 +600,17 @@ def recheck_missing(project, pending, observed, skipped, after, terminal):
             pending[iid] = head
         else:
             skipped.add(iid)
-    return unchecked, after
+    return unchecked, after, limited
 
 
-def plan(project, pending, observed, skipped, *, checkpoint, closed=(), recent_since=None):
+def plan(project, pending, observed, skipped, *, checkpoint, closed=(), locked=(), recent_since=None):
     """Build the next checkpoint, including a bounded batch for the worker."""
     pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
     terminal = set(closed)
+    locked = set(locked)
     cutoffs = recent_since or {}
-    unchecked, after = recheck_missing(
-        project, pending, observed, skipped, checkpoint.get("recheck_after", 0), terminal
+    unchecked, after, limited = recheck_missing(
+        project, pending, observed, skipped, checkpoint.get("recheck_after", 0), terminal, locked
     )
     for iid in skipped:
         jobs.discard(project, iid, ordinary_only=True)
@@ -601,10 +618,15 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=(), recent_s
     for iid, sha in pending.items():
         if iid in skipped or iid in unchecked or not sha:
             continue
-        status = inspect_report(
+        # A GitLab merge lock is transient. Keep the observed head and
+        # original eligibility window without reviewing it mid-transition.
+        status = "deferred" if iid in locked else inspect_report(
             project, iid, sha, current=iid in observed, closed=iid in terminal,
-            since=cutoffs.get(iid),
+            since=cutoffs.get(iid), limited=limited,
         )
+        if status == "limited":
+            limited = True
+            status = "deferred"
         if status != "ready":
             jobs.discard(project, iid, ordinary_only=True)
             if status == "deferred":
@@ -624,7 +646,7 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=(), recent_s
         state["deferred"] = deferred
     unresolved = {
         iid: cutoff for iid, cutoff in cutoffs.items()
-        if iid in unchecked or (iid in terminal and iid in blocked)
+        if iid in unchecked or (iid in blocked and (iid in terminal or iid in locked))
     }
     if unresolved:
         state["recent_since"] = unresolved
