@@ -248,9 +248,11 @@ def review(project, iid, sha, path):
             mode = "合并基准变更，重新全量核对"
     repo = Snapshot(project, base, start, sha)
     platform = project.policy.platform
-    changed, patch = repo.changes(start, sha)
     is_fork = str(iid) in project.policy.fork_approvals
     use_agent = project.policy.review_mode == "agent" and not is_fork
+    changed, patch = repo.changes(
+        start, sha, preview=AGENT_PATCH_PREVIEW_LIMIT if use_agent else None
+    )
     if project.policy.review_mode == "agent" and is_fork:
         log.info("REVIEW_AGENT_FORK_FALLBACK %s sha=%s", label, sha)
     docs, omitted = ({}, []) if use_agent else repo.context(base, sha, changed)
