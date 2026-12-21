@@ -61,6 +61,25 @@ class Inputs(unittest.TestCase):
         self.assertIn("head/cards/guide.md", docs)
         self.assertEqual(docs["head/parse.py"], "value = 1")
 
+    def test_bounded_diff_and_binary_after_preview(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.object(context, "DATA", root):
+            repo = context.Snapshot(Mock(id=7, policy=Policy("team/demo", 7)))
+        base = repo.git("write-tree").strip()
+        files = root / "files"
+        files.mkdir()
+        (files / "a.txt").write_text("a\n" * 100000)
+        (files / "z.bin").write_bytes(b"\0abc")
+        repo.git(f"--work-tree={files}", "add", "-A")
+        head = repo.git("write-tree").strip()
+        with patch.object(context, "STATIC_DIFF_LIMIT", 512):
+            with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+                repo.changes(base, head)
+        _, preview = repo.changes(base, head, preview=32)
+        self.assertEqual(len(preview), 33)
+        self.assertNotIn("Binary files", preview)
+        self.assertTrue(repo.has_binary(base, head))
+
     def test_model_is_read_only_and_receives_no_repository_tokens(self):
         def fake_codex(cmd, *, env, **kwargs):
             self.assertNotIn("GITHUB_TOKEN_7", env)
@@ -100,6 +119,21 @@ class Review(unittest.TestCase):
         path = self.root / f"{head}.md"
         worker.review(self.project, "1", head, path)
         return path
+
+    def test_oversize_static_retry_requires_different_comparison_or_mode(self):
+        from dataclasses import replace
+
+        self.snapshot.return_value.changes.side_effect = Failure("static_diff_too_large")
+        path = self.root / f"{FIRST}.md"
+        with self.assertRaisesRegex(Failure, "static_diff_too_large"):
+            self.review(FIRST)
+        with patch.object(worker, "report_path", return_value=path):
+            self.assertFalse(worker.needs_work(self.project, "1", FIRST))
+            self.project.policy = replace(self.project.policy, review_mode="agent")
+            self.assertTrue(worker.needs_work(self.project, "1", FIRST))
+            self.project.policy = replace(self.project.policy, review_mode="static")
+            self.project.versions.return_value[0]["base_commit_sha"] = NEXT
+            self.assertTrue(worker.needs_work(self.project, "1", FIRST))
 
     def test_incremental_history_suppresses_duplicates_and_preserves_finding_id(self):
         self.review(FIRST, ISSUE)
