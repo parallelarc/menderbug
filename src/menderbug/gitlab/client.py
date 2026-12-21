@@ -23,6 +23,11 @@ def _request(path, token, payload=None, method=None):
     # Never follow redirects with project credentials.
     conn = http.client.HTTPSConnection(HOST, timeout=30)
     try:
+        try:
+            conn.connect()
+        except OSError as exc:
+            exc.before_send = True
+            raise
         conn.request(
             method or ("GET" if payload is None else "POST"),
             path,

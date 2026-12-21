@@ -74,7 +74,7 @@ def _resume(project, iid, cycle):
     return None
 
 
-def poll(project, iid, rec, bot, assigned):
+def poll(project, iid, rec, bot, assigned, issue=None):
     """Poll linked requests even after platform auto-close removes the assigned Issue."""
     cycle = rec["cycle"]
     phase = cycle["phase"]
@@ -85,6 +85,8 @@ def poll(project, iid, rec, bot, assigned):
     except Stale:
         return None
     terminal = _terminal(row)
+    expected = cycle.get("issue_fp") or rec.get("approved_issue_fp")
+    changed_issue = issue and expected and worker.issue_fingerprint(issue) != expected
     changed_base = cycle.get("target") != _target(row)
     if terminal and phase == terminal and cycle.get("retry_after", 0) > time.time():
         return None
@@ -112,7 +114,7 @@ def poll(project, iid, rec, bot, assigned):
         if phase == "assignment_failed" and not cycle.get("outbox") and not project.is_assigned(row, bot=bot):
             return None
         if head == cycle["head"]:
-            if phase == "ready" and not changed_base and not cycle.get("outbox") and not project.conflicted(row):
+            if phase == "ready" and not changed_base and not changed_issue and not cycle.get("outbox") and not project.conflicted(row):
                 return None
             if phase in ("paused", "assignment_failed") and not cycle.get("outbox") and not _resume(project, iid, cycle):
                 return None
@@ -140,6 +142,19 @@ class Turn:
         self.number = rec["pr_number"]
         self.c = rec["cycle"]
         self.bot = {"id": self.c["bot_id"]}
+        if "issue_fp" not in self.c and rec.get("approved_issue_fp"):
+            self.c["issue_fp"] = rec["approved_issue_fp"]
+        if self.c["phase"] == "pushing" and "count_on_confirmation" not in self.c:
+            # Earlier versions differed on whether entering pushing consumed
+            # a round. Reconstruct successful repairs since the last resume.
+            completed = 0
+            for event in reversed(self.c["history"]):
+                if event["role"] == "maintainer":
+                    break
+                if event["role"] == "developer" and "responses" in event and isinstance(event.get("checks"), str):
+                    completed += 1
+            self.c["round"] = completed
+            self.c["count_on_confirmation"] = True
 
     def save(self):
         worker._save_issue_record(self.project, self.iid, self.rec)
@@ -167,7 +182,8 @@ class Turn:
         ):
             raise Stale
         if self.c["phase"] not in ("paused", "assignment_failed"):
-            if self.c.get("issue_fp") and worker.issue_fingerprint(issue) != self.c["issue_fp"]:
+            reconciling = initial and self.c["phase"] == "pushing" and head != self.c["head"]
+            if not reconciling and self.c.get("issue_fp") and worker.issue_fingerprint(issue) != self.c["issue_fp"]:
                 raise RequirementsChanged
             if not initial and self.c.get("target") and self.c["target"] != _target(row):
                 raise Stale
@@ -317,10 +333,10 @@ class Turn:
                 self.pause("独立复核仍有争议，请决定是否接受反例或调整实现。", discussions=notes)
             elif c["round"] >= p.policy.issue_repair_rounds:
                 self.pause("已达修复轮次上限，请决定剩余问题的处理方式。", discussions=notes)
-            elif prior and prior.keys() == pending.keys() and c.get("stalled"):
+            elif c.get("after_repair") and prior and prior.keys() == pending.keys() and c.get("stalled"):
                 self.pause("连续两次修复未减少相同的待处理项，请确认修改方案。", discussions=notes)
             else:
-                c["stalled"] = bool(prior and prior.keys() == pending.keys())
+                c["stalled"] = bool(c.pop("after_repair", False) and prior and prior.keys() == pending.keys())
                 self.transition("repair", notes)
                 return
         else:
@@ -339,9 +355,11 @@ class Turn:
         c = self.c
         c.pop("proposal", None)
         c["head"] = proposal["sha"]
+        c.pop("target", None)
         if c["phase"] != "pushing" or c.pop("count_on_confirmation", False):
             c["round"] += 1
         c["history"].append(proposal)
+        c["after_repair"] = True
         notes = [
             (key, f"**开发回复 {key} · {proposal['checks']}**\n\n{self.text(evidence)}")
             for key, evidence in proposal["responses"].items()
@@ -444,6 +462,7 @@ class Turn:
             c["head"] = head
             c.pop("proposal", None)
             c["stalled"] = False
+            c["after_repair"] = False
             if c["phase"] in ("paused", "assignment_failed"):
                 # Never bind an old review or a reply to a new revision.
                 c["outbox"] = [item for item in c.get("outbox", []) if item[0] == "issue"]
@@ -476,10 +495,12 @@ class Turn:
             c["issue_fp"] = worker.issue_fingerprint(p.issue(self.iid))
             c.pop("target", None)
             c.pop("dispute", None)
-            c.update(round=0, stalled=False, watermark=int(note["id"]))
+            c.update(round=0, stalled=False, after_repair=False, watermark=int(note["id"]))
             self.transition("review")
         if p.conflicted(row):
             notices = [n for n in c.get("outbox", []) if n[0] == "request" and "旧版通过结论已失效" in n[1]]
+            if notices:
+                notices = [("request", "旧版通过结论已失效，分支冲突导致复审暂停。请先解决冲突。")]
             self.pause("源分支与目标分支冲突，请先解决冲突。", discussions=notices)
         self.flush()
         if c["phase"] in ("review", "repair"):
@@ -500,7 +521,8 @@ def advance(project, iid, record):
     except RequirementsChanged:
         saved = worker.load_state(project)["issues"][iid]
         turn = Turn(project, iid, saved)
-        turn.pause("Issue 正文已改变。请核对原验收条件，确认仍按原需求执行后再继续。")
+        turn.pause("Issue 正文已改变。请核对原验收条件，确认仍按原需求执行后再继续。",
+                   assignment=turn.c["phase"] in ("assign", "assigning", "assignment_failed"))
         return
     except Stale:
         return

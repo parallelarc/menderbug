@@ -40,7 +40,9 @@ def sha(value):
 def request(token, path, payload=None, method=None, cache=None):
     quota = hashlib.sha256(token.encode()).digest()
     if BACKOFF.get(quota, 0) > time.time():
-        raise RateLimited(BACKOFF[quota])
+        error = RateLimited(BACKOFF[quota])
+        error.before_send = True
+        raise error
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "menderbug",
@@ -60,6 +62,7 @@ def request(token, path, payload=None, method=None, cache=None):
         except OSError as exc:
             conn.close()
             if not isinstance(exc, ssl.SSLEOFError) or attempt == 3:
+                exc.before_send = True
                 raise
             log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
             time.sleep(attempt)
@@ -87,7 +90,9 @@ def request(token, path, payload=None, method=None, cache=None):
                 if reset.isdecimal() and res.getheader("X-RateLimit-Remaining") == "0":
                     until = max(until, int(reset) + 1)
                 BACKOFF[quota] = until
-                raise RateLimited(until)
+                error = RateLimited(until)
+                error.before_send = True
+                raise error
         if not 200 <= res.status < 300:
             raise Failure(f"github_http_{res.status}")
         data = json.load(res)
