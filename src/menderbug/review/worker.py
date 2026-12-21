@@ -525,6 +525,10 @@ def work_status(project, iid, sha, *, current):
     return "ready" if publish else "skip"
 
 
+def oversize_request(project, iid, sha):
+    return bool(_valid_sha(sha) and report_path(project, iid, sha).with_suffix(".oversize").is_file())
+
+
 def recheck_missing(project, pending, observed, skipped, after):
     # Most of these requests have already closed. Limit detail requests per
     # scan and remember progress even if the provider asks us to back off.
@@ -533,18 +537,28 @@ def recheck_missing(project, pending, observed, skipped, after):
     for iid in missing[: project.policy.queue_limit]:
         after = int(iid)
         try:
-            if project.policy.provider == "github":
-                row = project.pull(iid)
-                head = row["head"]["sha"]
-            else:
-                row = project.get(f"/{int(iid)}")
-                head = row["sha"]
+            row = project.pull(iid)
+            # A merged PR can still have its former assignees. Retire it
+            # even when deletion of the source branch removed its head.
+            closed = row["state"] in ("closed", "merged") or row.get("merged_at") or row.get("merged") is True
+            if closed:
+                # GitLab also records the last revision of short-lived MRs.
+                # Preserve that behavior for previously unreviewed changes.
+                if project.policy.provider == "github" or oversize_request(project, iid, pending[iid]):
+                    unchecked.pop(iid)
+                    skipped.add(iid)
+                    continue
+            elif row["state"] != project.policy.open_state:
+                raise Failure("unknown_request_state")
+            head = project.policy.request_head(row)
+            if not _valid_sha(head):
+                raise Failure("invalid_request_head")
             allowed = (
                 not is_draft(row)
                 and project.is_assigned(row)
                 and project.policy.trusted(iid, head, row)
             )
-        except (Failure, OSError, ValueError, KeyError, TypeError) as exc:
+        except (Failure, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             if isinstance(exc, Failure) and str(exc) in (
                 "github_http_404",
                 "gitlab_http_404",

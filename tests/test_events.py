@@ -125,6 +125,52 @@ class Events(unittest.TestCase):
                     versions.return_value = [{"id": 1, "head_commit_sha": B, "base_commit_sha": C}]
                     self.assertCountEqual(self.scan(provider, rows), [("1", B), ("2", C)])
 
+    def test_closed_oversize_requests_are_retired_before_mode_switch(self):
+        for provider, cls in (("github", github.GitHubProject), ("gitlab", gitlab.GitLabProject)):
+            with self.subTest(provider=provider), patch.object(worker, "jobs", ReviewQueue()):
+                self.scan(provider, [])
+                rows = [request(provider, B)]
+                self.assertEqual(self.scan(provider, rows), [("1", B)])
+                project, iid, sha, path = worker.jobs.get()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.with_suffix(".oversize").write_text(f"{A} {A} 8388608")
+                worker.jobs.task_done(project, iid)
+                versions = [{"id": 1, "head_commit_sha": B, "base_commit_sha": A}]
+                closed = dict(rows[0], state="closed" if provider == "github" else "merged")
+                with (
+                    patch.object(cls, "versions", return_value=versions),
+                    patch.object(cls, "pull", return_value=closed) as detail,
+                ):
+                    self.assertEqual(self.scan(provider, rows), [])
+                    self.assertEqual(self.scan(provider, []), [])
+                    self.assertEqual(self.scan(provider, [], review_mode="agent"), [])
+                    detail.assert_called_once_with(iid)
+                    self.assertEqual(self.scan(provider, rows, review_mode="agent"), [("1", B)])
+
+    def test_gitlab_merged_oversize_in_recent_updates_cannot_restart_agent_review(self):
+        self.scan("gitlab", [])
+        row = request("gitlab", B)
+        self.scan("gitlab", [row])
+        project, iid, sha, path = worker.jobs.get()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.with_suffix(".oversize").write_text(f"{A} {A} 8388608")
+        worker.jobs.task_done(project, iid)
+
+        def pages(query):
+            return [dict(row, state="merged")] if "state=all" in query else []
+
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True,
+                        review_mrs="all", review_mode="agent")
+        restarted = gitlab.GitLabProject(policy, 7)
+        with patch.object(gitlab.GitLabProject, "pages", side_effect=pages):
+            session = listener.Listener(Mock(), restarted)
+            session.refresh("connect")
+            session.reconcile()
+            self.assertFalse(worker.jobs.waiting)
+        with patch.object(gitlab.GitLabProject, "pull") as detail:
+            self.assertEqual(self.scan("gitlab", [], review_mode="agent"), [])
+            detail.assert_not_called()
+
     def test_unconfirmed_delivery_lookup_failure_only_defers_matching_head(self):
         with (
             patch.object(issues, "DATA", paths.DATA),

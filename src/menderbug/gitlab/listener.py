@@ -110,6 +110,7 @@ class Listener:
         closed_after_draft = set()
         closed_after_unassigned = set()
         blocked = set()
+        retired = set()
         for row in updated:
             iid = str(row["iid"])
             if is_draft(row):
@@ -122,6 +123,11 @@ class Listener:
                 continue
             if not self.project.policy.trusted(iid, row["sha"], row):
                 blocked.add(iid)
+                continue
+            if row.get("state") in ("closed", "merged") and worker.oversize_request(
+                self.project, iid, row["sha"]
+            ):
+                retired.add(iid)
                 continue
             if (
                 iid in drafts
@@ -168,7 +174,7 @@ class Listener:
                 blocked.add(iid)
             elif iid in pending or mr["sha"] != mr["baseline"]:
                 pending[iid] = mr["sha"]
-        skipped = drafts | unassigned | blocked
+        skipped = drafts | unassigned | blocked | (retired - self.state.keys())
         observed = self.state.keys() | {str(row["iid"]) for row in updated}
         state = worker.plan(
             self.project,
