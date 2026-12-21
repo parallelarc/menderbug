@@ -9,6 +9,7 @@ from menderbug.projects import HOST, Failure
 from menderbug.review.context import Snapshot
 
 SHA = r"[0-9a-f]{40}"
+HOME_COMPONENT = re.compile(r"[/／](?:Users|home)/", re.I)
 ENTRY = re.compile(
     r"^### \[(P[0-3])\] \[([VS]\d+-\d+)\] ([^\n]+)\n\n"
     r"\*\*(新增|复发|风险加重|已修复)\*\* · `([^`\n]+):([1-9]\d*)`(（删除行）)?\n\n([^\n]+)",
@@ -22,6 +23,11 @@ def plain(value):
 
 
 def prose(value):
+    if HOME_COMPONENT.search(value):
+        # Keep path segments together. Inserting inline code around an
+        # identifier would be indistinguishable from user-supplied markup.
+        text = plain(value)
+        return text.replace("/", "／", 1) if text.startswith("/") else text
     # Format simple identifiers without letting model text inject Markdown or commands.
     parts = re.split(
         r"([a-zA-Z]\w*(?:\.\w+)*(?:\(\)|=\d+)?|\d+)", value, flags=re.ASCII
@@ -38,14 +44,13 @@ def prose(value):
 def _has_local_home(body, host):
     # Only exempt syntactically relative paths and repository blob links.
     # An absolute path, command flag or file URI still requires inspection.
-    if not re.search(r"(?i)[/／](?:Users|home)/", body):
+    if not HOME_COMPONENT.search(body):
         return False
-    # Reconstruct only the escapes inserted by plain() and the identifier
-    # spans inserted by prose(). Keep slashes and absolute path boundaries.
+    # Undo Markdown escaping only. Backticks always delimit tokens, even
+    # when a complete inline identifier precedes an absolute path.
     text = re.sub(r"\\([_\x60])", r"\1", body)
-    text = re.sub(r"\x60([a-zA-Z]\w*(?:\.\w+)*)\x60", r"\1", text, flags=re.ASCII)
     for token in re.split(r"[\s\x60'\"<>()\[\]，。；、：]+", text):
-        if not re.search(r"(?i)[/／](?:Users|home)/", token):
+        if not HOME_COMPONENT.search(token):
             continue
         if host and re.fullmatch(
             rf"https://{re.escape(host)}/[\w./-]+/blob/{SHA}/[^?#]+#L[0-9]+", token
@@ -83,7 +88,8 @@ class Finding:
         return self.kind == "已修复"
 
     def message(self):
-        text = prose(self.detail)
+        checked(self.title)
+        text = prose(checked(self.detail))
         if not self.fixed:
             text = re.sub(
                 r"([。！？，])建议[：:]?",

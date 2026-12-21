@@ -71,6 +71,24 @@ class Publication(unittest.TestCase):
                 with self.assertRaisesRegex(Failure, "manual_check"):
                     notes.checked(render(absolute), "github.com")
 
+    def test_user_inline_code_cannot_hide_following_absolute_paths(self):
+        from menderbug.issues import messages
+
+        for prefix in ("cat", "show_file"):
+            for absolute in ("/home/alice/config", "/Users/alice/my_config"):
+                raw = chr(96) + prefix + chr(96) + absolute
+                with self.subTest(raw=raw):
+                    finding = notes.Finding("P2", "V1-1", "路径", "新增", "app.py",
+                                            7, False, raw, HEAD, BASE)
+                    with self.assertRaisesRegex(Failure, "manual_check"):
+                        finding.message()
+                    for check in (messages.safe_outbound_text, messages.check_outbound_field):
+                        with self.assertRaisesRegex(Failure, "manual_check"):
+                            check(raw, "github.com")
+                    for rendered in (notes.plain(raw), notes.prose(raw)):
+                        with self.assertRaisesRegex(Failure, "manual_check"):
+                            notes.checked(rendered, "github.com")
+
     def test_readback_failure_retries_without_posting_a_second_summary(self):
         summary = self.plan.summary()
         self.assertNotIn("codex", summary.lower())
