@@ -159,12 +159,15 @@ def managed_request(project, iid, sha=None):
     return False
 
 
-def inspect_report(project, iid, sha, *, current=True, recovery=False, closed=False):
+def inspect_report(project, iid, sha, *, current=True, recovery=False, closed=False, since=None):
     """Keep an unreadable report intact for retry without stopping a scan."""
     path = report_path(project, iid, sha)
     try:
-        if closed and path.with_suffix(".oversize").is_file():
-            return "skip"
+        if closed:
+            if path.with_suffix(".oversize").is_file():
+                return "skip"
+            if since is not None and not project.recent_version(iid, sha, since):
+                return "skip"
         if managed_request(project, iid, sha):
             return "skip"
         if recovery:
@@ -584,10 +587,11 @@ def recheck_missing(project, pending, observed, skipped, after, terminal):
     return unchecked, after
 
 
-def plan(project, pending, observed, skipped, *, checkpoint, closed=()):
+def plan(project, pending, observed, skipped, *, checkpoint, closed=(), recent_since=None):
     """Build the next checkpoint, including a bounded batch for the worker."""
     pending = {i: h for i, h in pending.items() if project.policy.allows(i)}
     terminal = set(closed)
+    cutoffs = recent_since or {}
     unchecked, after = recheck_missing(
         project, pending, observed, skipped, checkpoint.get("recheck_after", 0), terminal
     )
@@ -598,7 +602,8 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=()):
         if iid in skipped or iid in unchecked or not sha:
             continue
         status = inspect_report(
-            project, iid, sha, current=iid in observed, closed=iid in terminal
+            project, iid, sha, current=iid in observed, closed=iid in terminal,
+            since=cutoffs.get(iid),
         )
         if status != "ready":
             jobs.discard(project, iid, ordinary_only=True)
@@ -617,6 +622,12 @@ def plan(project, pending, observed, skipped, *, checkpoint, closed=()):
     deferred.update(blocked)
     if deferred:
         state["deferred"] = deferred
+    unresolved = {
+        iid: cutoff for iid, cutoff in cutoffs.items()
+        if iid in unchecked or (iid in terminal and iid in blocked)
+    }
+    if unresolved:
+        state["recent_since"] = unresolved
     return state
 
 

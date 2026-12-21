@@ -93,6 +93,9 @@ class Listener:
         pending = dict(snapshot.get("pending", []))
         pending.update(snapshot.get("deferred", {}))
         pending.update(departed or {})
+        # Keep the original eligibility window for a failed final-version
+        # lookup even after the project-wide synchronization cursor advances.
+        recent_since = dict(snapshot.get("recent_since", {}))
         updated = []
         if self.full_review:
             updated = list(
@@ -150,12 +153,11 @@ class Listener:
                 if iid in pending or row["sha"] != baseline:
                     pending[iid] = row["sha"]
                 continue
-            if iid in pending or any(
-                version["head_commit_sha"] == row["sha"]
-                and datetime.fromisoformat(version["created_at"]) >= since
-                for version in self.project.pages(f"/{iid}/versions")
-            ):
-                pending[iid] = row["sha"]
+            if iid not in closed:
+                continue
+            if iid not in pending:
+                recent_since[iid] = since.isoformat()
+            pending[iid] = row["sha"]
         if self.full_review and (updated or drafts or unassigned):
             self.refresh("reconcile")
         # The open-MR refresh may be newer than the updated-since response.
@@ -180,6 +182,7 @@ class Listener:
             skipped,
             checkpoint=snapshot,
             closed=closed - self.state.keys(),
+            recent_since=recent_since,
         )
         # Keep in-scope draft/unassigned transitions even if the MR leaves the open list
         # before the first project-wide scan. Only that scan advances "since".

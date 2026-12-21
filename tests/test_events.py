@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -188,6 +189,68 @@ class Events(unittest.TestCase):
         with patch.object(gitlab.GitLabProject, "pull") as detail:
             self.assertEqual(self.scan("gitlab", [], review_mode="agent"), [])
             detail.assert_not_called()
+
+    def test_overlapping_gitlab_updates_filter_closed_heads_before_querying_versions(self):
+        self.scan("gitlab", [])
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        marker = worker.report_path(project, "1", B).with_suffix(".oversize")
+        marker.parent.mkdir(parents=True)
+        marker.write_text(f"{A} {A} 8388608")
+        archived = dict(request("gitlab", B), state="merged")
+        current = request("gitlab", C, number=2)
+        calls = []
+
+        def pages(query):
+            if query.startswith("/"):
+                calls.append(query)
+                return [{}]
+            return [archived, current] if "state=all" in query else [current]
+
+        with patch.object(gitlab.GitLabProject, "pages", side_effect=pages):
+            session = listener.Listener(Mock(), project)
+            session.refresh("connect")
+            session.reconcile()
+            session.reconcile()
+        self.assertEqual(calls, [])
+        self.assertFalse(worker.jobs.handling(project, "1"))
+        self.assertTrue(worker.jobs.handling(project, "2"))
+
+    def test_bad_recent_version_isolated_and_original_cutoff_retained_after_restart(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        recent = dict(request("gitlab", B), state="merged")
+        older = dict(request("gitlab", C, number=2), state="closed")
+        current = request("gitlab", A, number=3)
+        resolved = False
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime(2026, 1, 1, tzinfo=UTC)
+        with patch.object(listener, "datetime", clock):
+            self.scan("gitlab", [])
+
+        def pages(query):
+            if query.startswith("/"):
+                if not resolved:
+                    return [{}]
+                return [{"head_commit_sha": B, "created_at": "2026-01-01T00:00:01Z"},
+                        {"head_commit_sha": C, "created_at": "2000-01-01T00:00:00Z"}]
+            if "state=all" in query and not resolved:
+                return [recent, older, current]
+            return [current]
+
+        with (
+            patch.object(gitlab.GitLabProject, "pages", side_effect=pages),
+            patch.object(gitlab.GitLabProject, "pull", side_effect={"1": recent, "2": older}.__getitem__),
+            patch.object(listener, "datetime", clock),
+        ):
+            for resolved in (False, False, True):
+                session = listener.Listener(Mock(), project)
+                session.refresh("connect")
+                session.reconcile()
+                self.assertTrue(worker.jobs.handling(project, "3"))
+                self.assertFalse(worker.jobs.handling(project, "2"))
+                self.assertEqual(worker.jobs.handling(project, "1"), resolved)
+                clock.now.return_value = datetime(2026, 1, 2, tzinfo=UTC)
 
     def test_gitlab_unreadable_final_marker_defers_only_that_request(self):
         self.scan("gitlab", [])

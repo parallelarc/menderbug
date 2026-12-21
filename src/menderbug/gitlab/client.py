@@ -5,8 +5,10 @@ import hashlib
 import http.client
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import quote
 
 from menderbug.paths import DATA
@@ -134,6 +136,16 @@ class GitLabProject:
     @property
     def state_file(self):
         return DATA / f"{self.id}.json"
+
+    def recent_version(self, iid, head, since):
+        cutoff = datetime.fromisoformat(since)
+        for version in self.pages(f"/{iid}/versions"):
+            sha = version.get("head_commit_sha") if isinstance(version, dict) else None
+            if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
+                raise Failure("invalid_gitlab_version")
+            if sha == head and datetime.fromisoformat(version["created_at"]) >= cutoff:
+                return True
+        return False
 
     def versions(self, iid, head=None):
         return self.pages(f"/{iid}/versions")
