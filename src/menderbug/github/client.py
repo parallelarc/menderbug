@@ -461,18 +461,29 @@ class GitHubProject:
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
-        self.verify()
-        res = self.api(
-            "/pulls",
-            {
-                "title": title,
-                "head": head_branch,
-                "base": base_branch,
-                "body": body,
-                "draft": False,
-            },
-            "POST",
-        )
+        try:
+            self.verify()
+        except (Failure, OSError) as exc:
+            exc.before_send = True
+            raise
+        try:
+            res = self.api(
+                "/pulls",
+                {
+                    "title": title,
+                    "head": head_branch,
+                    "base": base_branch,
+                    "body": body,
+                    "draft": False,
+                },
+                "POST",
+            )
+        except Failure as exc:
+            # Only explicit rejections here. A later read-back failure cannot
+            # tell us whether creation succeeded.
+            if str(exc) in {f"github_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
+                exc.before_send = True
+            raise
         if self.policy.author_id(res) != self.identity()["id"]:
             raise Failure("pull_request_author_mismatch")
         number = str(res["number"])

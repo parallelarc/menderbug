@@ -18,6 +18,14 @@ class Stale(Exception):
     """Eligibility or revision changed. Discard the turn without consuming a retry."""
 
 
+class RequirementsChanged(Exception):
+    pass
+
+
+def _target(row):
+    return (row.get("base") or {}).get("sha") or (row.get("diff_refs") or {}).get("base_sha")
+
+
 def _request(project, iid, rec, bot):
     cycle = rec["cycle"]
     if (
@@ -78,7 +86,8 @@ def poll(project, iid, rec, bot, assigned):
     except Stale:
         return None
     terminal = _terminal(row)
-    if not terminal and phase == "ready" and head != cycle["head"]:
+    changed_base = cycle.get("target") != _target(row)
+    if not terminal and phase == "ready" and (head != cycle["head"] or changed_base):
         # Revoke the decision during discovery, even if the queue is full or the PR is now a draft.
         def revoke(state):
             current = state["issues"].get(iid, {}).get("cycle")
@@ -102,7 +111,7 @@ def poll(project, iid, rec, bot, assigned):
         if phase == "assignment_failed" and not cycle.get("outbox") and not project.is_assigned(row, bot=bot):
             return None
         if head == cycle["head"]:
-            if phase == "ready" and not cycle.get("outbox") and not project.conflicted(row):
+            if phase == "ready" and not changed_base and not cycle.get("outbox") and not project.conflicted(row):
                 return None
             if phase in ("paused", "assignment_failed") and not cycle.get("outbox") and not _resume(project, iid, cycle):
                 return None
@@ -139,7 +148,8 @@ class Turn:
         p.verify()
         self.bot = p.identity()
         row, head = _request(p, self.iid, self.rec, self.bot)
-        if not worker.is_open_and_assigned(p, p.issue(self.iid), self.c["bot_id"]):
+        issue = p.issue(self.iid)
+        if not worker.is_open_and_assigned(p, issue, self.c["bot_id"]):
             raise Stale
         if not initial and head != self.c["head"]:
             raise Stale
@@ -155,6 +165,11 @@ class Turn:
                 and not p.is_assigned(row, bot=self.bot))
         ):
             raise Stale
+        if self.c["phase"] not in ("paused", "assignment_failed"):
+            if self.c.get("issue_fp") and worker.issue_fingerprint(issue) != self.c["issue_fp"]:
+                raise RequirementsChanged
+            if not initial and self.c.get("target") and self.c["target"] != _target(row):
+                raise Stale
         if p.remote_branch_sha(self.rec["branch"]) != head:
             raise Stale
         if not initial and p.conflicted(row) and self.c["phase"] in ("review", "repair", "ready", "pushing"):
@@ -266,7 +281,9 @@ class Turn:
 
     def review(self, row):
         c, p, head = self.c, self.project, self.c["head"]
+        c["target"] = _target(row)
         base = p.review_base(row)
+        c["merge_base"] = base
         repo = context.Snapshot(p, base, head)
         self.live()
         proof = checks.verify(repo, p.id, head, before_send=self.live)
@@ -409,7 +426,10 @@ class Turn:
             return
         if c["phase"] == "pushing" and head == c["proposal"]["sha"]:
             self.complete_repair(c["proposal"])
-        elif head != c["head"] or c["phase"] == "superseded":
+        elif (head != c["head"] or c["phase"] == "superseded"
+              or (c["phase"] in ("ready", "review", "repair") and c.get("target")
+                  and _target(row) != c["target"])):
+            c.pop("target", None)
             was_ready = c["phase"] in ("ready", "superseded")
             c["head"] = head
             c.pop("proposal", None)
@@ -441,6 +461,8 @@ class Turn:
                 "role": "maintainer", "sha": head, "comment_id": note["id"],
                 "summary": agent.redact_sensitive(note["body"])[:worker.MAX_COMMENT_CHARS],
             })
+            c["issue_fp"] = worker.issue_fingerprint(p.issue(self.iid))
+            c.pop("target", None)
             c.pop("dispute", None)
             c.update(round=0, stalled=False, watermark=int(note["id"]))
             self.transition("review")
@@ -462,6 +484,11 @@ def advance(project, iid, record):
     turn = Turn(project, iid, record)
     try:
         turn.run()
+    except RequirementsChanged:
+        saved = worker.load_state(project)["issues"][iid]
+        turn = Turn(project, iid, saved)
+        turn.pause("Issue 正文已改变。请核对原验收条件，确认仍按原需求执行后再继续。")
+        return
     except Stale:
         return
     except ERRORS as error:
@@ -478,7 +505,7 @@ def advance(project, iid, record):
             row, head = turn.live(initial=True)
             if head != c["head"] or (_terminal(row) and c["phase"] not in TERMINAL):
                 return
-        except Stale:
+        except (Stale, RequirementsChanged):
             return
         except ERRORS:
             pass

@@ -383,8 +383,9 @@ def scan(project):
     from menderbug.issues import cycle
 
     assigned = project.assigned_issues(bot)
+    snapshot = load_state(project)
     linked = {
-        iid: rec for iid, rec in load_state(project)["issues"].items()
+        iid: rec for iid, rec in snapshot["issues"].items()
         if rec.get("cycle") and rec.get("status") == "pr_opened"
     }
     followups = []
@@ -440,7 +441,14 @@ def scan(project):
             continue
         snapshots[iid] = (issue, conv_fp, legacy_fp, trusted_author, recovered, replies)
 
-    for iid, rec in linked.items():
+    # Bound per-scan API fan-out even with many requests awaiting a human.
+    keys = sorted(iid for iid, rec in linked.items()
+                  if rec["cycle"]["phase"] not in cycle.TERMINAL or rec["cycle"].get("outbox"))
+    cursor = snapshot.get("cycle_cursor", "")
+    keys = [i for i in keys if i > cursor] + [i for i in keys if i <= cursor]
+    batch = keys[:min(10, project.policy.queue_limit)]
+    for iid in batch:
+        rec = linked[iid]
         try:
             trigger = cycle.poll(project, iid, rec, bot, iid in seen)
             if trigger:
@@ -452,6 +460,8 @@ def scan(project):
             log.warning("ISSUE_FOLLOWUP_UNAVAILABLE project=%s #%s", project.id, iid)
 
     def _merge(state):
+        if len(batch) < len(keys):
+            state["cycle_cursor"] = batch[-1]
         records = state["issues"]
         candidates = list(followups)
         ack_targets = []
@@ -1246,13 +1256,19 @@ def _deliver_commit(spec: DeliverySpec):
                 raise Failure("request_creation_unconfirmed")
             origin["creating"] = True
             _save_issue_record(project, iid, saved)
-        pr_num, pr_url = project.create_pull_request(
-            spec.pr_title,
-            spec.branch,
-            spec.default_branch,
-            spec.pr_body,
-            expected_sha=spec.commit_sha,
-        )
+        try:
+            pr_num, pr_url = project.create_pull_request(
+                spec.pr_title,
+                spec.branch,
+                spec.default_branch,
+                spec.pr_body,
+                expected_sha=spec.commit_sha,
+            )
+        except (Failure, OSError) as exc:
+            if origin and getattr(exc, "before_send", False):
+                origin.pop("creating", None)
+                _save_issue_record(project, iid, saved)
+            raise
     if not isinstance(pr_url, str) or not pr_url.startswith(host_prefix):
         raise Failure("invalid_pull_request_url")
     done_body = format_done_comment(
@@ -1285,6 +1301,7 @@ def _deliver_commit(spec: DeliverySpec):
         pending["cycle"] = {
             "phase": "assign", "project": project.id, "issue": iid, "bot_id": bot_id,
             "head": spec.commit_sha, "requirements": origin["requirements"],
+            "issue_fp": turn.issue_fp,
             "history": [{"role": "developer", "sha": spec.commit_sha,
                          "summary": spec.summary, "checks": spec.checks_status}],
             "findings": {}, "threads": {}, "round": 0, "sequence": 0,
