@@ -28,7 +28,11 @@ def prose(value):
         # identifier would be indistinguishable from user-supplied markup.
         text = plain(value)
         return text.replace("/", "／", 1) if text.startswith("/") else text
-    # Format simple identifiers without letting model text inject Markdown or commands.
+    return _inline_prose(value)
+
+
+def _inline_prose(value):
+    # This was also the original renderer for details with path components.
     parts = re.split(
         r"([a-zA-Z]\w*(?:\.\w+)*(?:\(\)|=\d+)?|\d+)", value, flags=re.ASCII
     )
@@ -88,8 +92,11 @@ class Finding:
         return self.kind == "已修复"
 
     def message(self):
+        return checked(self._render(prose))
+
+    def _render(self, formatter):
         checked(self.title)
-        text = prose(checked(self.detail))
+        text = formatter(checked(self.detail))
         if not self.fixed:
             text = re.sub(
                 r"([。！？，])建议[：:]?",
@@ -97,7 +104,7 @@ class Finding:
                 text,
                 count=1,
             )
-        return checked(f"**[{self.priority}] {plain(self.title)}**\n\n{text}")
+        return f"**[{self.priority}] {plain(self.title)}**\n\n{text}"
 
 
 @dataclass
@@ -398,8 +405,26 @@ class Plan:
         return checked("\n".join(lines), self.project.policy.host)
 
     def preview(self):
+        return self._preview(Finding.message)
+
+    def original_message(self, key, original):
+        """Migrate an old rendered root only if the local finding proves its exact text."""
+        if HOME_COMPONENT.search(original):
+            for report in self.series:
+                for item in report.changes:
+                    if item.key == key and not item.fixed and item._render(_inline_prose) == original:
+                        return item.message()
+        return original
+
+    def matches_legacy_preview(self, saved):
+        # Old formatting is for byte-for-byte comparison only. The current
+        # checked preview is the only text ever staged for publication.
+        legacy = self._preview(lambda finding: finding._render(_inline_prose))
+        return saved == (legacy + "\n").encode("utf-8")
+
+    def _preview(self, render):
         sections = [self.summary()]
         for f in self.items:
             if not f.fixed:
-                sections.append(f"[行内讨论]({self.link(f)})\n\n" + f.message())
+                sections.append(f"[行内讨论]({self.link(f)})\n\n" + render(f))
         return "\n\n---\n\n".join(sections)

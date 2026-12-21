@@ -57,6 +57,7 @@ class Publisher:
         # Keep the original finding and replace only the section owned by this bot.
         divider = f"<!-- {self.plan.tag}:status:{f.key} -->"
         original = old.removesuffix(marker).partition(divider)[0].rstrip()
+        original = self.plan.original_message(f.key, original)
         commit = f"[`{f.sha[:12]}`]({self.plan.root}/commit/{f.sha})"
         label = "✓ 已修复" if f.fixed else f"[{f.priority}] {f.kind}"
         reason = "修复依据" if f.fixed else "变更依据"

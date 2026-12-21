@@ -89,6 +89,27 @@ class Publication(unittest.TestCase):
                         with self.assertRaisesRegex(Failure, "manual_check"):
                             notes.checked(rendered, "github.com")
 
+    def test_pending_note_upgrades_only_exact_legacy_preview(self):
+        item = notes.Finding("P2", "V1-1", "Guard", "新增", "parse.py",
+                             7, False, "Check src/home/my_file.py", HEAD, BASE)
+        self.report.changes.append(item)
+        plan = notes.Plan(self.project, 1, HEAD, self.path)
+        pending = self.path.with_suffix(".pending.md")
+        pending.parent.mkdir(parents=True)
+        legacy = (plan.summary() + "\n\n---\n\n[行内讨论](" + plan.link(item)
+                  + ")\n\n**[P2] Guard**\n\nCheck src/home/`my_file.py`\n")
+        for changed in (legacy.replace("Guard", "Other"), legacy + " ", legacy + "extra"):
+            pending.write_text(changed)
+            with self.assertRaisesRegex(Failure, "pending_note_changed"):
+                delivery.stage_note(plan, pending)
+            self.assertEqual(pending.read_text(), changed)
+        pending.write_text(legacy)
+        delivery.stage_note(plan, pending)
+        self.assertNotEqual(pending.read_text(), legacy)
+        self.assertEqual(pending.read_text(), plan.preview() + "\n")
+        delivery.stage_note(plan, pending)
+        self.project.api.assert_not_called()
+
     def test_readback_failure_retries_without_posting_a_second_summary(self):
         summary = self.plan.summary()
         self.assertNotIn("codex", summary.lower())
@@ -138,6 +159,38 @@ class Publication(unittest.TestCase):
         self.publish()
         self.assertTrue(self.path.with_suffix(".stale.md").is_file())
         self.project.api.assert_not_called()
+
+    def test_only_verified_legacy_root_is_migrated_before_posting_fix(self):
+        initial = notes.Finding("P2", "V1-1", "Guard", "新增", "parse.py", 7,
+                                False, "Check src/home/my_file.py", BASE, BASE)
+        prior = notes.Report(BASE, 1, BASE, "首次全量", 1, "未配置测试", [initial])
+        fixed = notes.Finding("P2", "V1-1", "Guard", "已修复", "parse.py", 7,
+                              False, "Handled.", HEAD, BASE)
+        self.report.changes.append(fixed)
+        with patch.object(notes, "reports", return_value=[prior, self.report]):
+            plan = notes.Plan(self.project, 1, HEAD, self.path)
+        old = "**[P2] Guard**\n\nCheck src/home/`my_file.py`\n\n" + plan.thread_marker(fixed)
+        note = {"id": 5, "node_id": "root", "user": ACCOUNT, "body": old}
+        self.project.pages.side_effect = [[], [note]]
+        publisher = GitHubPublisher(plan)
+        publisher.thread = Mock(return_value={"id": "thread", "isResolved": True})
+
+        def api(path, data=None, method=None):
+            if data:
+                self.assertEqual(method, "PATCH")
+                note.update(data)
+            return note
+
+        self.project.api.side_effect = api
+        with patch.dict(note, body=old.replace("Check", "Changed")):
+            with self.assertRaisesRegex(Failure, "manual_check"):
+                publisher.update(fixed, publisher.threads[fixed.key])
+            self.project.api.assert_not_called()
+        self.assertTrue(publisher.update(fixed, publisher.threads[fixed.key]))
+        self.assertTrue(note["body"].startswith(initial.message()))
+        self.assertIn(fixed.detail, note["body"])
+        self.assertTrue(publisher.update(fixed, publisher.threads[fixed.key]))
+        self.assertEqual(sum(len(c.args) > 1 for c in self.project.api.call_args_list), 1)
 
     def test_fixed_issue_edits_root_with_evidence_before_resolving(self):
         fixed = notes.Finding(

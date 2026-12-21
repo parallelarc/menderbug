@@ -17,10 +17,11 @@ DONE_EMOJI = "rocket"
 def stage_note(plan, pending):
     body = plan.preview()
     if pending.is_file():
-        saved = pending.read_text().strip()
-        if saved == body:
+        saved = pending.read_bytes()
+        if saved.strip() == body.encode("utf-8"):
             return
-        raise Failure("pending_note_changed")
+        if not plan.matches_legacy_preview(saved):
+            raise Failure("pending_note_changed")
     tmp = pending.with_suffix(".tmp")
     tmp.write_text(body + "\n")
     tmp.replace(pending)
