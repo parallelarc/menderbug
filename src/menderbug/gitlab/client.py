@@ -466,7 +466,7 @@ class GitLabProject:
             self.verify()
             account, token = identity(self)
         except (Failure, OSError) as exc:
-            exc.before_send = True
+            exc.creation_rejected = True
             raise
         try:
             res = gitlab(
@@ -477,14 +477,15 @@ class GitLabProject:
                     "source_branch": head_branch,
                     "target_branch": base_branch,
                     "description": body,
+                    "assignee_ids": [account["id"]],
                 },
                 "POST",
             )
-        except Failure as exc:
+        except (Failure, OSError) as exc:
             # Only explicit rejections here. A later read-back failure cannot
             # tell us whether creation succeeded.
-            if str(exc) in {f"gitlab_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
-                exc.before_send = True
+            if getattr(exc, "before_send", False) or str(exc) in {f"gitlab_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
+                exc.creation_rejected = True
             raise
         if self.policy.author_id(res) != account["id"]:
             raise Failure("pull_request_author_mismatch")

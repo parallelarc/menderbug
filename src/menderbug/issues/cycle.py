@@ -280,7 +280,7 @@ class Turn:
     def assign(self, row):
         p, c = self.project, self.c
         if not p.is_assigned(row, bot=self.bot):
-            if c["phase"] == "assign":
+            if c["phase"] == "assign" and p.policy.provider == "github":
                 self.transition("assigning")
                 row, _ = self.live()
                 if row_assignees(row) and not p.is_assigned(row, bot=self.bot):

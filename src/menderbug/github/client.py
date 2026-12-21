@@ -425,6 +425,15 @@ class GitHubProject:
         return row.get("mergeable") is False or row.get("mergeable_state") == "dirty"
 
     def assign_request(self, iid, bot):
+        # The cycle already persisted its one allowed attempt. Do not
+        # override an intervening assignment removal or incomplete history.
+        for event in self.pages(f"/issues/{int(iid)}/events"):
+            if not isinstance(event, dict):
+                raise Failure("invalid_assignment_event")
+            if event.get("event") == "unassigned":
+                account = event.get("assignee")
+                if not isinstance(account, dict) or account.get("id") in (None, bot["id"]):
+                    raise Failure("assignment_removed")
         self.api(f"/issues/{int(iid)}/assignees", {"assignees": [bot["login"]]}, "POST")
 
     def review_base(self, row):
@@ -469,7 +478,7 @@ class GitHubProject:
         try:
             self.verify()
         except (Failure, OSError) as exc:
-            exc.before_send = True
+            exc.creation_rejected = True
             raise
         try:
             res = self.api(
@@ -483,11 +492,11 @@ class GitHubProject:
                 },
                 "POST",
             )
-        except Failure as exc:
+        except (Failure, OSError) as exc:
             # Only explicit rejections here. A later read-back failure cannot
             # tell us whether creation succeeded.
-            if str(exc) in {f"github_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
-                exc.before_send = True
+            if getattr(exc, "before_send", False) or str(exc) in {f"github_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
+                exc.creation_rejected = True
             raise
         if self.policy.author_id(res) != self.identity()["id"]:
             raise Failure("pull_request_author_mismatch")
