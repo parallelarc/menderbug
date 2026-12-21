@@ -1962,8 +1962,7 @@ def run_worker():
         project, iid, _ = jobs.get()
         attempt_ctx = {}
         try:
-            with admission.EXECUTION_SLOTS:
-                process(project, iid, _attempt=attempt_ctx)
+            process(project, iid, _attempt=attempt_ctx)
         except (
             Failure,
             OSError,
@@ -1996,7 +1995,7 @@ def start():
     REPORTS.mkdir(parents=True, exist_ok=True)
     threads = [
         threading.Thread(target=run_worker, daemon=True, name=f"issues-{index}")
-        for index in range(admission.MAX_PARALLEL_JOBS)
+        for index in range(admission.ISSUE_WORKERS)
     ]
     for thread in threads:
         thread.start()

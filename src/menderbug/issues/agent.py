@@ -25,7 +25,7 @@ EFFORT = "high"
 MAX_CHANGED_FILES = 100
 MAX_TOTAL_CONTENT_BYTES = 2 * 1024 * 1024
 MAX_REVIEW_PROMPT_BYTES = 2 * 1024 * 1024
-# Two jobs each need a pack and a broker tar stream in the shared 512 MiB /tmp.
+# Each of up to eight jobs needs both a pack and a broker tar stream in /tmp.
 MAX_PACK_BYTES = 96 * 1024 * 1024
 RESULT_MARKER = b"AGENT_RESULT_BEGIN\n"
 PATCH_B64_PREFIX = "GIT_PATCH_BASE64:"

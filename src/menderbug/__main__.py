@@ -192,6 +192,14 @@ def monitor(pid):
     os._exit(1)
 
 
+def broker_channels(profiles, issue_projects, review_projects):
+    # Static reviews may need a channel for a configured offline test as well.
+    count = (admission.ISSUE_WORKERS if issue_projects else 0) + (
+        admission.REVIEW_WORKERS if review_projects or profiles else 0
+    )
+    return [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(count)]
+
+
 def start_broker(
     group,
     profiles,
@@ -199,8 +207,7 @@ def start_broker(
     review_projects=frozenset(),
     proxy="",
 ):
-    count = admission.MAX_PARALLEL_JOBS if issue_projects else 1
-    pairs = [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(count)]
+    pairs = broker_channels(profiles, issue_projects, review_projects)
     pid = os.fork()
     if not pid:
         for client, _ in pairs:

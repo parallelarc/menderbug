@@ -1,4 +1,4 @@
-"""Supervise repository listeners, the review worker and service health."""
+"""Supervise repository listeners, the worker pools and service health."""
 
 import fcntl
 import json
@@ -95,8 +95,9 @@ def run(policies):
     )
     wakes = {p.label: threading.Event() for p in policies}
     webhook.start(policies, wakes)
-    worker.start()
-    issue_threads = issue_worker.start() if any(p.auto_issues for p in policies) else []
+    workers = worker.start() if any(p.auto_review for p in policies) else []
+    if any(p.auto_issues for p in policies):
+        workers.extend(issue_worker.start())
     threads = [
         threading.Thread(
             target=listen,
@@ -108,7 +109,7 @@ def run(policies):
     ]
     for thread in threads:
         thread.start()
-    threads.extend(issue_threads)
+    threads.extend(workers)
     # A crashed listener or worker must not leave a silently half-running service.
     while all(t.is_alive() for t in threads):
         if all(
@@ -118,4 +119,4 @@ def run(policies):
         ):
             Path("/tmp/subscriptions-ready").touch()
         time.sleep(5)
-    raise SystemExit("listener or Issue worker thread stopped")
+    raise SystemExit("listener or worker thread stopped")

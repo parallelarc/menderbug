@@ -11,7 +11,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]
-# queue_limit = 10      # Waiting jobs per queue. All projects share two execution slots.
+# queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
 # webhook = true        # Immediate wake via signed /github webhook (127.0.0.1:8765)
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 

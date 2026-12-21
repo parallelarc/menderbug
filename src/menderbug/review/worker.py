@@ -536,115 +536,121 @@ def worker():
         try:
             for attempt in range(1, 4):
                 retry_delay = 0
-                with admission.EXECUTION_SLOTS:
-                    step = "REVIEW"
-                    try:
-                        # The author can switch back to draft while a job is waiting or retrying.
-                        project.require_head(iid, sha)
-                        review(project, iid, sha, path)
-                        comment_url = None
-                        can_notify = True
-                        if project.policy.publish == "queue" or project.policy.publishes(iid):
-                            step = "NOTE"
-                            comment_url = delivery.publish(project, iid, sha, path)
-                            if (
-                                project.policy.publishes(iid)
-                                and not path.with_suffix(".sent.md").is_file()
-                            ):
-                                can_notify = False
-                        if can_notify and project.policy.notifies_feishu(iid):
-                            step = "FEISHU"
-                            feishu.notify(project, iid, sha, path, comment_url=comment_url)
+                step = "REVIEW"
+                try:
+                    # The author can switch back to draft while a job is waiting or retrying.
+                    project.require_head(iid, sha)
+                    review(project, iid, sha, path)
+                    comment_url = None
+                    can_notify = True
+                    if project.policy.publish == "queue" or project.policy.publishes(iid):
+                        step = "NOTE"
+                        comment_url = delivery.publish(project, iid, sha, path)
+                        if (
+                            project.policy.publishes(iid)
+                            and not path.with_suffix(".sent.md").is_file()
+                        ):
+                            can_notify = False
+                    if can_notify and project.policy.notifies_feishu(iid):
+                        step = "FEISHU"
+                        feishu.notify(project, iid, sha, path, comment_url=comment_url)
+                    break
+                except (
+                    Failure,
+                    OSError,
+                    subprocess.SubprocessError,
+                    ReviewError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ) as exc:
+                    reason = (
+                        str(exc)
+                        if isinstance(exc, (ReviewError, Failure))
+                        else type(exc).__name__
+                    )
+                    if reason == "draft_mr":
+                        log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
                         break
-                    except (
-                        Failure,
-                        OSError,
-                        subprocess.SubprocessError,
-                        ReviewError,
-                        ValueError,
-                        KeyError,
-                        TypeError,
-                    ) as exc:
-                        reason = (
-                            str(exc)
-                            if isinstance(exc, (ReviewError, Failure))
-                            else type(exc).__name__
-                        )
-                        if reason == "draft_mr":
-                            log.info("DRAFT_SKIPPED %s sha=%s", project.policy.title(iid), sha)
-                            break
-                        if reason == "unassigned_mr":
-                            log.info(
-                                "UNASSIGNED_SKIPPED %s sha=%s",
-                                project.policy.title(iid),
-                                sha,
-                            )
-                            break
-                        if reason in ("untrusted_source", "superseded_head"):
-                            if reason == "superseded_head":
-                                pending = path.with_suffix(".pending.md")
-                                try:
-                                    if pending.is_file():
-                                        pending.replace(path.with_suffix(".stale.md"))
-                                except OSError:
-                                    log.error(
-                                        "NOTE_STALE_FAILED %s sha=%s",
-                                        project.policy.title(iid),
-                                        sha,
-                                    )
-                            log.info(
-                                "REVIEW_DEFERRED %s sha=%s reason=%s",
-                                project.policy.title(iid),
-                                sha,
-                                reason,
-                            )
-                            break
-                        if step == "NOTE":
-                            log.error(
-                                "NOTE_%s project=%s mr=%s sha=%s reason=%s",
-                                "PENDING"
-                                if path.with_suffix(".pending.md").exists()
-                                else "FAILED",
-                                project.id,
-                                iid,
-                                sha,
-                                reason,
-                            )
-                            break
-                        if step == "FEISHU":
-                            log.error(
-                                "FEISHU_FAILED project=%s mr=%s sha=%s reason=%s",
-                                project.id,
-                                iid,
-                                sha,
-                                reason,
-                            )
-                            break
-                        if getattr(exc, "retry_seconds", 0):
-                            log.warning(
-                                "REVIEW_DEFERRED %s sha=%s reason=%s",
-                                project.policy.title(iid),
-                                sha,
-                                reason,
-                            )
-                            break
-                        log.log(
-                            logging.WARNING if attempt < 3 else logging.ERROR,
-                            "REVIEW_%s %s sha=%s attempt=%d reason=%s",
-                            "RETRY" if attempt < 3 else "FAILED",
+                    if reason == "unassigned_mr":
+                        log.info(
+                            "UNASSIGNED_SKIPPED %s sha=%s",
                             project.policy.title(iid),
                             sha,
-                            attempt,
+                        )
+                        break
+                    if reason in ("untrusted_source", "superseded_head"):
+                        if reason == "superseded_head":
+                            pending = path.with_suffix(".pending.md")
+                            try:
+                                if pending.is_file():
+                                    pending.replace(path.with_suffix(".stale.md"))
+                            except OSError:
+                                log.error(
+                                    "NOTE_STALE_FAILED %s sha=%s",
+                                    project.policy.title(iid),
+                                    sha,
+                                )
+                        log.info(
+                            "REVIEW_DEFERRED %s sha=%s reason=%s",
+                            project.policy.title(iid),
+                            sha,
                             reason,
                         )
-                        if attempt < 3:
-                            retry_delay = 10 * attempt
+                        break
+                    if step == "NOTE":
+                        log.error(
+                            "NOTE_%s project=%s mr=%s sha=%s reason=%s",
+                            "PENDING"
+                            if path.with_suffix(".pending.md").exists()
+                            else "FAILED",
+                            project.id,
+                            iid,
+                            sha,
+                            reason,
+                        )
+                        break
+                    if step == "FEISHU":
+                        log.error(
+                            "FEISHU_FAILED project=%s mr=%s sha=%s reason=%s",
+                            project.id,
+                            iid,
+                            sha,
+                            reason,
+                        )
+                        break
+                    if getattr(exc, "retry_seconds", 0):
+                        log.warning(
+                            "REVIEW_DEFERRED %s sha=%s reason=%s",
+                            project.policy.title(iid),
+                            sha,
+                            reason,
+                        )
+                        break
+                    log.log(
+                        logging.WARNING if attempt < 3 else logging.ERROR,
+                        "REVIEW_%s %s sha=%s attempt=%d reason=%s",
+                        "RETRY" if attempt < 3 else "FAILED",
+                        project.policy.title(iid),
+                        sha,
+                        attempt,
+                        reason,
+                    )
+                    if attempt < 3:
+                        retry_delay = 10 * attempt
                 if retry_delay:
                     time.sleep(retry_delay)
         finally:
-            jobs.task_done()
+            jobs.task_done(project, iid)
 
 
 def start():
     REPORTS.mkdir(parents=True, exist_ok=True)
-    threading.Thread(target=worker, daemon=True, name="review").start()
+    threads = [
+        threading.Thread(target=worker, daemon=True, name=f"review-{index}")
+        for index in range(admission.REVIEW_WORKERS)
+    ]
+    for thread in threads:
+        thread.start()
+    log.info("REVIEW_WORKERS_STARTED count=%d", len(threads))
+    return threads

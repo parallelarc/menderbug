@@ -742,11 +742,11 @@ class IssueFlow(unittest.TestCase):
             broker.join(timeout=5)
         self.assertFalse(broker.is_alive())
 
-    def test_two_issues_share_base_but_run_concurrently_through_broker(self):
+    def test_four_issues_share_base_but_run_concurrently_through_broker(self):
         project = self.make_github_project()
         issues = {
             str(i): dict(number=i, title=f"Task {i}", state="open", body="Fix", assignees=[BOT_GH])
-            for i in (15, 17)
+            for i in (15, 17, 19, 21)
         }
         project.assigned_issues.return_value = list(issues.values())
         project.issue.side_effect = lambda iid: issues[str(iid)]
@@ -754,17 +754,17 @@ class IssueFlow(unittest.TestCase):
         worker.scan(project)
         (self.root / ".codex").mkdir()
         (self.root / ".codex/auth.json").write_text("{}")
-        barrier = threading.Barrier(2, timeout=5)
+        barrier = threading.Barrier(4, timeout=5)
 
         def execute(image, pack, payload, auth, sha, **kwargs):
-            # Both workers must reach the Docker boundary before either can return.
+            # All four workers must reach the Docker boundary before either can return.
             barrier.wait()
             return {"result": {
                 "decision": "clarify", "summary": "Need a detail",
                 "questions": [f"Clarify task {payload['issue_number']}?"],
             }}
 
-        pairs = [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(2)]
+        pairs = [socket.socketpair(type=socket.SOCK_SEQPACKET) for _ in range(4)]
         pool = checks.BrokerPool(client for client, _ in pairs)
         broker = threading.Thread(
             target=cli.serve_channels, args=([server for _, server in pairs], {}),
@@ -792,19 +792,19 @@ class IssueFlow(unittest.TestCase):
                 threads = worker.start()
                 for thread in threads:
                     thread.join(timeout=8)
-                self.assertEqual(len(threads), 2)
+                self.assertEqual(len(threads), 4)
                 self.assertFalse(any(t.is_alive() for t in threads))
         finally:
             pool.close()
             broker.join(timeout=5)
         self.assertFalse(broker.is_alive())
         self.assertFalse(worker.jobs.active or worker.jobs.waiting)
-        self.assertEqual(project.post_issue_comment.call_count, 2)
+        self.assertEqual(project.post_issue_comment.call_count, 4)
         for call in project.post_issue_comment.call_args_list:
             iid, body = call.args
             self.assertIn(f"Clarify task {iid}?", body)
         records = worker.load_state(project)["issues"]
-        self.assertEqual([records[i]["status"] for i in issues], ["waiting_reply"] * 2)
+        self.assertEqual([records[i]["status"] for i in issues], ["waiting_reply"] * 4)
 
     def test_queue_rotates_deferred_issues_fairly_under_queue_limit(self):
         project = self.make_github_project(queue_limit=1)

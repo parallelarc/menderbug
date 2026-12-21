@@ -52,7 +52,7 @@ Reviews run in a shell-disabled read-only sandbox (`review_mode = "static"`) and
 
 <img align="right" src="docs/assets/states/05-mending.gif" width="88" alt="">
 
-Menderbug can work on two different Issues at once, even in the same repository. Each has its own Codex session, container and branch. Reviews share the two slots and run one at a time. New replies on a running Issue are handled after the current attempt.
+Across all repositories, Menderbug can develop up to four Issues and review up to four PRs or MRs at the same time. The two limits are independent. Each Issue has its own Codex session, container and branch. Updates to the same Issue or PR/MR wait for the current attempt to finish.
 
 When an open Issue is assigned to the bot, Menderbug first posts numbered clarifying questions if the requirements are ambiguous (up to 3 rounds, accepting replies from repository collaborators only; issues opened by non-collaborators have their initial text pinned on pickup).
 
