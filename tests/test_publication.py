@@ -59,6 +59,18 @@ class Publication(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(Failure, "manual_check"):
                 notes.checked(value, "github.com")
 
+    def test_inline_code_paths_survive_note_rendering_without_exempting_absolute_paths(self):
+        for path in ("src/home/my_file.py", "my_src/home/sub_dir/my_file.py"):
+            detail = f"核对 {path}，包括原评论中的 " + chr(96) + path + chr(96) + "。"
+            item = notes.Finding("P2", "V1-1", "路径", "新增", path, 7, False, detail, HEAD, BASE)
+            self.report.changes[:] = [item]
+            plan = notes.Plan(self.project, 1, HEAD, self.path)
+            self.assertIn("my_file.py", plan.summary(fallback=[item]))
+        for absolute in ("/home/me/my_file.py", "/Users/me/my_file.py", "src/home/a;/home/me"):
+            for render in (notes.plain, notes.prose):
+                with self.assertRaisesRegex(Failure, "manual_check"):
+                    notes.checked(render(absolute), "github.com")
+
     def test_readback_failure_retries_without_posting_a_second_summary(self):
         summary = self.plan.summary()
         self.assertNotIn("codex", summary.lower())

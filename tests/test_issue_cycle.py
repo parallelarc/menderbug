@@ -55,7 +55,7 @@ class IssueCycle(unittest.TestCase):
         self.review = self.enterContext(patch.object(acceptance.runner, "run_structured"))
         self.solve = self.enterContext(patch.object(worker, "_run_agent", return_value=solve()))
         self.enterContext(patch.object(workspace, "fetch_snapshot"))
-        repo = self.enterContext(patch.object(context, "Snapshot")).return_value
+        self.repo = repo = self.enterContext(patch.object(context, "Snapshot")).return_value
         repo.changes.return_value = (["app.py"], "+ change")
         repo.context.return_value = ({"app.py": "context"}, [])
         self.candidate = self.enterContext(patch.object(workspace, "candidate_commit"))
@@ -257,6 +257,20 @@ class IssueCycle(unittest.TestCase):
         self.row.update(state="closed", merged=True)
         self.p.assigned_issues.return_value = []
         self.assertEqual(self.tick(queued=False), "merged")
+
+    def test_escaped_path_in_acceptance_thread_does_not_pause_repair(self):
+        self.create()
+        path = "src/home/my_file.py"
+        self.repo.changes.return_value = ([path], "+ change")
+        self.review.side_effect = [
+            verdict(dict(finding("校验"), file=path)),
+            verdict(dict(finding("校验", "F1", "fixed"), file=path), decision="approve"),
+        ]
+        self.solve.return_value = solve("F1")
+        for phase in ("repair", "review", "ready"):
+            self.assertEqual(self.tick(), phase)
+        self.assertIn(r"src/home/my\_file.py", self.threads[1][0])
+        self.assertEqual(self.append.call_count, 1)
 
     def test_gitlab_first_pass_new_head_and_close(self):
         self.create("gitlab")

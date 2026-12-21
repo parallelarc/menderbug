@@ -40,7 +40,11 @@ def _has_local_home(body, host):
     # An absolute path, command flag or file URI still requires inspection.
     if not re.search(r"(?i)[/／](?:Users|home)/", body):
         return False
-    for token in re.split(r"[\s\x60'\"<>()\[\]，。；、：]+", body):
+    # Reconstruct only the escapes inserted by plain() and the identifier
+    # spans inserted by prose(). Keep slashes and absolute path boundaries.
+    text = re.sub(r"\\([_\x60])", r"\1", body)
+    text = re.sub(r"\x60([a-zA-Z]\w*(?:\.\w+)*)\x60", r"\1", text, flags=re.ASCII)
+    for token in re.split(r"[\s\x60'\"<>()\[\]，。；、：]+", text):
         if not re.search(r"(?i)[/／](?:Users|home)/", token):
             continue
         if host and re.fullmatch(
