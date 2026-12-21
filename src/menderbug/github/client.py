@@ -14,6 +14,7 @@ import time
 from urllib.parse import quote
 
 from menderbug import paths
+from menderbug.github.assignment import assign_new
 from menderbug.projects import WEBHOOK_SECRET_PATTERN, Failure, is_draft, secret
 
 log = logging.getLogger("menderbug.github")
@@ -258,7 +259,9 @@ class GitHubProject:
     def remote_branch_exists(self, branch):
         return self.remote_branch_sha(branch) is not None
 
-    def verify_pull_request(self, number, branch, expected_sha, target_branch):
+    def verify_pull_request(
+        self, number, branch, expected_sha, target_branch, *, newly_created=False
+    ):
         pr = self.pull(number)
         head = pr.get("head") or {}
         base = pr.get("base") or {}
@@ -272,6 +275,8 @@ class GitHubProject:
             or (base.get("repo") or {}).get("id") != self.policy.project_id
         ):
             raise Failure("pull_request_verification_failed")
+        if newly_created and self.policy.auto_assign:
+            assign_new(self, pr, self.bot_account())
         return str(pr["number"]), pr["html_url"]
 
     def find_pull_request(self, branch, *, expected_sha=None, target_branch=None):
@@ -428,7 +433,7 @@ class GitHubProject:
         )
         number = str(res["number"])
         return self.verify_pull_request(
-            number, head_branch, expected_sha, base_branch
+            number, head_branch, expected_sha, base_branch, newly_created=True
         )
 
     def pull(self, iid):
@@ -490,6 +495,10 @@ class GitHubProject:
                     else None
                 )
                 last = snapshot["open"] if snapshot else {}
+                # Baseline only on activation. Keep the cutoff across downtime,
+                # including requests absent from earlier lists because they closed.
+                assign_since = (snapshot or {}).get("auto_assign_since")
+                scan_started = time.time()
                 # Older snapshots may have several revisions of the same PR.
                 pending = {
                     iid: row["head"] for iid, row in last.items() if row.get("deferred")
@@ -503,6 +512,8 @@ class GitHubProject:
                     head = sha(row["head"]["sha"])
                     prior = last.get(iid)
                     draft = is_draft(row)
+                    if self.policy.auto_assign and assign_since is not None and not draft:
+                        row = assign_new(self, row, bot, since=assign_since)
                     assigned = (
                         self.is_assigned(row, bot=bot)
                         if self.policy.auto_review
@@ -593,6 +604,10 @@ class GitHubProject:
                     checkpoint=snapshot or {},
                 )
                 state["open"] = opened
+                if self.policy.auto_assign:
+                    state["auto_assign_since"] = (
+                        scan_started if assign_since is None else assign_since
+                    )
                 if state != snapshot:
                     save(self.state_file, state)
                 for iid, head in state["pending"]:

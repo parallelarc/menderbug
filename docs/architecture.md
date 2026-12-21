@@ -32,7 +32,7 @@ flowchart TD
 | 断网工作区初始化、标准输入导密与 `--replace` 换密 | [secrets.py](../src/menderbug/secrets.py) |
 | 服务启动、监听重连、日志与健康检查 | [service.py](../src/menderbug/service.py) |
 | 本机配置、凭证、审查范围和 Fork 授权 | [projects.py](../src/menderbug/projects.py) 与 [paths.py](../src/menderbug/paths.py) |
-| GitHub 的 PR/Issue 同步、Webhook 和评论 | [github/](../src/menderbug/github/) |
+| GitHub 的 PR/Issue 同步、[自动指派](../src/menderbug/github/assignment.py)、Webhook 和评论 | [github/](../src/menderbug/github/) |
 | GitLab 项目机器人和共享服务账号校验、MR/Issue 订阅、补查和讨论 | [gitlab/](../src/menderbug/gitlab/) |
 | 排队、去重、轮转与重启恢复 | [admission.py](../src/menderbug/review/admission.py) 与 [worker.py](../src/menderbug/review/worker.py) |
 | Git 快照、检查与只读模型执行器 | [context.py](../src/menderbug/review/context.py)、[checks.py](../src/menderbug/review/checks.py)、[codex.py](../src/menderbug/review/codex.py)、[runner.py](../src/menderbug/runner.py) |

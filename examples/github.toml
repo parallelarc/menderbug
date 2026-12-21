@@ -8,6 +8,7 @@ github_bot_login = "menderbug-bot"
 features = ["review"] # Combine any of: "review", "issues", "feishu"
 
 # --- Optional settings (defaults shown) ---
+# auto_assign = false   # Assign new same-repo PRs by github_bot_login to that account.
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]

@@ -6,6 +6,7 @@ project_id = 12345
 features = ["review"] # Combine any of: "review", "issues", "feishu"
 
 # --- Optional settings (defaults shown) ---
+# auto_assign = false   # Assign Menderbug-created MRs to its bot. Requires review, issues and review_mrs = "all".
 # gitlab_service_account_id = 24680 # Shared GitLab user ID. Import once with secret token gitlab-service 24680.
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
 # publish = false       # false (local report only) | "queue" | [42] | "all"
