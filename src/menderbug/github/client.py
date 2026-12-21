@@ -502,8 +502,9 @@ class GitHubProject:
                 log.warning("PR_SNAPSHOT_UNREADABLE project=%s", self.id)
                 snapshot = None
             if snapshot and not self.policy.auto_assign:
-                if {"auto_assign_since", "auto_assign_through"} & snapshot.keys():
+                if {"auto_assign_since", "auto_assign_through", "legacy_assign_since"} & snapshot.keys():
                     snapshot.pop("auto_assign_since", None)
+                    snapshot.pop("legacy_assign_since", None)
                     snapshot.pop("auto_assign_through", None)
                     save(self.state_file, snapshot)
             if self.policy.auto_review or not self.policy.auto_issues:
@@ -511,7 +512,7 @@ class GitHubProject:
                 # PR numbers are repository-local and monotonic. Include closed
                 # requests so reopening an old PR cannot turn it into a new one.
                 through = (snapshot or {}).get("auto_assign_through")
-                legacy = (snapshot or {}).get("auto_assign_since")
+                legacy = (snapshot or {}).get("legacy_assign_since", (snapshot or {}).get("auto_assign_since"))
                 if type(through) is not int or through < 0:
                     through = None
                 if legacy is not None and (type(legacy) not in (int, float)
@@ -519,16 +520,16 @@ class GitHubProject:
                     log.warning("AUTO_ASSIGN_INVALID_BASELINE project=%s", self.id)
                     legacy = None
                 if self.policy.auto_assign and through is None:
-                    # One-time migration. Walk newest first to the old activation
-                    # boundary; subsequent arrivals use only repository numbers.
+                    # Only read the newest creation second, including ties
+                    # across pages. Never walk the history back to activation.
                     through = 0
+                    newest = None
                     for existing in self.pages("/pulls?state=all&sort=created&direction=desc"):
-                        if legacy is not None:
-                            created = datetime.fromisoformat(existing["created_at"])
-                            if created.tzinfo is not None and created.timestamp() > legacy:
-                                continue
-                        through = int(existing["number"])
-                        break
+                        if newest is None:
+                            newest = existing["created_at"]
+                        if existing["created_at"] != newest:
+                            break
+                        through = max(through, int(existing["number"]))
                 # Older snapshots may have several revisions of the same PR.
                 pending = {
                     iid: row["head"] for iid, row in last.items() if row.get("deferred")
@@ -543,6 +544,11 @@ class GitHubProject:
                     prior = last.get(iid)
                     draft = is_draft(row)
                     new_request = self.policy.auto_assign and int(iid) > through
+                    if self.policy.auto_assign and not new_request and legacy is not None:
+                        # Preserve the old rule solely for requests that existed
+                        # at migration (including closed and draft requests).
+                        created = datetime.fromisoformat(row["created_at"])
+                        new_request = created.tzinfo is not None and created.timestamp() > legacy
                     if new_request and not draft:
                         row = assign_new(self, row, bot)
                     assigned = (
@@ -637,6 +643,8 @@ class GitHubProject:
                 state["open"] = opened
                 if self.policy.auto_assign:
                     state["auto_assign_through"] = through
+                    if legacy is not None:
+                        state["legacy_assign_since"] = legacy
                 if state != snapshot:
                     save(self.state_file, state)
                 for iid, head in state["pending"]:

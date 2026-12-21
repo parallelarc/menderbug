@@ -141,6 +141,23 @@ class AutoAssign(unittest.TestCase):
         p.scan(worker)
         p.api.assert_called_once()
 
+    def test_baseline_includes_same_second_across_pages(self):
+        p = self.project
+        p.state_file.write_text('{"open": {}, "auto_assign_since": 2000000000}')
+        same_second = [pull(i, created_at="2025-01-01T00:00:00Z") for i in range(1, 102)]
+        def pages(path, *args):
+            if "state=open" in path:
+                yield same_second[-1]
+                return
+            yield from same_second[:100]
+            yield from same_second[100:]
+            yield pull(1, created_at="2023-01-01T00:00:00Z")
+            self.fail("must stop after the newest creation group")
+        p.pages = pages
+        p.scan(worker)
+        p.api.assert_not_called()
+        self.assertFalse(worker.jobs.waiting)
+
     def test_retry_only_when_known_not_sent(self):
         p = self.project
         self.rows = [pull()]
