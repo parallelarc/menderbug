@@ -72,3 +72,7 @@ flowchart TD
 - 根目录保留统一 [Compose 文件](../compose.yaml)和可选的 [Webhook](../compose.webhook.yaml) 叠加文件。示例统一放在 [examples/](../examples/)，机器人头像、GitHub Social Preview（[`social-preview.png`](assets/social-preview.png)）与像素动画资源存放在 [docs/assets/](assets/)。
 - [docker/](../docker/) 存放镜像配方（包括 [Menderbug.Dockerfile](../docker/Menderbug.Dockerfile)、[Agent.Dockerfile](../docker/Agent.Dockerfile) 与 [Deps.Dockerfile](../docker/Deps.Dockerfile)）和构建脚本。[.dockerignore](../.dockerignore) 控制发送给构建器的文件。新增运行时资源时，核对生产镜像中的文件。
 - 凭证、Git 缓存和[运行数据](operations.md#本地数据)只保存在本机。验证新版本时使用独立的目录和镜像标签，避免同时启动两个实例处理同一批请求。
+
+### 原会话恢复
+
+[监听器](../src/menderbug/sessions.py)持有任务文件锁，原子保存最近一次成功的检查点。工作区和授权每次重新建立。[会话读写模块](../src/menderbug/session_io.py)只保留当前任务恢复所需的记录，格式与镜像固定的 CLI 版本配套。升级 CLI 时同步核验格式并运行 `./tests/smoke-sessions`。此测试使用四个断外网的一次性容器和容器内模拟响应，验证开发、审查分别续接相同 ID，保留输出约束且上下文互不混用。首次构建镜像可能需要联网。

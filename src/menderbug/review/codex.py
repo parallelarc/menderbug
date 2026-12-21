@@ -121,7 +121,7 @@ def agent_review_prompt(data):
     )
 
 
-def run_codex(data):
+def run_codex(data, *, session=None, guard=None):
     # Keep import local so docker/Menderbug.Dockerfile's standalone skill stage can import constants from codex.py.
     from menderbug import runner
 
@@ -134,12 +134,13 @@ def run_codex(data):
         SCHEMA,
         effort=EFFORT,
         error_cls=ReviewError,
+        session=session, guard=guard,
         empty_error="empty_output",
     )
 
 
 def run_agent_codex(
-    repo, pid, base_sha, start_sha, head_sha, digest, data, *, before_send=None
+    repo, pid, base_sha, start_sha, head_sha, digest, data, *, before_send=None, iid=None
 ):
     from menderbug.issues import agent
     from menderbug.review import context
@@ -163,4 +164,5 @@ def run_agent_codex(
             SCHEMA,
             effort=EFFORT,
             before_send=before_send,
+            iid=iid,
         )

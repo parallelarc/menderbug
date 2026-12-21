@@ -778,7 +778,8 @@ class IssueFlow(unittest.TestCase):
         def execute(image, pack, payload, auth, sha, **kwargs):
             # All four workers must reach the Docker boundary before either can return.
             barrier.wait()
-            return {"result": {
+            from test_sessions import checkpoint
+            return {"_checkpoint": checkpoint(), "result": {
                 "decision": "clarify", "summary": "Need a detail",
                 "questions": [f"Clarify task {payload['issue_number']}?"],
             }}

@@ -1,5 +1,6 @@
 """Run full native agentic Codex inside a disposable, token-free Docker container."""
 
+from contextlib import nullcontext
 import base64
 import io
 import json
@@ -13,6 +14,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from menderbug import sessions, session_io
 from menderbug.paths import APP
 from menderbug.projects import Failure
 from menderbug.review import checks
@@ -301,6 +303,22 @@ AGENT_RULES = """你正在一次性隔离容器的 `/work/repo` 中以完整工�
 5. 如果输入包含 `previous_test_failure`，说明上一轮提交未通过独立断网测试容器验证：当前工作区已应用上一轮补丁，请直接定位并修复失败项，验证通过后再返回。
 """
 
+SESSION_START = r"""
+set --
+if [ -f /tmp/in/checkpoint.json ]; then
+    sid=$(python -I /tmp/in/session_io.py restore)
+    if [ -n "$sid" ]; then set -- resume "$sid"; fi
+else
+    set -- --ephemeral
+fi
+"""
+
+SESSION_END = r"""
+if [ -f /tmp/in/checkpoint.json ]; then
+    python -I /tmp/in/session_io.py capture
+fi
+"""
+
 CONTAINER_SCRIPT = r"""set -eu
 export PATH="/usr/local/lib/codex/bin:/usr/local/lib/codex/codex-path:$PATH"
 mkdir -p /tmp/in /tmp/home /work/repo
@@ -322,9 +340,11 @@ if [ -f /tmp/in/previous.patch ]; then
     git -c core.hooksPath=/dev/null apply --binary /tmp/in/previous.patch
     rm -f /tmp/in/previous.patch
 fi
+base_sha="$1"
+effort="$2"
+""" + SESSION_START + r"""
 set +e
 timeout -k 10s 860s codex exec \
-    --ephemeral \
     --ignore-user-config \
     --ignore-rules \
     --dangerously-bypass-approvals-and-sandbox \
@@ -333,10 +353,10 @@ timeout -k 10s 860s codex exec \
     --disable apps \
     --disable multi_agent \
     -c 'web_search="disabled"' \
-    -c "model_reasoning_effort=\"$2\"" \
+    -c "model_reasoning_effort=\"$effort\"" \
     --output-schema /tmp/in/schema.json \
     -o /tmp/decision.json \
-    - < /tmp/in/prompt.txt >/dev/null 2>/tmp/codex.stderr
+    "$@" - < /tmp/in/prompt.txt >/dev/null 2>/tmp/codex.stderr
 code=$?
 rm -f /var/tmp/codex-home/auth.json
 set -e
@@ -344,7 +364,8 @@ if [ "$code" -ne 0 ] || [ ! -s /tmp/decision.json ]; then
     tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true
     exit "${code:-1}"
 fi
-python -I - "$1" <<'PY'
+""" + SESSION_END + r"""
+python -I - "$base_sha" <<'PY'
 import base64, json, os, subprocess, sys
 from pathlib import Path
 
@@ -446,9 +467,9 @@ git -c core.hooksPath=/dev/null update-ref refs/review/base "$base_sha"
 git -c core.hooksPath=/dev/null update-ref refs/review/start "$start_sha"
 git -c core.hooksPath=/dev/null update-ref refs/review/head "$head_sha"
 git -c core.hooksPath=/dev/null reset -q --hard "$head_sha"
+""" + SESSION_START + r"""
 set +e
 timeout -k 10s 860s codex exec \
-    --ephemeral \
     --ignore-user-config \
     --ignore-rules \
     --dangerously-bypass-approvals-and-sandbox \
@@ -461,7 +482,7 @@ timeout -k 10s 860s codex exec \
     -c "model_reasoning_effort=\"$effort\"" \
     --output-schema /tmp/in/schema.json \
     -o /tmp/review.json \
-    - < /tmp/in/prompt.txt >/dev/null 2>/tmp/codex.stderr
+    "$@" - < /tmp/in/prompt.txt >/dev/null 2>/tmp/codex.stderr
 code=$?
 rm -f /var/tmp/codex-home/auth.json
 set -e
@@ -469,6 +490,7 @@ if [ "$code" -ne 0 ] || [ ! -s /tmp/review.json ]; then
     tail -n 40 /tmp/codex.stderr >&2 2>/dev/null || true
     exit "${code:-1}"
 fi
+""" + SESSION_END + r"""
 printf 'AGENT_RESULT_BEGIN\n'
 cat /tmp/review.json
 """
@@ -618,7 +640,32 @@ def validate_agent_result(parsed, *, auth_bytes=None, proxy="", repair=False):
     return parsed
 
 
-def build_input_tar(pack_file, payload, auth_bytes, out_file):
+def _include_checkpoint(tar, packet):
+    if packet is None:
+        return
+    for name, raw in (
+        ("session_io.py", Path(session_io.__file__).read_bytes()),
+        ("checkpoint.json", json.dumps(packet["checkpoint"], ensure_ascii=False).encode()),
+    ):
+        info = tarfile.TarInfo(name)
+        info.size = len(raw)
+        info.mode = 0o400
+        tar.addfile(info, io.BytesIO(raw))
+
+
+def _read_checkpoint(packet, raw, auth, proxy):
+    if packet is None:
+        return {}
+    try:
+        state = json.loads(raw)
+    except ValueError:
+        raise Failure("session_capture_failed_manual_rebuild_required") from None
+    assert_no_live_credentials(json.dumps(state, ensure_ascii=False), auth_bytes=auth, proxy=proxy)
+    sessions.validate(state)
+    return {"_checkpoint": state}
+
+
+def build_input_tar(pack_file, payload, auth_bytes, out_file, packet=None):
     """Pack repo snapshot, prompt, schema and ephemeral auth into a stdin tar stream."""
     previous_patch = payload.get("previous_patch") or ""
     prompt_data = {k: v for k, v in payload.items() if k != "previous_patch"}
@@ -635,6 +682,7 @@ def build_input_tar(pack_file, payload, auth_bytes, out_file):
     out_file.seek(0)
     out_file.truncate(0)
     with tarfile.open(fileobj=out_file, mode="w") as tar:
+        _include_checkpoint(tar, packet)
         pack_info = tarfile.TarInfo(name="repo.pack")
         pack_info.size = pack_size
         pack_info.mode = 0o400
@@ -745,7 +793,7 @@ def check_test_image(pid, digest):
     return {"ready": manifest.is_file(), "tag": tag}
 
 
-def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy=""):
+def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy="", packet=None):
     """Launch a disposable container with full native Codex capabilities and collect its diff."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise Failure("invalid_base_sha")
@@ -780,7 +828,7 @@ def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy=""):
     cmd.extend([image, "-c", CONTAINER_SCRIPT, "agent", sha, EFFORT])
 
     with tempfile.TemporaryFile() as tar_stream:
-        build_input_tar(pack_file, payload, auth_bytes, tar_stream)
+        build_input_tar(pack_file, payload, auth_bytes, tar_stream, packet)
         try:
             res = subprocess.run(
                 cmd,
@@ -837,7 +885,8 @@ def execute_agent(image, pack_file, payload, auth_bytes, sha, *, proxy=""):
     else:
         patch = ""
         files = []
-    return {"result": result, "patch": patch, "files": files}
+    return {"result": result, "patch": patch, "files": files,
+            **_read_checkpoint(packet, res.stdout[:idx], auth_bytes, proxy)}
 
 
 def run_agent(pid, sha, digest, pack_file, payload_file, auth_file, result_file, *, proxy="", recheck=None):
@@ -850,7 +899,8 @@ def run_agent(pid, sha, digest, pack_file, payload_file, auth_file, result_file,
         image = agent_image_for(pid, digest)
     if recheck:
         recheck()
-    outcome = execute_agent(image, pack_file, payload, auth_bytes, sha, proxy=proxy)
+    packet = payload.pop("_session", None)
+    outcome = execute_agent(image, pack_file, payload, auth_bytes, sha, proxy=proxy, packet=packet)
     encoded = json.dumps(outcome, ensure_ascii=False).encode("utf-8")
     result_file.seek(0)
     result_file.truncate(0)
@@ -897,11 +947,15 @@ def solve(pid, sha, digest, pack_file, payload, *, before_send=None):
     if checks.BROKER is None:
         raise Failure("issue_agent_broker_unavailable")
     auth_path = Path.home() / ".codex" / "auth.json"
+    iid = payload.get("issue_number")
     with (
+        (sessions.turn(pid, "issue", iid, before_send) if iid else nullcontext()) as packet,
         auth_path.open("rb") as auth_file,
         tempfile.TemporaryFile() as payload_file,
         tempfile.TemporaryFile() as result_file,
     ):
+        if packet is not None:
+            payload = dict(payload, _session=packet)
         payload_file.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         payload_file.flush()
         payload_file.seek(0)
@@ -922,7 +976,10 @@ def solve(pid, sha, digest, pack_file, payload, *, before_send=None):
         if ack.get("sha") != sha:
             raise Failure("broker_response_mismatch")
         result_file.seek(0)
-        return json.loads(result_file.read().decode("utf-8"))
+        result = json.loads(result_file.read().decode("utf-8"))
+        if packet is not None:
+            packet["saved"] = result.pop("_checkpoint", None)
+        return result
 
 
 def validate_review_result(parsed, *, auth_bytes=None, proxy=""):
@@ -996,7 +1053,7 @@ def validate_review_result(parsed, *, auth_bytes=None, proxy=""):
     return {"issues": cleaned_issues, "limits": limits, "open_discussion_refs": refs}
 
 
-def build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, out_file):
+def build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, out_file, packet=None):
     """Pack multi-commit repo snapshot, review prompt, schema, and ephemeral auth into stdin tar."""
     if not isinstance(prompt_text, str) or not prompt_text.strip():
         raise Failure("empty_review_prompt")
@@ -1012,6 +1069,7 @@ def build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, out_file)
     out_file.seek(0)
     out_file.truncate(0)
     with tarfile.open(fileobj=out_file, mode="w") as tar:
+        _include_checkpoint(tar, packet)
         pack_info = tarfile.TarInfo(name="repo.pack")
         pack_info.size = pack_size
         pack_info.mode = 0o400
@@ -1041,6 +1099,7 @@ def execute_review_agent(
     *,
     effort=EFFORT,
     proxy="",
+    packet=None,
 ):
     """Launch a disposable container for agentic codebase exploration during PR/MR review."""
     for commit_sha in (base_sha, start_sha, head_sha):
@@ -1090,7 +1149,7 @@ def execute_review_agent(
     )
 
     with tempfile.TemporaryFile() as tar_stream:
-        build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, tar_stream)
+        build_review_input_tar(pack_file, prompt_text, schema, auth_bytes, tar_stream, packet)
         try:
             res = subprocess.run(
                 cmd,
@@ -1131,7 +1190,8 @@ def execute_review_agent(
         parsed = json.loads(raw_json)
     except ValueError as exc:
         raise Failure("review_agent_invalid_json") from exc
-    return validate_review_result(parsed, auth_bytes=auth_bytes, proxy=proxy)
+    return {**validate_review_result(parsed, auth_bytes=auth_bytes, proxy=proxy),
+            **_read_checkpoint(packet, res.stdout[:idx], auth_bytes, proxy)}
 
 
 def run_review_agent(
@@ -1172,6 +1232,7 @@ def run_review_agent(
         head_sha,
         effort=effort,
         proxy=proxy,
+        packet=payload.get("_session"),
     )
     encoded = json.dumps(outcome, ensure_ascii=False).encode("utf-8")
     result_file.seek(0)
@@ -1193,6 +1254,7 @@ def review_in_container(
     *,
     effort=EFFORT,
     before_send=None,
+    iid=None,
 ):
     """Listener-side RPC to the broker for agentic PR/MR review inside a disposable container."""
     if checks.BROKER is None:
@@ -1200,10 +1262,13 @@ def review_in_container(
     auth_path = Path.home() / ".codex" / "auth.json"
     envelope = {"prompt": prompt_text, "schema": schema, "effort": effort}
     with (
+        (sessions.turn(pid, "review", iid, before_send) if iid else nullcontext()) as packet,
         auth_path.open("rb") as auth_file,
         tempfile.TemporaryFile() as payload_file,
         tempfile.TemporaryFile() as result_file,
     ):
+        if packet is not None:
+            envelope = dict(envelope, _session=packet)
         payload_file.write(json.dumps(envelope, ensure_ascii=False).encode("utf-8"))
         payload_file.flush()
         payload_file.seek(0)
@@ -1231,4 +1296,7 @@ def review_in_container(
         if ack.get("sha") != head_sha:
             raise Failure("broker_response_mismatch")
         result_file.seek(0)
-        return json.loads(result_file.read().decode("utf-8"))
+        result = json.loads(result_file.read().decode("utf-8"))
+        if packet is not None:
+            packet["saved"] = result.pop("_checkpoint", None)
+        return result

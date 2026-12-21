@@ -560,6 +560,8 @@ class GitHubProject:
         return self.record(pr, current)
 
     def scan(self, review):
+        from menderbug import sessions
+        sessions.sweep(self)
         opened = {}
         self._use_read_cache = True
         try:

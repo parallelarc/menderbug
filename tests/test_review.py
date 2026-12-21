@@ -305,13 +305,15 @@ class AgentReview(unittest.TestCase):
                 ],
                 "limits": "Verified callers across /work/repo/cli.py.",
             }
-            out = b"AGENT_RESULT_BEGIN\n" + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            from test_sessions import checkpoint
+            out = json.dumps(checkpoint()).encode() + b"\nAGENT_RESULT_BEGIN\n" + json.dumps(payload, ensure_ascii=False).encode("utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=b"")
 
         try:
             with (
                 patch.object(checks, "BROKER", checks.BrokerPool([client_sock])),
                 patch.object(checks, "ACTIVE_PROFILES", {}),
+                patch("menderbug.paths.DATA", self.root),
                 patch.object(agent.Path, "home", return_value=home),
                 patch.object(agent, "run_self_check", return_value={"ok": True}) as probe,
                 patch.object(agent, "agent_image_for", return_value="sha256:fakeimg"),
@@ -397,7 +399,7 @@ class AgentReview(unittest.TestCase):
                 self.assertNotIn("/Users/alice", redacted_run["output"])
                 self.assertEqual(
                     sorted(seen_tar_names),
-                    ["auth.json", "prompt.txt", "repo.pack", "schema.json"],
+                    ["auth.json", "checkpoint.json", "prompt.txt", "repo.pack", "schema.json", "session_io.py"],
                 )
                 self.assertIn(BASE, seen_cmd)
                 self.assertIn(FIRST, seen_cmd)

@@ -62,6 +62,8 @@ When an open Issue is assigned to the bot, Menderbug first posts numbered clarif
 
 Once clear, a separate broker spawns a disposable read-only container with no `.env` or repository tokens to run `codex exec`. Repositories with [container tests](docs/checks.md) configured must pass verification in a network-disabled test container (up to 2 repair retries) before Menderbug pushes `menderbug/issue-<N>` and opens a PR or MR linked with `Closes #<N>`. Because the coding container needs outbound network access to reach the model API, enable [issue handling](docs/configuration.md#自动处理-issue) only for fully trusted repositories.
 
+Issue development and PR/MR review resume separate Codex sessions across restarts. Each turn uses a fresh workspace. Waiting releases the worker and disposable container. See [session retention and recovery](docs/operations.md#会话恢复与清理).
+
 Keep the Issue assigned. Menderbug assigns its new same-repository PR/MR to the bot and runs an independent read-only review against the original requirements, full diff and isolated tests. The developer replies in the original discussions and pushes fixes to the same branch. Each new commit needs a fresh review. Only an explicit pass with successful configured tests and no outstanding findings leads to **ready for human merge**. Menderbug never merges. If tests are missing or the loop stalls, it asks for help on the Issue. After addressing the blocker, a project member can start a new Issue comment with `继续修复` on its own line to resume. The defaults allow four repair rounds and two retries per failed step.
 
 <br clear="right">

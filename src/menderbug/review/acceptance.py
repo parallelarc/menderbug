@@ -69,7 +69,10 @@ def review(repo, base, cycle, proof, guard, project, number, row):
         json.dumps(data, ensure_ascii=False)
     )
     guard()
-    result = runner.run_structured(prompt, SCHEMA, effort=codex.EFFORT)
+    result = runner.run_structured(
+        prompt, SCHEMA, effort=codex.EFFORT,
+        session=(project.id, "review", number), guard=guard,
+    )
     guard()
     notice = discussions.report_header(evidence, {})
     if notice:

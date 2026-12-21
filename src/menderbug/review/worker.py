@@ -321,6 +321,7 @@ def review(project, iid, sha, path):
                 sha,
                 digest,
                 agent_data,
+                iid=iid,
                 before_send=lambda: project.require_head(iid, sha),
             )
             engine = (
@@ -342,7 +343,11 @@ def review(project, iid, sha, path):
                 "discussion": discussion,
             }
             project.require_head(iid, sha)
-            result = run_codex(data)
+            result = run_codex(
+                data,
+                session=None if is_fork else (project.id, "review", iid),
+                guard=lambda: project.require_head(iid, sha),
+            )
             engine = f"OpenAI Codex review-agent · {SKILL_REV[:12]} · effort={EFFORT}"
             refs_line = ", ".join(docs) or "无"
         body = render(result, known, changed, version["id"])

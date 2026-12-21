@@ -382,6 +382,9 @@ def scan(project):
     bot_id = bot["id"]
     from menderbug.issues import cycle
 
+    if not project.policy.auto_review and project.policy.provider == "gitlab":
+        from menderbug import sessions
+        sessions.sweep(project)
     assigned = project.assigned_issues(bot)
     snapshot = load_state(project)
     linked = {

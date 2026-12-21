@@ -192,6 +192,8 @@ class Listener:
         if self.full_review:
             state["since"] = max(cutoff, since).isoformat()
         save(path, state)
+        from menderbug import sessions
+        sessions.sweep(self.project)
         for iid, sha in state["pending"]:
             worker.enqueue(self.project, iid, sha)
         worker.resume_notes(self.project, skipped)
