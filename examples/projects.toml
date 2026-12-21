@@ -7,6 +7,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 
 # --- Optional settings (defaults shown) ---
 # gitlab_service_account_id = 24680 # Shared GitLab user ID. Import once with secret token gitlab-service 24680.
+# Both modes send selected review threads and linked same-repository Issue discussions to Codex.
 # review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
 # publish = false       # false (local report only) | "queue" | [42] | "all"
 # review_mrs = "all"    # "all" | [42, 57]

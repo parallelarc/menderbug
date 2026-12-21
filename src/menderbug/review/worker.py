@@ -13,7 +13,7 @@ from menderbug.paths import REPORTS
 from menderbug.projects import Failure, is_draft
 from menderbug.publication import delivery, feishu
 from menderbug.publication.notes import preferred
-from menderbug.review import admission, checks
+from menderbug.review import admission, checks, discussions
 from menderbug.review.codex import (
     AGENT_PATCH_PREVIEW_LIMIT,
     EFFORT,
@@ -275,9 +275,11 @@ def review(project, iid, sha, path):
             log.error(
                 "CHECKS_UNAVAILABLE %s sha=%s reason=%s", label, run["sha"], reason
             )
+    discussion_header = ""
     if changed:
         # Docker checks may finish long after the job was dequeued.
-        project.require_head(iid, sha)
+        request = project.require_head(iid, sha)
+        discussion = discussions.collect(project, iid, request)
         if use_agent:
             digest, check_commands = _agent_review_context(project, repo, sha)
             patch_truncated = len(patch) > AGENT_PATCH_PREVIEW_LIMIT
@@ -294,6 +296,7 @@ def review(project, iid, sha, path):
                 "patch": patch[:AGENT_PATCH_PREVIEW_LIMIT],
                 "patch_truncated": patch_truncated,
                 "history": known,
+                "discussion": discussion,
             }
             if check_commands:
                 agent_data["check_commands"] = check_commands
@@ -322,11 +325,15 @@ def review(project, iid, sha, path):
                 "context": docs,
                 "limited_context": omitted,
                 "history": known,
+                "head_sha": sha,
+                "discussion": discussion,
             }
+            project.require_head(iid, sha)
             result = run_codex(data)
             engine = f"OpenAI Codex review-agent · {SKILL_REV[:12]} · effort={EFFORT}"
             refs_line = ", ".join(docs) or "无"
         body = render(result, known, changed, version["id"])
+        discussion_header = discussions.report_header(discussion, result)
     else:
         engine = "无净变化，未调用模型"
         body = "两个提交间无文件净变化，未调用模型。"
@@ -339,6 +346,7 @@ def review(project, iid, sha, path):
         f"- 比较 `{start}` → `{sha}`，{kind} 基准 `{base}`\n"
         f"- 审查方式 {engine}\n"
         f"- 关联历史问题 {len(known)} 项。Docker 验证{proof['status']}。\n"
+        f"{discussion_header}"
         f"- 参考文件 {refs_line}\n"
     )
     if omitted:

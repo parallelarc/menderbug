@@ -4,24 +4,13 @@ import logging
 import re
 
 from menderbug.github.client import sha
+from menderbug.github.discussions import THREADS
 from menderbug.projects import Failure
 from menderbug.publication.notes import checked, translate
 from menderbug.publication.threads import Publisher, position
 from menderbug.review.context import Snapshot
 
 log = logging.getLogger("menderbug")
-
-THREADS = """
-query Threads($owner:String!, $name:String!, $number:Int!, $after:String) {
-  repository(owner:$owner,name:$name) {
-    pullRequest(number:$number) {
-      reviewThreads(first:100,after:$after) {
-        pageInfo { hasNextPage endCursor }
-        nodes { id isResolved comments(first:1) { nodes { id } } }
-      }
-    }
-  }
-}"""
 
 
 class GitHubPublisher(Publisher):

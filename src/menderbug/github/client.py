@@ -441,7 +441,9 @@ class GitHubProject:
         return pr
 
     def require_head(self, iid, head):
-        self.policy.require_head(iid, head, self.pull(iid), bot=self.bot_account())
+        row = self.pull(iid)
+        self.policy.require_head(iid, head, row, bot=self.bot_account())
+        return row
 
     def record(self, pr, resolve=None):
         # GitHub has no GitLab-style MR versions. Persist the merge base for each observed head.

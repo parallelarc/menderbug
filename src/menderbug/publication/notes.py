@@ -83,6 +83,8 @@ class Report:
     tests: str
     changes: list
     review_mode: str = "static"
+    discussion_notice: str = ""
+    open_discussions: str = ""
 
 
 def parse(project, iid, sha, body):
@@ -164,6 +166,9 @@ def parse(project, iid, sha, body):
         )
     ):
         raise Failure("unparseable_findings")
+    metadata = header.partition("\n- 参考文件 ")[0]
+    notice = re.search(r"(?m)^- 讨论范围 ([\w #、，。]+)$", metadata)
+    open_refs = re.search(r"(?m)^- 待核实讨论 ([a-zA-Z0-9 #、-]+)$", metadata)
     return Report(
         sha,
         int(version[2]),
@@ -173,6 +178,8 @@ def parse(project, iid, sha, body):
         tests,
         entries,
         "agent" if " · mode=agent\n" in header else "static",
+        notice[1] if notice else "",
+        open_refs[1] if open_refs else "",
     )
 
 
@@ -254,6 +261,8 @@ def summarize_findings(items, report, current_sha):
         headline = f"仍有 {counts}，建议修复后再合并"
     elif active:
         headline = f"尚有 {len(active)} 项建议待处理"
+    elif report.open_discussions:
+        headline = "仍有讨论需要核实"
     else:
         headline = "未发现待处理的审查问题"
     if "检查失败" in report.tests:
@@ -354,6 +363,10 @@ class Plan:
                 "",
                 f.message(),
             ]
+        if r.open_discussions:
+            lines += ["", "待核实讨论 " + plain(r.open_discussions)]
+        if r.discussion_notice:
+            lines += ["", "讨论范围 " + plain(r.discussion_notice)]
         lines += ["", r.tests, "", self.marker]
         return checked("\n".join(lines), self.project.policy.host)
 

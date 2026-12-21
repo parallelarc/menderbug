@@ -36,6 +36,7 @@ flowchart TD
 | GitLab 项目机器人和共享服务账号校验、MR/Issue 订阅、补查和讨论 | [gitlab/](../src/menderbug/gitlab/) |
 | 排队、去重、轮转与重启恢复 | [admission.py](../src/menderbug/review/admission.py) 与 [worker.py](../src/menderbug/review/worker.py) |
 | Git 快照、检查与只读模型执行器 | [context.py](../src/menderbug/review/context.py)、[checks.py](../src/menderbug/review/checks.py)、[codex.py](../src/menderbug/review/codex.py)、[runner.py](../src/menderbug/runner.py) |
+| 讨论筛选与平台数据来源 | [discussions.py](../src/menderbug/review/discussions.py)、[GitHub](../src/menderbug/github/discussions.py)、[GitLab](../src/menderbug/gitlab/discussions.py) |
 | 历史问题、行内定位与待发恢复 | [notes.py](../src/menderbug/publication/notes.py)、[threads.py](../src/menderbug/publication/threads.py)、[delivery.py](../src/menderbug/publication/delivery.py) |
 | 飞书 / Lark 审查与 Issue 互动卡片通知 | [feishu.py](../src/menderbug/publication/feishu.py) |
 | Issue 监听、一次性容器 Agent 与 PR/MR 交付 | [issues/](../src/menderbug/issues/) |
