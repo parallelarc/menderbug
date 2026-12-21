@@ -271,6 +271,18 @@ class IssueCycle(unittest.TestCase):
         self.assertIn("确认边界", self.review.call_args.args[0])
         self.assertEqual(self.solve.call_count, 2)
 
+    def test_changed_requirements_stop_work_and_target_invalidates_ready(self):
+        self.create()
+        self.review.return_value = verdict(decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.row["base"]["sha"] = THIRD
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.review.call_count, 2)
+        self.set_head(SECOND)
+        self.issue["body"] = "changed"
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual(self.review.call_count, 2)
+
     def test_late_results_and_live_authorization(self):
         self.create()
         self.review.side_effect = lambda *a, **kw: (self.set_head(SECOND) or verdict(decision="approve"))
@@ -501,5 +513,6 @@ class CycleInterfaces(unittest.TestCase):
             workspace.append_commit(p, repo, SECOND, BRANCH, FIRST)
         args = repo.git.call_args.args
         self.assertEqual(args[0], "push")
-        self.assertFalse(any("force" in str(arg) for arg in args))
+        self.assertIn(f"--force-with-lease=refs/heads/{BRANCH}:{FIRST}", args)
+        self.assertNotIn("--force", args)
         self.assertEqual(args[-1], f"{SECOND}:refs/heads/{BRANCH}")

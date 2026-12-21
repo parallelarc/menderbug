@@ -468,17 +468,31 @@ class GitLabProject:
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None
     ):
-        self.verify()
-        account, token = identity(self)
-        payload = {
-            "title": title,
-            "source_branch": head_branch,
-            "target_branch": base_branch,
-            "description": body,
-        }
-        if self.policy.auto_assign:
-            payload["assignee_ids"] = [account["id"]]
-        res = gitlab(f"projects/{self.id}/merge_requests", token, payload, "POST")
+        try:
+            self.verify()
+            account, token = identity(self)
+        except (Failure, OSError) as exc:
+            exc.before_send = True
+            raise
+        try:
+            res = gitlab(
+                f"projects/{self.id}/merge_requests",
+                token,
+                {
+                    "title": title,
+                    "source_branch": head_branch,
+                    "target_branch": base_branch,
+                    "description": body,
+                    **({"assignee_ids": [account["id"]]} if self.policy.auto_assign else {}),
+                },
+                "POST",
+            )
+        except Failure as exc:
+            # Only explicit rejections here. A later read-back failure cannot
+            # tell us whether creation succeeded.
+            if str(exc) in {f"gitlab_http_{n}" for n in (400, 401, 403, 404, 422, 429)}:
+                exc.before_send = True
+            raise
         if self.policy.author_id(res) != account["id"]:
             raise Failure("pull_request_author_mismatch")
         number = str(res["iid"])

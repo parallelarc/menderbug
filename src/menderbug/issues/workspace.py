@@ -521,7 +521,8 @@ def append_commit(project, repo, commit_sha, branch, parent):
         raise Failure("remote_branch_changed")
     try:
         repo.git(
-            "push", "--quiet", remote_url(project), f"{commit_sha}:refs/heads/{branch}",
+            "push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{parent}",
+            remote_url(project), f"{commit_sha}:refs/heads/{branch}",
             extra=auth_env(project),
         )
     except subprocess.CalledProcessError as exc:
