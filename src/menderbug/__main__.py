@@ -171,7 +171,12 @@ def serve(
         finally:
             for fd in fds:
                 os.close(fd)
-        channel.sendall(json.dumps(result, ensure_ascii=False).encode())
+        # SOCK_SEQPACKET has a per-message ceiling. JSON escaping can
+        # expand bounded command output sixfold. Fail just this request.
+        response = json.dumps(result, ensure_ascii=False).encode()
+        if len(response) > 64 * 1024:
+            response = b'{"failure":"broker_response_too_large"}'
+        channel.sendall(response)
 
 
 def serve_channels(channels, profiles, **options):
