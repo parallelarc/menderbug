@@ -375,7 +375,7 @@ class IssueCycle(unittest.TestCase):
         self.review.side_effect = [verdict(decision="blocked"), verdict(decision="approve")]
         self.assertEqual(self.tick(), "paused")
         self.p.is_trusted_commenter.return_value = False
-        self.post(self.issue_notes, "继续修复")
+        self.post(self.issue_notes, "继续修复\n保留原需求")
         self.issue_notes[-1]["author_association"] = "OWNER"
         self.assertEqual(self.tick(), "ready")
 
