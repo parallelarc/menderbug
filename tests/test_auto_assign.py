@@ -270,7 +270,7 @@ class AutoAssign(unittest.TestCase):
                 patch.object(gitlab.GitLabProject, "get", return_value=mr) as get,
             ):
                 project.create_pull_request("Fix", "fix", "main", "body", expected_sha=SHA)
-                self.assertEqual(post.call_args.args[2].get("assignee_ids"), [99] if enabled else None)
+                self.assertEqual(post.call_args.args[2].get("assignee_ids"), [99])
                 get.assert_called_once_with("/3")
                 mr["assignees"] = []
                 project.verify_pull_request("3", "fix", SHA, "main")

@@ -1273,7 +1273,7 @@ def _deliver_commit(spec: DeliverySpec):
                 expected_sha=spec.commit_sha,
             )
         except (Failure, OSError) as exc:
-            if origin and getattr(exc, "before_send", False):
+            if origin and getattr(exc, "creation_rejected", False):
                 origin.pop("creating", None)
                 _save_issue_record(project, iid, saved)
             raise
@@ -1307,7 +1307,10 @@ def _deliver_commit(spec: DeliverySpec):
     }
     if origin:
         pending["cycle"] = {
-            "phase": "assigning" if project.policy.auto_assign else "assign",
+            "phase": "assigning" if (
+                project.policy.provider == "gitlab"
+                or (project.policy.auto_assign and project.policy.allows(str(pr_num)))
+            ) else "assign",
             "project": project.id, "issue": iid, "bot_id": bot_id,
             "head": spec.commit_sha, "requirements": origin["requirements"],
             "issue_fp": turn.issue_fp,

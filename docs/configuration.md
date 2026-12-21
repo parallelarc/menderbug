@@ -123,9 +123,9 @@ fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
 
 ## 自动指派
 
-在需要自动指派的仓库的 `[[projects]]` 表中添加 `auto_assign = true`，然后[预检并重建](operations.md#更新服务)。默认关闭。仅在启用 `"review"` 时可用，已有请求不会因启用此开关而补指派。
+在需要自动指派的仓库的 `[[projects]]` 表中添加 `auto_assign = true`，然后[预检并重建](operations.md#更新服务)。默认关闭。仅在启用 `"review"` 时可用，已有请求不会因启用此开关而补指派。Issue 闭环的首次指派独立于普通审查开关和编号范围，GitLab 在创建时一次完成。
 
-- **GitHub** 在 Menderbug 创建 PR 后立即追加 `github_bot_login` 为 Assignee，保留其他负责人。首次同步建立时间基线，此后也会处理这个账号从网页、CLI 等途径新建的同仓库 PR。服务核对作者的数字 ID、仓库、审查范围、就绪状态和最新提交。草稿转为就绪后才处理，外部 Fork 即使有审查授权也不会自动指派。令牌需有目标仓库的 `Issues: Read & Write` 权限。
+- **GitHub** 在 Menderbug 创建 PR 后立即追加 `github_bot_login` 为 Assignee，保留其他负责人。首次同步记录仓库已有请求的最大编号，此后也会处理这个账号从网页、CLI 等途径新建的同仓库 PR。服务核对作者的数字 ID、仓库、审查范围、就绪状态和最新提交。草稿转为就绪后才处理，外部 Fork 即使有审查授权也不会自动指派。令牌需有目标仓库的 `Issues: Read & Write` 权限。
 - **GitLab** 仅在 Menderbug 处理 Issue 并创建 MR 时，将已验证的项目机器人或服务账号 ID 随创建请求一起提交。其他来源的 MR 仍需手动指派。创建前没有 MR 编号，此选项需要同时启用 `"issues"` 并使用 `review_mrs = "all"`。
 - **取消与失败** 人工移除 Assignee 后，后续推送和服务重启不会重新指派。GitHub 在写入前记录一次性标记，写入结果不明确时只读取平台状态，不重复发送。若日志有 `AUTO_ASSIGN_FAILED`，请核对实际指派和令牌权限，必要时手动指派。只有平台确认指派后才会启动审查。
 

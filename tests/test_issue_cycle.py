@@ -137,6 +137,9 @@ class IssueCycle(unittest.TestCase):
                 iid=16, source_project_id=7, target_project_id=7,
                 source_branch=BRANCH, target_branch="main",
             )
+        p.pages.return_value = []
+        if not self.github:
+            self.row["assignees"] = [BOT]
         p.pull.return_value = self.row
 
         def api(path, data=None, method=None):
@@ -164,7 +167,7 @@ class IssueCycle(unittest.TestCase):
                 with patch.dict(self.row, wrong), self.assertRaisesRegex(Failure, "unverified_request_creation"):
                     self.tick()
                 self.assertFalse(review.managed_request(p, 16))
-        self.assertEqual(self.tick(), "assigning" if policy.auto_assign else "assign")
+        self.assertEqual(self.tick(), "assign" if self.github and not (policy.auto_assign and policy.allows("16")) else "assigning")
         self.assertTrue(review.managed_request(p, 16))
 
     def state(self):
@@ -416,6 +419,24 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.tick(), "assignment_failed")
         self.p.api.assert_not_called()
         self.review.assert_not_called()
+
+    def test_removed_assignment_before_first_check_is_not_repeated(self):
+        self.create()
+        self.p.pages.return_value = [{"event": "unassigned", "assignee": BOT}]
+        self.assertEqual(self.tick(), "assignment_failed")
+        self.p.api.assert_not_called()
+        self.review.assert_not_called()
+
+    def test_creation_and_readback_failures_are_distinct(self):
+        for post_failed in (True, False):
+            p = Mock()
+            failure = ConnectionRefusedError()
+            failure.before_send = True
+            p.api.side_effect = [failure] if post_failed else [{"user": BOT, "number": 16}]
+            p.identity.side_effect = failure
+            with self.assertRaises(ConnectionRefusedError):
+                GitHubProject.create_pull_request(p, "title", BRANCH, "main", "body")
+            self.assertEqual(getattr(failure, "creation_rejected", False), post_failed)
 
     def test_no_assignment_no_review_no_repeated_assignment(self):
         self.create()
