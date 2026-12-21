@@ -587,9 +587,23 @@ class GitHubProject:
                 # requests so reopening an old PR cannot turn it into a new one.
                 through = (snapshot or {}).get("auto_assign_through")
                 legacy = (snapshot or {}).get("auto_assign_since")
-                if self.policy.auto_assign and through is None and legacy is None:
-                    newest = next(iter(self.pages("/pulls?state=all&sort=created&direction=desc")), None)
-                    through = int(newest["number"]) if newest else 0
+                if type(through) is not int or through < 0:
+                    through = None
+                if legacy is not None and (type(legacy) not in (int, float)
+                                           or not 0 < legacy < 253402300800):
+                    log.warning("AUTO_ASSIGN_INVALID_BASELINE project=%s", self.id)
+                    legacy = None
+                if self.policy.auto_assign and through is None:
+                    # One-time migration. Walk newest first to the old activation
+                    # boundary; subsequent arrivals use only repository numbers.
+                    through = 0
+                    for existing in self.pages("/pulls?state=all&sort=created&direction=desc"):
+                        if legacy is not None:
+                            created = datetime.fromisoformat(existing["created_at"])
+                            if created.tzinfo is not None and created.timestamp() > legacy:
+                                continue
+                        through = int(existing["number"])
+                        break
                 # Older snapshots may have several revisions of the same PR.
                 pending = {
                     iid: row["head"] for iid, row in last.items() if row.get("deferred")
@@ -603,15 +617,7 @@ class GitHubProject:
                     head = sha(row["head"]["sha"])
                     prior = last.get(iid)
                     draft = is_draft(row)
-                    new_request = False
-                    if self.policy.auto_assign:
-                        if through is not None:
-                            new_request = int(iid) > through
-                        else:
-                            # Preserve an existing activation cutoff, including
-                            # drafts and requests created during downtime.
-                            created = datetime.fromisoformat(row["created_at"])
-                            new_request = created.tzinfo is not None and created.timestamp() > legacy
+                    new_request = self.policy.auto_assign and int(iid) > through
                     if new_request and not draft:
                         row = assign_new(self, row, bot)
                     assigned = (
@@ -705,10 +711,7 @@ class GitHubProject:
                 )
                 state["open"] = opened
                 if self.policy.auto_assign:
-                    if through is None:
-                        state["auto_assign_since"] = legacy
-                    else:
-                        state["auto_assign_through"] = through
+                    state["auto_assign_through"] = through
                 if state != snapshot:
                     save(self.state_file, state)
                 for iid, head in state["pending"]:
