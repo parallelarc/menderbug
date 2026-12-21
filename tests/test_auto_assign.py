@@ -45,9 +45,9 @@ class AutoAssign(unittest.TestCase):
         self.project = self.github()
         self.project.scan(worker)
 
-    def github(self, enabled=True):
+    def github(self, enabled=True, features=("review",)):
         policy = Policy("owner/repo", 7, provider="github", github_bot_login="owner",
-                        features=("review",), review_mrs="all", auto_assign=enabled,
+                        features=features, review_mrs="all", auto_assign=enabled,
                         fork_approvals={"4": SHA})
         project = github.GitHubProject(policy)
         project.bot_account = Mock(return_value=ACCOUNT)
@@ -94,10 +94,10 @@ class AutoAssign(unittest.TestCase):
 
     def test_baseline_uses_numbers_and_resets_in_issue_only_mode(self):
         self.rows = [pull()]
-        with patch("menderbug.issues.worker.scan"):
-            disabled = self.github(False)
-            object.__setattr__(disabled.policy, "features", ("issues",))
+        with patch("menderbug.issues.worker.scan") as scan:
+            disabled = self.github(False, ("issues",))
             disabled.scan(worker)
+            scan.assert_called_once_with(disabled)
         p = self.github()
         p.scan(worker)
         p.scan(worker)
@@ -106,6 +106,22 @@ class AutoAssign(unittest.TestCase):
         p.pull.side_effect = [pull(2), pull(2, assignees=[ACCOUNT])]
         p.scan(worker)
         p.api.assert_called_once_with("/issues/2/assignees", {"assignees": ["owner"]}, "POST")
+
+    def test_first_scan_race_and_legacy_cutoff(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                worker.jobs = ReviewQueue()
+                p = self.github()
+                if legacy:
+                    p.state_file.write_text('{"open": {}, "auto_assign_since": 1700000000}')
+                else:
+                    p.state_file.unlink()
+                self.rows = [pull(1 + int(legacy))]
+                p.pages = lambda path, *args: self.rows if "state=open" in path else []
+                row = self.rows[0]
+                p.pull.side_effect = [row, dict(row, assignees=[ACCOUNT])]
+                p.scan(worker)
+                self.assertIn((p.id, str(row["number"])), worker.jobs.waiting)
 
     def test_retry_only_when_known_not_sent(self):
         p = self.project

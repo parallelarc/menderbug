@@ -1,6 +1,7 @@
 """GitHub.com repository access and durable tracking of observed PR heads."""
 
 import base64
+from datetime import datetime
 import fcntl
 import hashlib
 import http.client
@@ -491,7 +492,15 @@ class GitHubProject:
         try:
             # Preserve PR event collection for listen-only (features=[]) as well as review-enabled repos;
             # skip open-PR polling only for issue-only repositories.
-            snapshot = json.loads(self.state_file.read_text()) if self.state_file.exists() else None
+            try:
+                snapshot = json.loads(self.state_file.read_text()) if self.state_file.exists() else None
+                if snapshot is not None and not isinstance(snapshot, dict):
+                    raise Failure("invalid_pr_snapshot")
+            except (Failure, OSError, ValueError):
+                if self.policy.auto_review or not self.policy.auto_issues:
+                    raise
+                log.warning("PR_SNAPSHOT_UNREADABLE project=%s", self.id)
+                snapshot = None
             if snapshot and not self.policy.auto_assign:
                 if {"auto_assign_since", "auto_assign_through"} & snapshot.keys():
                     snapshot.pop("auto_assign_since", None)
@@ -502,7 +511,8 @@ class GitHubProject:
                 # PR numbers are repository-local and monotonic. Include closed
                 # requests so reopening an old PR cannot turn it into a new one.
                 through = (snapshot or {}).get("auto_assign_through")
-                if self.policy.auto_assign and through is None:
+                legacy = (snapshot or {}).get("auto_assign_since")
+                if self.policy.auto_assign and through is None and legacy is None:
                     newest = next(iter(self.pages("/pulls?state=all&sort=created&direction=desc")), None)
                     through = int(newest["number"]) if newest else 0
                 # Older snapshots may have several revisions of the same PR.
@@ -518,7 +528,16 @@ class GitHubProject:
                     head = sha(row["head"]["sha"])
                     prior = last.get(iid)
                     draft = is_draft(row)
-                    if self.policy.auto_assign and int(iid) > through and not draft:
+                    new_request = False
+                    if self.policy.auto_assign:
+                        if through is not None:
+                            new_request = int(iid) > through
+                        else:
+                            # Preserve an existing activation cutoff, including
+                            # drafts and requests created during downtime.
+                            created = datetime.fromisoformat(row["created_at"])
+                            new_request = created.tzinfo is not None and created.timestamp() > legacy
+                    if new_request and not draft:
                         row = assign_new(self, row, bot)
                     assigned = (
                         self.is_assigned(row, bot=bot)
@@ -571,7 +590,7 @@ class GitHubProject:
                             )
                         continue
                     approved = self.policy.fork_approvals.get(iid) == head
-                    if snapshot is None and not approved:
+                    if snapshot is None and not approved and not new_request:
                         continue
                     was_unassigned = bool(prior and prior.get("unassigned"))
                     ready = prior and (
@@ -611,7 +630,10 @@ class GitHubProject:
                 )
                 state["open"] = opened
                 if self.policy.auto_assign:
-                    state["auto_assign_through"] = through
+                    if through is None:
+                        state["auto_assign_since"] = legacy
+                    else:
+                        state["auto_assign_through"] = through
                 if state != snapshot:
                     save(self.state_file, state)
                 for iid, head in state["pending"]:
