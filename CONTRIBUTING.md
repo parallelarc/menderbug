@@ -2,11 +2,11 @@
 
 [English](#english) · [中文首页](README.zh-CN.md) · [源码导览](docs/architecture.md)
 
-Review Bot 面向在 Mac mini 上自托管的个人开发者。请让默认安装保持简单，使用一个常驻容器，按需开启发布和测试。
+Menderbug 面向在 Mac mini 上自托管的个人开发者。请让默认安装保持简单，使用一个常驻容器，按需开启发布、Issue 处理、容器测试和飞书通知。
 
 ## 反馈问题
 
-普通问题请注明提交号、平台（GitHub 或 GitLab）、运行模式、最小复现步骤、预期和实际结果。用虚构项目与数据替换真实内容。涉及漏洞或敏感信息时，请走[私密报告流程](SECURITY.md)。
+普通问题请注明提交号、平台（GitHub 或 GitLab）、运行配置、最小复现步骤、预期和实际结果。用虚构项目与数据替换真实内容。涉及漏洞或敏感信息时，请走[私密报告流程](SECURITY.md)。
 
 ## 提交改动
 
@@ -24,11 +24,11 @@ Review Bot 面向在 Mac mini 上自托管的个人开发者。请让默认安�
 
 [Home](README.md) · [Source guide](docs/architecture.md)
 
-Review Bot is for people who run their own reviewer on a Mac mini. Keep the default installation to one long-running container, with publishing and test execution as opt-in features.
+Menderbug is for people who run their own reviewer and issue worker on a Mac mini. Keep the default installation to one long-running container, with publishing, issue handling, test execution and Feishu notifications as opt-in features.
 
 ### Report a bug
 
-Include the commit, platform (GitHub or GitLab), deployment mode, minimal steps, expected behavior and actual result. Use fictional repositories and data. Follow the [private reporting process](SECURITY.md#english) for vulnerabilities or sensitive information.
+Include the commit, platform (GitHub or GitLab), configuration, minimal steps, expected behavior and actual result. Use fictional repositories and data. Follow the [private reporting process](SECURITY.md#english) for vulnerabilities or sensitive information.
 
 ### Submit a change
 

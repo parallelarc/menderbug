@@ -23,7 +23,8 @@ PLATFORMS = {
 DEST_ROOT = Path("/usr/local/lib/codex")
 arch, checksum = PLATFORMS[platform.machine()]
 url = f"https://registry.npmjs.org/@openai/codex/-/codex-{VERSION}-linux-{arch}.tgz"
-cache = Path("/var/cache/review-cli") / f"codex-{VERSION}-linux-{arch}.tgz"
+cache = Path("/var/cache/menderbug-cli") / f"codex-{VERSION}-linux-{arch}.tgz"
+cache.parent.mkdir(parents=True, exist_ok=True)
 if not cache.is_file():
     with (
         urllib.request.urlopen(url, timeout=180) as response,

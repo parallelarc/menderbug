@@ -2,9 +2,9 @@
 
 [English home](../README.md) · [中文首页](../README.zh-CN.md) · [发布选项](configuration.md#自动审查与发布)
 
-虚构的 GitHub PR `#42` 新增一个计算平均值的函数。以下示例用模拟的审查结果生成，链接指向本页。默认只生成本地报告，启用发布后才会出现评论。
+虚构的 GitHub PR `#42` 新增一个计算平均值的函数，并已指派（Assign）给机器人账号。以下示例用模拟的审查结果生成，链接指向本页。默认只生成本地报告，启用发布后才会出现评论。
 
-*This fictional PR adds an average function. The examples use simulated findings and link within this page. Only the local report is written by default. The comments below illustrate opt-in publishing. Review text is in Chinese.*
+*This fictional PR adds an average function and is assigned to the bot account. The examples use simulated findings and link within this page. Only the local report is written by default. The comments below illustrate opt-in publishing. Review text is in Chinese.*
 
 ## 首次提交
 
@@ -82,9 +82,9 @@ def average(values):
 
 ## 原讨论的更新
 
-原评论保留问题与建议，末尾补上修复提交和依据。权限允许时，Bot 自动解决这条讨论。
+原评论保留问题与建议，末尾补上修复提交和依据。权限允许时，Menderbug 自动解决这条讨论，并在核验完成后点上 `🚀`。
 
-*The original comment keeps the finding and suggestion. The edit records the fixing commit and explains that empty lists now return before division. The bot resolves the thread when permissions allow.*
+*The original comment keeps the finding and suggestion. The edit records the fixing commit and explains that empty lists now return before division. Menderbug resolves the thread when permissions allow and reacts with `🚀` once verified.*
 
 > **[P2] 空列表会触发除零错误**
 >
@@ -98,6 +98,6 @@ def average(values):
 >
 > **修复依据**　第 3 行先判断列表是否为空。空列表直接返回 `None`，只有非空列表才会执行除法。
 
-这里的「Docker 检查未配置测试」指 Bot 没有为目标仓库运行测试。仓库自己的 CI 独立运行。测试通过或下一轮没有提到旧问题，都不足以确认修复。
+这里的「Docker 检查未配置测试」指 Menderbug 没有为目标仓库运行测试。仓库自己的 CI 独立运行。测试通过或下一轮没有提到旧问题，都不足以确认修复。
 
-*The Docker status means the bot had no tests configured for this repository. Repository CI runs independently. A passing test or an omitted finding alone does not establish a fix.*
+*The Docker status means Menderbug had no tests configured for this repository. Repository CI runs independently. A passing test or an omitted finding alone does not establish a fix.*

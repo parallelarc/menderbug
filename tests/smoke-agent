@@ -8,13 +8,13 @@ AUTH_FILE="${CODEX_AUTH_FILE:-$HOME/.codex/auth.json}"
 [ -f "$AUTH_FILE" ] || { echo "Missing Codex login file: $AUTH_FILE" >&2; exit 1; }
 
 if [ "${1:-}" = "--build" ]; then
-    docker build --target base -t local/mr-test-base:1 docker
-    docker build --target bot -f docker/Bot.Dockerfile -t local/review-bot:latest .
+    docker build --target base -t local/menderbug-test-base:1 docker
+    docker build --target menderbug -f docker/Menderbug.Dockerfile -t local/menderbug:latest .
 fi
-docker image inspect local/mr-test-base:1 >/dev/null 2>&1 ||
-    docker build --target base -t local/mr-test-base:1 docker
-docker image inspect local/review-bot:latest >/dev/null 2>&1 ||
-    docker build --target bot -f docker/Bot.Dockerfile -t local/review-bot:latest .
+docker image inspect local/menderbug-test-base:1 >/dev/null 2>&1 ||
+    docker build --target base -t local/menderbug-test-base:1 docker
+docker image inspect local/menderbug:latest >/dev/null 2>&1 ||
+    docker build --target menderbug -f docker/Menderbug.Dockerfile -t local/menderbug:latest .
 
 PROXY="${CODEX_HTTPS_PROXY:-}"
 if [ -z "$PROXY" ] && [ -f .env ]; then
@@ -29,9 +29,9 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from review_bot.issues import agent, workspace
-from review_bot.review import checks
-from review_bot.review.context import Snapshot
+from menderbug.issues import agent, workspace
+from menderbug.review import checks
+from menderbug.review.context import Snapshot
 
 auth_bytes = sys.stdin.buffer.read()
 if not auth_bytes.strip():
@@ -120,9 +120,9 @@ print("SMOKE_AGENT_OK: full native Codex tool execution verified!", flush=True)
 PY
 )
 
-# Run inside the bot image's Python 3.12 with only the Docker socket + auth file streamed via stdin.
+# Run inside the menderbug image's Python 3.12 with only the Docker socket + auth file streamed via stdin.
 docker run --rm -i \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -e "SMOKE_PROXY=$PROXY" \
     --entrypoint python \
-    local/review-bot:latest -c "$SCRIPT" < "$AUTH_FILE"
+    local/menderbug:latest -c "$SCRIPT" < "$AUTH_FILE"

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 28" width="480" height="28" fill="none" shape-rendering="crispEdges">
+  <!-- Hallownest Pixel Filigree Divider (Soul-Silver & Lumafly Glow) -->
+  <rect x="36" y="13" width="164" height="2" fill="#334663"/>
+  <rect x="120" y="13" width="80" height="2" fill="#546b94"/>
+  <rect x="176" y="13" width="28" height="2" fill="#8fa8d4"/>
+
+  <rect x="280" y="13" width="164" height="2" fill="#334663"/>
+  <rect x="280" y="13" width="80" height="2" fill="#546b94"/>
+  <rect x="276" y="13" width="28" height="2" fill="#8fa8d4"/>
+
+  <!-- Left & right Hallownest pixel horn flourishes -->
+  <rect x="208" y="11" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="212" y="9" width="4" height="2" fill="#c6d8f5"/>
+  <rect x="208" y="15" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="212" y="17" width="4" height="2" fill="#546b94"/>
+
+  <rect x="268" y="11" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="264" y="9" width="4" height="2" fill="#c6d8f5"/>
+  <rect x="268" y="15" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="264" y="17" width="4" height="2" fill="#546b94"/>
+
+  <!-- Center Soul Crest Pixel Diamond -->
+  <rect x="236" y="6" width="8" height="16" fill="#172033"/>
+  <rect x="232" y="10" width="16" height="8" fill="#172033"/>
+  <rect x="238" y="4" width="4" height="2" fill="#c6e0ff"/>
+  <rect x="234" y="8" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="242" y="8" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="230" y="12" width="4" height="4" fill="#c6e0ff"/>
+  <rect x="246" y="12" width="4" height="4" fill="#c6e0ff"/>
+  <rect x="234" y="18" width="4" height="2" fill="#546b94"/>
+  <rect x="242" y="18" width="4" height="2" fill="#546b94"/>
+  <rect x="238" y="22" width="4" height="2" fill="#8fa8d4"/>
+  <rect x="238" y="12" width="4" height="4" fill="#f5faff"/>
+</svg>

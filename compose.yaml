@@ -1,61 +1,72 @@
+x-menderbug-runtime: &menderbug-runtime
+  image: local/menderbug:latest
+  pull_policy: build
+  build:
+    context: .
+    dockerfile: docker/Menderbug.Dockerfile
+    target: menderbug
+  read_only: true
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID]
+  security_opt: [no-new-privileges:true]
+  environment:
+    GITLAB_HOST: ${GITLAB_HOST:-}
+    CODEX_HTTPS_PROXY: ${CODEX_HTTPS_PROXY:-}
+    TZ: ${MENDERBUG_TZ:-UTC}
+  tmpfs:
+    - /tmp:size=512m,mode=1777,nosuid,nodev
+    - /home/menderbug/.codex:size=96m,mode=1777,nosuid,nodev
+  volumes:
+    - type: bind
+      source: ./projects.toml
+      target: /app/projects.toml
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./.env
+      target: /home/menderbug/.env
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ${CODEX_AUTH_FILE:-${HOME}/.codex/auth.json}
+      target: /home/menderbug/.codex/auth.json
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: /var/run/docker.sock
+      target: /var/run/docker.sock
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./checks.toml
+      target: /app/checks.toml
+      read_only: true
+      bind: {create_host_path: false}
+    - type: bind
+      source: ./trusted-deps
+      target: /app/trusted-deps
+      read_only: true
+      bind: {create_host_path: false}
+    - ${MENDERBUG_DATA:-./state}:/home/menderbug/Library/Application Support/menderbug
+    - ${MENDERBUG_LOGS:-./logs}:/home/menderbug/Library/Logs/menderbug
+    - ./reports:/app/reports
+
 services:
-  review-bot:
-    image: local/review-bot:latest
-    pull_policy: build
-    build:
-      context: .
-      dockerfile: docker/Bot.Dockerfile
-      target: bot
+  preflight:
+    <<: *menderbug-runtime
+    restart: "no"
+    command: ["--check"]
+
+  menderbug:
+    <<: *menderbug-runtime
     init: true
     restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [SETUID, SETGID]
-    security_opt: [no-new-privileges:true]
+    depends_on:
+      preflight:
+        condition: service_completed_successfully
     cpus: 1.0
     mem_limit: 1g
     pids_limit: 160
-    environment:
-      GITLAB_HOST: ${GITLAB_HOST:-}
-      CODEX_HTTPS_PROXY: ${CODEX_HTTPS_PROXY:-}
-      TZ: ${BOT_TZ:-UTC}
-    tmpfs:
-      - /tmp:size=512m,mode=1777,nosuid,nodev
-      - /home/review/.codex:size=96m,mode=1777,nosuid,nodev
-    volumes:
-      - type: bind
-        source: ./projects.toml
-        target: /app/projects.toml
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ./.env
-        target: /home/review/.env
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ${CODEX_AUTH_FILE:-${HOME}/.codex/auth.json}
-        target: /home/review/.codex/auth.json
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ./checks.toml
-        target: /app/checks.toml
-        read_only: true
-        bind: {create_host_path: false}
-      - type: bind
-        source: ./trusted-deps
-        target: /app/trusted-deps
-        read_only: true
-        bind: {create_host_path: false}
-      - ${BOT_DATA:-./state}:/home/review/Library/Application Support/gitlab-review-bot
-      - ${BOT_LOGS:-./logs}:/home/review/Library/Logs/gitlab-review-bot
-      - ./reports:/app/reports
     logging:
       driver: json-file
       options: {max-size: "2m", max-file: "4"}
@@ -66,13 +77,34 @@ services:
       retries: 4
       start_period: 45s
 
-  prepare:
+  secret:
     profiles: [tools]
-    image: local/review-bot:prepare
+    image: local/menderbug:latest
     pull_policy: build
     build:
       context: .
-      dockerfile: docker/Bot.Dockerfile
+      dockerfile: docker/Menderbug.Dockerfile
+      target: menderbug
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    working_dir: /workspace
+    entrypoint: ["python", "-B", "-m", "menderbug.secrets"]
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+        bind: {create_host_path: false}
+
+  prepare:
+    profiles: [tools]
+    image: local/menderbug:prepare
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: docker/Menderbug.Dockerfile
       target: prepare
     read_only: true
     cap_drop: [ALL]
@@ -80,7 +112,7 @@ services:
     security_opt: [no-new-privileges:true]
     volumes:
       - type: bind
-        source: ${BOT_DATA:-./state}/git
+        source: ${MENDERBUG_DATA:-./state}/git
         target: /git
         read_only: true
         bind: {create_host_path: false}

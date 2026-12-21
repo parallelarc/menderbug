@@ -8,11 +8,11 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot import __main__ as cli
-from review_bot import paths, projects
-from review_bot.projects import Failure, Policy
-from review_bot.publication import feishu, notes
-from review_bot.review import worker
+from menderbug import __main__ as cli
+from menderbug import paths, projects
+from menderbug.projects import Failure, Policy
+from menderbug.publication import feishu, notes
+from menderbug.review import worker
 
 BASE, HEAD = "a" * 40, "b" * 40
 APP_ID = "cli_synthetic012345"
@@ -96,6 +96,7 @@ feishu_receive_id_type = "open_id"
 provider = "github"
 path = "owner/repo"
 project_id = 7
+github_bot_login = "my-bot"
 {extra}
 """
                 )
@@ -191,6 +192,7 @@ class FeishuDelivery(unittest.TestCase):
             "state": "open",
             "number": 1,
             "draft": False,
+            "assignees": [{"id": 42, "login": "reviewer"}],
             "head": {"sha": HEAD, "repo": {"id": 7}},
             "base": {"sha": BASE, "repo": {"id": 7}},
         }
@@ -271,7 +273,7 @@ class FeishuDelivery(unittest.TestCase):
             summary="已完成修改",
             pr_url="https://github.com/team/demo/pull/15",
             pr_title="Fix #12",
-            branch="bot/issue-12",
+            branch="menderbug/issue-12",
             checks_status="Docker 测试通过",
             app_secret=APP_SECRET,
         )
@@ -303,7 +305,7 @@ class FeishuDelivery(unittest.TestCase):
         with (
             patch.object(feishu, "request", side_effect=OSError("offline")),
             patch.object(feishu.time, "sleep"),
-            self.assertLogs("review.feishu", level="ERROR") as logs,
+            self.assertLogs("menderbug.feishu", level="ERROR") as logs,
         ):
             self.assertIsNone(
                 feishu.notify_issue(
@@ -322,6 +324,7 @@ class FeishuDelivery(unittest.TestCase):
         report = notes.Report(HEAD, 1, BASE, "首次全量", 1, "Docker 检查未配置测试", [])
         cases = (
             ("draft", {"draft": True}),
+            ("unassigned", {"assignees": []}),
             ("closed", {"state": "closed"}),
             ("superseded", {"head": {"sha": "c" * 40, "repo": {"id": 7}}}),
             ("untrusted_fork", {"head": {"sha": HEAD, "repo": {"id": 999}}}),
@@ -337,7 +340,7 @@ class FeishuDelivery(unittest.TestCase):
                     self.assertIsNone(feishu.notify(project, 1, HEAD, path))
                     api.assert_not_called()
                 self.assertFalse(path.with_suffix(".feishu.json").exists())
-                if name == "draft":
+                if name in ("draft", "unassigned"):
                     self.assertTrue(path.with_suffix(".feishu.deferred").is_file())
                     # Ready transition resumes the deferred notification even without publishing.
                     path.write_text("# report\n")
@@ -449,7 +452,7 @@ class FeishuDelivery(unittest.TestCase):
                 side_effect=[(project, "1", HEAD, path), StopIteration],
             ),
             patch.object(worker.jobs, "task_done"),
-            self.assertLogs("review", level="ERROR") as logs,
+            self.assertLogs("menderbug", level="ERROR") as logs,
         ):
             with self.assertRaises(StopIteration):
                 worker.worker()

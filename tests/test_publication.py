@@ -5,10 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot.github.publisher import GitHubPublisher
-from review_bot.gitlab import publisher as gitlab
-from review_bot.projects import Failure, Policy
-from review_bot.publication import delivery, notes
+from menderbug.github.publisher import GitHubPublisher
+from menderbug.gitlab import publisher as gitlab
+from menderbug.projects import Failure, Policy
+from menderbug.publication import delivery, notes
 
 BASE, HEAD = "a" * 40, "b" * 40
 ACCOUNT = {"id": 42}
@@ -34,6 +34,7 @@ class Publication(unittest.TestCase):
             "state": "open",
             "number": 1,
             "draft": False,
+            "assignees": [ACCOUNT],
             "head": {"sha": HEAD, "repo": {"id": 7}},
             "base": {"sha": BASE, "repo": {"id": 7}},
         }
@@ -60,6 +61,9 @@ class Publication(unittest.TestCase):
         self.assertTrue(self.publish().endswith("#issuecomment-8"))
         self.assertTrue(self.path.with_suffix(".sent.md").is_file())
         self.assertFalse(self.path.with_suffix(".pending.md").exists())
+        self.project.react_request.assert_called_once_with(
+            "1", "rocket", expected_sha=HEAD
+        )
         self.publish()
         writes = [c.args for c in self.project.api.call_args_list if len(c.args) > 1]
         self.assertEqual(writes, [("/issues/1/comments", {"body": summary}, "POST")])
@@ -79,6 +83,10 @@ class Publication(unittest.TestCase):
 
     def test_draft_stays_pending_and_obsolete_revision_becomes_stale(self):
         pr = self.project.pull.return_value
+        pr["assignees"] = []
+        self.publish()
+        self.assertTrue(self.path.with_suffix(".pending.md").is_file())
+        pr["assignees"] = [ACCOUNT]
         pr["draft"] = True
         self.publish()
         self.assertTrue(self.path.with_suffix(".pending.md").is_file())
@@ -158,6 +166,7 @@ class GitLabWrites(unittest.TestCase):
             "iid": 1,
             "draft": False,
             "state": "opened",
+            "assignees": [ACCOUNT],
             "sha": HEAD,
             "source_project_id": 7,
             "target_project_id": 7,
@@ -165,6 +174,7 @@ class GitLabWrites(unittest.TestCase):
         }
         for change, expected in (
             ({"draft": True}, "draft_mr"),
+            ({"assignees": []}, "unassigned_mr"),
             ({"source_project_id": 8}, "untrusted_source"),
             ({"sha": "c" * 40}, "stale_or_closed_mr"),
         ):

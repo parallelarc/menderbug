@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot.projects import Failure, Policy
-from review_bot.publication import notes
-from review_bot.review import checks, codex, context, worker
+from menderbug.projects import Failure, Policy
+from menderbug.publication import notes
+from menderbug.review import checks, codex, context, worker
 
 BASE, FIRST, NEXT = "a" * 40, "b" * 40, "c" * 40
 ISSUE = {
@@ -137,7 +137,7 @@ class Review(unittest.TestCase):
             execute.assert_not_called()
         with (
             patch.object(checks, "verify", return_value=proof),
-            self.assertLogs("review", level="ERROR") as logs,
+            self.assertLogs("menderbug", level="ERROR") as logs,
         ):
             path = self.review(FIRST)
         summary = notes.Plan(self.project, 1, FIRST, path).summary()

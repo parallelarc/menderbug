@@ -5,32 +5,39 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from review_bot import paths
-from review_bot.github import client as github
-from review_bot.gitlab import client as gitlab
-from review_bot.gitlab import listener
-from review_bot.projects import Failure, Policy
-from review_bot.review import worker
-from review_bot.review.admission import ReviewQueue
+from menderbug import paths
+from menderbug.github import client as github
+from menderbug.gitlab import client as gitlab
+from menderbug.gitlab import listener
+from menderbug.projects import Failure, Policy
+from menderbug.review import worker
+from menderbug.review.admission import ReviewQueue
 
 A, B, C = ("a" * 40, "b" * 40, "c" * 40)
 PROVIDERS = ("github", "gitlab")
+GH_BOT = {"id": 42, "login": "reviewer"}
+GL_BOT = {"id": 42, "username": "project_7_bot_test", "bot": True}
+OTHER_USER = {"id": 999, "login": "someone-else", "username": "someone-else"}
 
 
-def request(provider, sha, *, number=1, draft=False, source=7):
+def request(provider, sha, *, number=1, draft=False, source=7, assigned=True):
     if provider == "github":
+        assignees = [GH_BOT] if assigned is True else ([OTHER_USER] if assigned == "other" else [])
         return {
             "number": number,
             "draft": draft,
+            "assignees": assignees,
             "updated_at": "2026-01-01T00:00:00Z",
             "head": {"sha": sha, "repo": {"id": source}},
             "base": {"repo": {"id": 7}},
         }
+    assignees = [GL_BOT] if assigned is True else ([OTHER_USER] if assigned == "other" else [])
     return {
         "id": 100 + number,
         "iid": number,
         "state": "opened",
         "draft": draft,
+        "assignees": assignees,
         "sha": sha,
         "source_project_id": source,
         "target_project_id": 7,
@@ -44,8 +51,23 @@ class Events(unittest.TestCase):
             self.enterContext(patch.object(module, "DATA", root))
         self.enterContext(patch.object(worker, "REPORTS", root / "reports"))
         self.enterContext(patch.object(worker, "jobs", ReviewQueue()))
+        gitlab._BOT_CACHE.clear()
+        self.enterContext(
+            patch.object(gitlab, "identity", return_value=(GL_BOT, "stub-token"))
+        )
+        self.enterContext(
+            patch.object(gitlab, "bot_token", return_value="stub-token")
+        )
+        self.gh_react = self.enterContext(
+            patch.object(github.GitHubProject, "react_request", return_value=True)
+        )
+        self.gl_react = self.enterContext(
+            patch.object(gitlab.GitLabProject, "react_request", return_value=True)
+        )
 
     def scan(self, provider, rows, **options):
+        if provider == "github":
+            options.setdefault("github_bot_login", GH_BOT["login"])
         policy = Policy(
             "team/demo",
             7,
@@ -79,6 +101,101 @@ class Events(unittest.TestCase):
                     self.assertEqual(
                         self.scan(provider, [request(provider, sha)]), [("1", sha)]
                     )
+
+    def test_unassigned_requests_are_ignored_until_assigned_and_immediately_react_eyes(self):
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                react_mock = self.gh_react if provider == "github" else self.gl_react
+                react_mock.reset_mock()
+                # Existing unassigned PR/MR at startup is recorded as unassigned, not queued or reacted.
+                self.assertEqual(
+                    self.scan(provider, [request(provider, A, assigned=False)]), []
+                )
+                # New PR/MR assigned to someone else is also ignored without reacting.
+                self.assertEqual(
+                    self.scan(
+                        provider,
+                        [
+                            request(provider, A, number=1, assigned=False),
+                            request(provider, B, number=2, assigned="other"),
+                        ],
+                    ),
+                    [],
+                )
+                react_mock.assert_not_called()
+
+                # Explicitly assigning PR/MR #1 to the bot immediately reacts with 'eyes'
+                # on the listener thread (before worker dequeue) and queues #1 without needing a push!
+                self.assertEqual(
+                    self.scan(
+                        provider,
+                        [
+                            request(provider, A, number=1, assigned=True),
+                            request(provider, B, number=2, assigned="other"),
+                        ],
+                    ),
+                    [("1", A)],
+                )
+                react_mock.assert_called_once_with("1", "eyes", expected_sha=A)
+
+                # Subsequent polling while #1 is still queued does NOT spam duplicate reactions.
+                react_mock.reset_mock()
+                self.assertEqual(
+                    self.scan(
+                        provider,
+                        [request(provider, A, number=1, assigned=True)],
+                    ),
+                    [("1", A)],
+                )
+                react_mock.assert_not_called()
+
+                # Pushing a new head B while still assigned acknowledges B once and coalesces to B.
+                self.assertEqual(
+                    self.scan(
+                        provider,
+                        [request(provider, B, number=1, assigned=True)],
+                    ),
+                    [("1", B)],
+                )
+                react_mock.assert_called_once_with("1", "eyes", expected_sha=B)
+
+                # Unassigning immediately cancels queued work.
+                react_mock.reset_mock()
+                self.assertEqual(
+                    self.scan(
+                        provider,
+                        [request(provider, B, number=1, assigned=False)],
+                    ),
+                    [],
+                )
+                react_mock.assert_not_called()
+
+    def test_gitlab_notes_signal_triggers_instant_assignment_pickup(self):
+        policy = Policy("team/demo", 7, provider="gitlab", auto_review=True, review_mrs="all")
+        project = gitlab.GitLabProject(policy, 7)
+        unassigned_mr = request("gitlab", A, number=3, assigned=False)
+        assigned_mr = request("gitlab", A, number=3, assigned=True)
+        ws = Mock()
+        with patch.object(gitlab.GitLabProject, "pages", return_value=[unassigned_mr]):
+            session = listener.Listener(ws, project)
+            session.refresh("connect")
+            session.reconcile()
+        self.assertEqual(worker.jobs.waiting, {})
+        self.assertGreater(session.next_sync, 0)
+
+        note_channel = None
+        for ident, (kind, target) in session.channels.items():
+            if kind == "notes" and target == "3":
+                note_channel = ident
+                break
+        self.assertIsNotNone(note_channel)
+        with (
+            patch.object(gitlab.GitLabProject, "pages", return_value=[]),
+            patch.object(gitlab.GitLabProject, "get", return_value=assigned_mr),
+        ):
+            session.handle({"identifier": note_channel, "message": {"event": "updated"}})
+        self.assertEqual(session.next_sync, 0)
+        self.assertNotIn("unassigned", session.state["3"])
 
     def test_draft_cancels_queued_work_and_ready_needs_no_extra_commit(self):
         for provider in PROVIDERS:
@@ -129,7 +246,7 @@ class Events(unittest.TestCase):
         self.assertEqual(self.scan("github", rows, queue_limit=1), [("2", A)])
         _, _, _, path = worker.jobs.get()
         worker.jobs.task_done()
-        path.parent.mkdir(parents=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("completed")
         self.assertEqual(self.scan("github", rows, queue_limit=1), [("1", A)])
 
