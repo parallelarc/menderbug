@@ -659,6 +659,79 @@ class IssueCycle(unittest.TestCase):
         details = [v["detail"] for v in self.solve.call_args.args[3]["repair"]["findings"].values()]
         self.assertCountEqual(details, ["核对负数", "日志" * 7000 + "核对空输入"])
 
+    def test_symbol_replacement(self):
+        self.feedback_ready()
+        self.assertTrue(feedback.acknowledgement("👍！🎉！"))
+        for i, op in enumerate(("! :arrow_right: !!", ": ➜ ::", "? ➡️ ??", "👍 !! :arrow_left: !"), 81):
+            self.inline.append({"id": i, "body": op, "path": "app.py", "line": 2})
+            self.threads[i] = []
+        self.solve.return_value = solve("F1", "F2", "F3", "F4")
+        self.assertEqual(self.tick(), "review")
+        self.assertCountEqual([f["detail"] for f in self.state()["findings"].values()],
+                              [item["body"] for item in self.inline])
+        for thread in self.threads.values():
+            self.assertEqual(len(thread), 1)
+
+    def queue_feedback(self, provider):
+        self.feedback_ready(provider)
+        self.post(self.request_notes, "日志" * 6800)
+        worker.scan(self.p)
+        self.assertEqual(self.state()["feedback_pending"], ["F1"])
+
+    def test_pending_feedback_budget(self):
+        self.queue_feedback("github")
+        self.post(self.request_notes, "日志" * 6800 + "另一个问题")
+        ref = f"comment-{self.request_notes[-1]['id']}"
+        self.assertEqual(self.tick(), "paused")
+        self.assertNotIn(ref, self.state()["feedback"]["versions"])
+        self.assertEqual(self.state()["feedback_pending"], ["F1"])
+        self.assertEqual(self.solve.call_count, 1)
+
+    def test_resume_pending_feedback(self):
+        self.queue_feedback("gitlab")
+        self.post(self.request_notes, "x" * 70000)
+        oversized = self.request_notes[-1]
+        self.assertEqual(self.tick(), "paused")
+        self.request_notes.remove(oversized)
+        self.post(self.issue_notes, "继续修复", {"id": 9})
+        self.p.is_trusted_commenter.return_value = True
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.review.call_count, 1)
+        self.assertEqual(list(self.solve.call_args.args[3]["repair"]["findings"]), ["F1"])
+        self.assertEqual(sum("开发回复 F1" in n["body"] for n in self.request_notes), 1)
+
+    def test_hold_survives_revision(self):
+        self.feedback_ready()
+        self.post(self.request_notes, "x" * 70000)
+        publish = self.p.post_request_comment.side_effect
+        self.p.post_request_comment.side_effect = TimeoutError()
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual(self.state()["outbox"][0][0], "request")
+        self.set_head(SECOND)
+        self.p.post_request_comment.side_effect = publish
+        self.assertEqual(self.tick(), "paused")
+        self.assertIn("暂缓合并", self.request_notes[-1]["body"][:100])
+        self.assertFalse(self.state()["outbox"])
+        self.tick(queued=False)
+
+    def test_lost_hold_receipt_keeps_original_body_across_revisions(self):
+        self.feedback_ready("gitlab")
+        self.post(self.request_notes, "x" * 70000)
+        publish = self.p.post_request_comment.side_effect
+
+        def lost(*args, **kwargs):
+            publish(*args, **kwargs)
+            raise TimeoutError()
+
+        self.p.post_request_comment.side_effect = lost
+        self.assertEqual(self.tick(), "paused")
+        self.p.post_request_comment.side_effect = publish
+        self.set_head(SECOND)
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual(sum("暂缓合并" in n["body"] for n in self.request_notes), 1)
+        self.assertFalse(self.state()["outbox"])
+
     def test_feedback_budget_includes_full_redacted_utf8_at_exact_limit(self):
         self.feedback_ready()
         prefix = "输入越界\n"

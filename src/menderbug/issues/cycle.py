@@ -150,7 +150,9 @@ def _defer_replies(c):
     if keep:
         c["replies"] = {key: c[key] for key in ("head", "round", "sequence")}
         c["replies"]["outbox"] = keep
-    c["outbox"] = [row for row in c["outbox"] if c["phase"] == "paused" and row[0] == "issue"]
+    # A pause stays in effect across revisions. Its notices must still be
+    # delivered on both surfaces, unlike a superseded approval.
+    c["outbox"] = [row for row in c["outbox"] if c["phase"] == "paused" and row[0] in ("issue", "request")]
 
 
 def _verified(proof, sha):
@@ -235,6 +237,7 @@ class Turn:
         rebuilding = (c["phase"], phase) in (("repair", "pushing"), ("pushing", "repair"))
         if not rebuilding:
             c["failures"] = 0
+        c.pop("notice_head", None)
         c.update(phase=phase, sequence=c["sequence"] + 1, outbox=list(notes))
         c.pop("retry_after", None)
         self.save()
@@ -305,8 +308,9 @@ class Turn:
                 c["watermark"] = max((int(n["id"]) for n in p.issue_comments(self.iid)), default=0)
                 self.save()
             marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{batch['sequence']}:{target} -->"
+            revision = batch.get("notice_head", batch["head"])
             body = check_outbound_field(
-                f"{message}\n\n提交 `{batch['head']}` · 第 {batch['round']} 轮\n\n{marker}", p.policy.host
+                f"{message}\n\n提交 `{revision}` · 第 {batch['round']} 轮\n\n{marker}", p.policy.host
             )
             self.live()
             github = p.policy.provider == "github"
@@ -593,11 +597,12 @@ class Turn:
             if head != c["head"]:
                 c["stalled"] = False
                 c["after_repair"] = False
+            if c["phase"] in ("paused", "assignment_failed") and c.get("outbox"):
+                # Preserve the exact body for read-back after a lost POST.
+                c.setdefault("notice_head", c["head"])
             c["head"] = head
             c.pop("proposal", None)
             if c["phase"] in ("paused", "assignment_failed"):
-                # Never bind an old review or a reply to a new revision.
-                c["outbox"] = [item for item in c.get("outbox", []) if item[0] == "issue"]
                 self.save()
             elif c["phase"] in ("assign", "assigning"):
                 self.pause("指派前分支已有更新，请人工核对归属并指派。", assignment=True)
@@ -627,8 +632,11 @@ class Turn:
             c["issue_fp"] = worker.issue_fingerprint(p.issue(self.iid))
             c.pop("target", None)
             c.pop("dispute", None)
-            c.pop("feedback_pending", None)
-            c.update(round=0, stalled=False, after_repair=False, watermark=int(note["id"]))
+            # Only complete_repair consumes pending feedback. Earlier answers
+            # awaiting review must not be sent to development a second time.
+            if not c.get("feedback_pending"):
+                c["after_repair"] = False
+            c.update(round=0, stalled=False, watermark=int(note["id"]))
             self.transition("review")
         if p.conflicted(row):
             notices = [n for n in c.get("outbox", []) if n[0] == "request" and "旧版通过结论已失效" in n[1]]

@@ -87,7 +87,11 @@ class Inbox:
         self.versions = self.cursor.setdefault("versions", {})
         self.project = project
         self.clean = None
-        self.remaining = MAX_FEEDBACK_BYTES
+        # Discovery and execution can contribute to the same developer turn.
+        self.remaining = MAX_FEEDBACK_BYTES - sum(
+            len(cycle["findings"][key]["detail"].encode("utf-8"))
+            for key in cycle.get("feedback_pending", ())
+        )
         self.added = False
         self.observed = False
 
