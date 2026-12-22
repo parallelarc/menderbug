@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 
-from menderbug.issues.feedback import comment_rows, version
+from menderbug.issues.feedback import IncompleteFeedback, comment_rows, version
 from menderbug.projects import Failure
 from menderbug.review.discussions import MAX_PAGES, number, visible
 
@@ -233,7 +233,7 @@ def changes(project, iid, inbox):
             # discard either copy, even if the first was an acknowledgement.
             digest = version(note.get("body") or "") if visible(note) else None
             if seen[ref] != digest:
-                raise ValueError("inline comment changed during sync")
+                raise IncompleteFeedback("inline comment changed during sync")
             return
         take = inbox.take(ref, note)
         seen[ref] = inbox.versions[ref] if visible(note) else None

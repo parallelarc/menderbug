@@ -236,7 +236,17 @@ class Turn:
     def discover(self):
         c = self.c
         before = c.get("feedback")
-        if not feedback.sync(self.project, self.number, c):
+        try:
+            added = feedback.sync(self.project, self.number, c)
+        except feedback.IncompleteFeedback:
+            if c["phase"] != "ready":
+                raise
+            # Keep the last complete cursor. Revoke approval durably before
+            # retrying, and never send a partial batch to the developer.
+            body = "审查意见尚未同步完整，旧版通过结论已失效。请暂缓合并，等待重新核实。"
+            self.transition("review", [("request", body), ("issue", body)])
+            return True
+        if not added:
             if before != c["feedback"]:
                 self.save()
             return False
@@ -252,9 +262,14 @@ class Turn:
         return True
 
     def defer_replies(self):
-        """Keep completed development evidence when a revision change or pause replaces the outbox."""
+        """Keep completed evidence when a revision change or pause replaces the outbox."""
         c = self.c
-        if c["phase"] != "review" or not c.get("outbox"):
+        if not c.get("outbox") or "replies" in c:
+            return
+        # A human fix can also arrive while the reviewer is acknowledging
+        # earlier fixes. Only resume those replies in already verified threads.
+        review_replies = c["phase"] == "repair" and all(key in c["threads"] for key, _ in c["outbox"])
+        if c["phase"] != "review" and not review_replies:
             return
         # Only finding replies survive. Request and Issue notices expire with the revision.
         if all(target in c["findings"] for target, _ in c["outbox"]):

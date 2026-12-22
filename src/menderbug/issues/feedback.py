@@ -5,6 +5,7 @@ import hashlib
 from itertools import islice
 import re
 
+from menderbug.projects import Failure
 from menderbug.review.discussions import Evidence, visible
 
 
@@ -18,7 +19,7 @@ REACTION = re.compile(
     r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed|收到|已阅|同意|赞同?|"
     r"(?:非常|十分)?(?:谢谢|感谢)(?:修复|修改|更新)?|辛苦了|"
     r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|"
-    r"[ .,!?…，。！？、❤♥❣☺✅✔☑✊✋✌✨⭐\ufe0f\u200d\U0001F300-\U0001FAFF])*+", re.I,
+    r"[ .,:;!?…–—，。！？、：；❤♥❣☺✅✔☑✊✋✌✨⭐♂♀⚧\ufe0f\u200d\U0001F300-\U0001FAFF])*+", re.I,
 )
 
 
@@ -40,24 +41,31 @@ def published(cycle, ref, body):
         cursor.get("posting", {}).pop(digest, None)
 
 
-class PageShift(ValueError):
-    """A deletion or reorder changed the offsets of later pages."""
+class IncompleteFeedback(ValueError):
+    """Feedback was observed, but cannot be committed with a reliable cursor yet."""
+
+
+class PageShift(IncompleteFeedback):
+    """A crossed page changed before the scan could finish."""
 
 
 def comment_rows(read, size, cutoff=""):
     """Recheck crossed page boundaries before committing an offset-based scan."""
-    ids = []
+    def snapshot(row):
+        return row["id"], visible(row), version(row.get("body") or "")
+
+    records = []
     for row in read():
         stamp = row.get("updated_at") or row.get("created_at")
         if cutoff and stamp and stamp < cutoff:
             break
-        ids.append(row["id"])
+        records.append(snapshot(row))
         yield row
-    crossed = len(ids) // size * size
+    crossed = len(records) // size * size
     if crossed:
         # Check even when the next page was empty: its only row may have
         # shifted onto the preceding page. Never re-read beyond the delta.
-        if [row["id"] for row in islice(read(), crossed)] != ids[:crossed]:
+        if [snapshot(row) for row in islice(read(), crossed)] != records[:crossed]:
             raise PageShift("comment page shifted")
 
 
@@ -70,6 +78,7 @@ class Inbox:
         self.project = project
         self.clean = None
         self.added = False
+        self.observed = False
 
     def take(self, ref, note, state=""):
         if not visible(note):
@@ -81,7 +90,9 @@ class Inbox:
         self.versions[ref] = digest
         if self.baseline:
             return False
-        return state == "CHANGES_REQUESTED" or not REACTION.fullmatch(" ".join(body.split()))
+        actionable = state == "CHANGES_REQUESTED" or not REACTION.fullmatch(" ".join(body.split()))
+        self.observed |= actionable
+        return actionable
 
     def recovered(self, ref, note, root=None):
         """Match a lost POST even after a later revision replaced the outbox."""
@@ -140,5 +151,9 @@ def sync(project, number, cycle):
         except PageShift:
             if attempt:
                 raise
+        except (Failure, OSError, ValueError, KeyError, TypeError) as error:
+            if (attempt or inbox.observed) and cycle.get("phase") == "ready":
+                raise IncompleteFeedback("new feedback needs confirmation") from error
+            raise
     cycle.update(staged)
     return inbox.added
