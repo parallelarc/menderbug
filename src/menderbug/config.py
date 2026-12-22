@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -12,6 +12,8 @@ import tomllib
 _REPO_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_FEISHU_PREFIXES = {"ou_": "open_id", "oc_": "chat_id", "on_": "union_id"}
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SECRET_TOKEN_PATTERNS = (
     re.compile(r"(?i)glpat-[A-Za-z0-9_-]{8,}"),
@@ -72,7 +74,7 @@ class ProjectConfig:
     provider: str  # "github" | "gitlab"
     path: str
     project_id: int
-    token: str
+    token: str = field(repr=False)
     bot_login: str
     trusted_users: frozenset[str]  # lowercased logins allowed in the control thread
     features: frozenset[str]  # subset of {"review", "issues"}
@@ -85,9 +87,16 @@ class ProjectConfig:
     gitlab_host: str = "gitlab.com"
     gitlab_scheme: str = "https"
     gitlab_service_account_id: int | None = None
-    webhook_secret: str = ""
+    webhook_secret: str = field(default="", repr=False)
     api_base_url: str = ""
     git_url: str = ""
+    feishu_app_id: str = ""
+    feishu_app_secret: str = field(default="", repr=False)
+    feishu_receive_id: str = ""
+    feishu_receive_id_type: str = ""
+    feishu_host: str = "open.feishu.cn"
+    feishu_notify: bool = False
+    busy_notify_seconds: int = 120
 
     @property
     def key(self) -> str:
@@ -195,6 +204,42 @@ def _resolve_token(provider: str, project_id: int, service_uid: int | None, env:
             return val
     expected = candidates[0]
     raise ConfigError(f"Missing credential {expected} in .env for {provider} project {project_id}")
+
+
+def _feishu_settings(env: dict[str, str], project_id: int, row: dict, idx: int) -> dict:
+    def setting(name: str) -> str:
+        key = f"FEISHU_{name}"
+        return env.get(f"{key}_{project_id}", "").strip() or env.get(key, "").strip()
+
+    core = {name: setting(name) for name in ("APP_ID", "APP_SECRET", "RECEIVE_ID")}
+    enabled = any(core.values())
+    if enabled and not all(core.values()):
+        missing = ", ".join(f"FEISHU_{name}" for name, value in core.items() if not value)
+        raise ConfigError(f"projects[{idx}]: missing {missing} for Feishu notifications")
+
+    notify = row.get("feishu_notify", True)
+    if type(notify) is not bool:
+        raise ConfigError(f"projects[{idx}]: feishu_notify must be a boolean")
+    seconds = row.get("busy_notify_seconds", 120)
+    if type(seconds) is not int or seconds < 0:
+        raise ConfigError(f"projects[{idx}]: busy_notify_seconds must be an integer >= 0")
+
+    host = setting("HOST") or "open.feishu.cn"
+    if len(host) > 253 or not all(_HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
+        raise ConfigError(f"projects[{idx}]: invalid FEISHU_HOST (expected hostname only)")
+    recipient = core["RECEIVE_ID"]
+    kind = setting("RECEIVE_ID_TYPE") or _FEISHU_PREFIXES.get(recipient[:3], "email" if "@" in recipient else "user_id")
+    if kind not in (*_FEISHU_PREFIXES.values(), "email", "user_id"):
+        raise ConfigError(f"projects[{idx}]: invalid FEISHU_RECEIVE_ID_TYPE")
+    return {
+        "feishu_app_id": core["APP_ID"],
+        "feishu_app_secret": core["APP_SECRET"],
+        "feishu_receive_id": recipient,
+        "feishu_receive_id_type": kind,
+        "feishu_host": host,
+        "feishu_notify": enabled and notify,
+        "busy_notify_seconds": seconds,
+    }
 
 
 def load_projects(
@@ -339,6 +384,7 @@ def load_projects(
                 webhook_secret=webhook_secret,
                 api_base_url=api_base_url,
                 git_url=git_url,
+                **_feishu_settings(env, project_id, row, idx),
             )
         )
     return configs, env
@@ -350,7 +396,7 @@ def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
         return ""
     cleaned = text
     for secret in extra_secrets:
-        if secret and len(secret) >= 8 and secret in cleaned:
+        if secret and secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     for pattern in _SECRET_TOKEN_PATTERNS:
         cleaned = pattern.sub("[REDACTED]", cleaned)

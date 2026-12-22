@@ -15,7 +15,8 @@ from typing import Callable, Literal
 
 from menderbug import mb as mb_module
 from menderbug.codex_rpc import CodexAppClient, CodexRpcError, CodexThreadBusyError, TurnOutcome
-from menderbug.config import ProjectConfig, RuntimePaths, redact_secrets
+from menderbug.config import ProjectConfig, RuntimePaths
+from menderbug.feishu import FeishuClient
 from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue, ProviderError
 from menderbug.worktrees import (
     GitWorkspaceError,
@@ -56,6 +57,7 @@ def _clear_thread_busy(rec: dict) -> None:
     rec.pop("busy_thread_id", None)
     rec.pop("busy_since", None)
     rec.pop("busy_count", None)
+    rec.pop("busy_notified", None)
 
 
 def _is_bot_author(author: Actor, bot: Actor) -> bool:
@@ -148,11 +150,14 @@ class ProjectCoordinator:
         self._pr_locks: dict[int, threading.Lock] = {}
         self._own_executor = executor is None
         self._executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"mb-{config.key}")
+        self._feishu = FeishuClient(config)
+        self._notifications = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"feishu-{config.key}")
         self._state = self._load_state()
 
     def close(self) -> None:
         if self._own_executor:
             self._executor.shutdown(wait=True)
+        self._notifications.shutdown(wait=True)
 
     def _load_state(self) -> dict:
         if not self.state_file.is_file():
@@ -243,7 +248,7 @@ class ProjectCoordinator:
             try:
                 keep_going = bool(runner())
             except ProviderError as exc:
-                log.warning("Task %s transient provider error: %s", slot_key, exc)
+                log.warning("Task %s transient provider error: %s", slot_key, self._clean(str(exc)))
             except Exception:
                 log.exception("Task %s raised unexpected error", slot_key)
             with slot.lock:
@@ -369,17 +374,52 @@ class ProjectCoordinator:
         return messages
 
     def _clean(self, text: str) -> str:
-        return redact_secrets(text, (self.config.token, self.config.webhook_secret))
+        return self._feishu.redact(text)
 
-    def _record_thread_busy(self, bucket: str, key: str, thread_id: str) -> None:
+    def _notify(self, title: str, target: Issue | ChangeRequest, summary: str, *, busy_since: str = "") -> None:
+        if not self.config.feishu_notify:
+            return
+        summary = self._clean(summary)
+        if isinstance(target, Issue):
+            bucket, key, label = "issues", str(target.iid), f"Issue #{target.iid}"
+        else:
+            bucket, key, label = "reviews", str(target.number), f"{self.config.mr_kind} #{target.number}"
+
+        def mark_notified(record: dict) -> None:
+            if record.get("busy_since") == busy_since:
+                record["busy_notified"] = True
+
+        def send() -> None:
+            if busy_since:
+                current = self._get_task(bucket, key)
+                if current.get("busy_since") != busy_since or current.get("busy_notified"):
+                    return
+            if self._feishu.send(title, label, target.url, summary) and busy_since:
+                self._update_task(bucket, key, mark_notified)
+
+        self._notifications.submit(send)
+
+    def _record_thread_busy(self, bucket: str, key: str, thread_id: str, target: Issue | ChangeRequest) -> None:
+        now = datetime.now(UTC)
+
         def _busy(r: dict) -> None:
             if r.get("busy_thread_id") != thread_id:
+                _clear_thread_busy(r)
                 r["busy_thread_id"] = thread_id
-                r["busy_since"] = datetime.now(UTC).isoformat()
+                r["busy_since"] = now.isoformat()
                 r["busy_count"] = 0
             r["busy_count"] += 1
 
-        self._update_task(bucket, key, _busy)
+        rec = self._update_task(bucket, key, _busy)
+        if not self.config.feishu_notify or rec.get("busy_notified"):
+            return
+        elapsed = (now - datetime.fromisoformat(rec["busy_since"])).total_seconds()
+        if elapsed >= self.config.busy_notify_seconds:
+            self._notify(
+                "Codex.app 写锁等待超时", target,
+                f"会话 {thread_id} 已连续占用 {int(elapsed)} 秒，请释放写锁以恢复任务。",
+                busy_since=rec["busy_since"],
+            )
 
     def _archive_and_cleanup_issue(self, iid: int, terminal_status: str) -> None:
         key = str(iid)
@@ -541,18 +581,19 @@ class ProjectCoordinator:
             self._update_task("issues", key, lambda r: r.pop("errors", None))
             return cont
         except CodexThreadBusyError as exc:
-            self._record_thread_busy("issues", key, exc.thread_id)
+            self._record_thread_busy("issues", key, exc.thread_id, issue)
             return False
         except (CodexRpcError, GitWorkspaceError, ProviderError) as exc:
             updated = self._update_task(
                 "issues", key, lambda r: r.update(errors=int(r.get("errors", 0)) + 1)
             )
             if int(updated.get("errors", 0)) >= 3:
-                log.error("Task issue #%d failed 3 times (%s); pausing for human", iid, exc)
+                log.error("Task issue #%d failed 3 times (%s); pausing for human", iid, self._clean(str(exc)))
                 self._update_task(
                     "issues", key, lambda r: r.update(status="hold", next_actor="human")
                 )
                 cur_pr_num = updated.get("pr_number") or (pr.number if pr is not None else None)
+                self._notify("执行异常已挂起", pr or issue, f"Issue #{iid} 连续 3 次执行失败，请在主控串回复后继续。")
                 try:
                     self._post_control_comment(
                         bucket="issues",
@@ -564,9 +605,9 @@ class ProjectCoordinator:
                         pr_number=int(cur_pr_num) if cur_pr_num is not None else None,
                     )
                 except ProviderError as post_exc:
-                    log.warning("Could not post hold notice for issue #%d: %s", iid, post_exc)
+                    log.warning("Could not post hold notice for issue #%d: %s", iid, self._clean(str(post_exc)))
             else:
-                log.warning("Task issue #%d transient error (%s); will retry on next poll", iid, exc)
+                log.warning("Task issue #%d transient error (%s); will retry on next poll", iid, self._clean(str(exc)))
             return False
 
     def _format_context_markdown(
@@ -696,19 +737,18 @@ class ProjectCoordinator:
         if explicit:
             return self._clean(explicit)
         if self.provider.is_trusted_login(issue.author.login) and issue.title.strip():
-            return self._clean(f"fix: resolve #{issue.iid} {issue.title.strip()[:80]}")
+            return f"fix: resolve #{issue.iid} {self._clean(issue.title.strip())[:80]}"
         return f"fix: resolve #{issue.iid}"
 
-    @staticmethod
-    def _default_commit_msg(req: dict, fallback: str) -> str:
+    def _default_commit_msg(self, req: dict, fallback: str) -> str:
         explicit = str(req.get("commit_message") or "").strip()
         if explicit:
-            return explicit
+            return self._clean(explicit)
         title = str(req.get("title") or "").strip()
         if title:
-            return title
+            return self._clean(title)
         body_first = (str(req.get("body") or "").strip().splitlines() or [""])[0].strip(" #*-")
-        return body_first[:120] or fallback
+        return self._clean(body_first)[:120] or fallback
 
     def _run_agent_turn(
         self,
@@ -828,7 +868,7 @@ class ProjectCoordinator:
                     self.provider.git_auth_header(),
                     feature_branch=feature_branch,
                     default_branch=base_branch,
-                    commit_message=str(req.get("commit_message") or ""),
+                    commit_message=self._clean(str(req.get("commit_message") or "")),
                 )
                 first_pr = live_pr is None
                 pre_handoff_max = (
@@ -974,6 +1014,7 @@ class ProjectCoordinator:
                     r["next_actor"] = "human"
 
                 self._update_task("issues", key, _after_hold)
+                self._notify("Dev 请求人工裁决", live_pr or live_issue, str(req.get("body") or ""))
                 return {"ok": True, "output": "Paused automatic handoff and requested maintainer decision."}
 
             return {"ok": False, "error": f"Action {op!r} is not permitted for Dev Agent."}
@@ -1113,6 +1154,7 @@ class ProjectCoordinator:
                         r["next_actor"] = "human"
 
                     self._update_task("issues", key, _on_approve)
+                    self._notify("审查通过，待人工合并", live_pr, f"{head_sha[:12]} · {req.get('body') or ''}")
                     return {"ok": True, "output": f"Approved {self.config.mr_kind} #{pr.number}; waiting for human merge."}
 
                 new_round = int(cur.get("round", 0)) + 1
@@ -1152,6 +1194,7 @@ class ProjectCoordinator:
 
                 self._update_task("issues", key, _on_changes)
                 if hit_limit:
+                    self._notify("已达轮次上限", live_pr, f"第 {new_round} 轮后已挂起，请裁决：{req.get('body') or ''}")
                     return {"ok": True, "output": f"Max rounds ({new_round}) reached; paused for maintainer decision."}
                 return {"ok": True, "output": f"Requested changes on {self.config.mr_kind} #{pr.number}; handed back to Dev Agent."}
 
@@ -1176,6 +1219,7 @@ class ProjectCoordinator:
                     r["next_actor"] = "human"
 
                 self._update_task("issues", key, _on_hold)
+                self._notify("Review 请求人工裁决", live_pr, str(req.get("body") or ""))
                 return {"ok": True, "output": "Paused and requested human maintainer input."}
 
             return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent (read-only)."}
@@ -1266,6 +1310,19 @@ class ProjectCoordinator:
 
         head_sha = pr.head_sha
         base_branch = pr.base_ref or self.provider.default_branch
+
+        def record_failure() -> None:
+            updated = self._update_task(
+                "reviews",
+                key,
+                lambda r: r.update(
+                    failed_signature=failed_sig,
+                    errors=(int(r.get("errors", 0)) + 1 if r.get("failed_signature") == failed_sig else 1),
+                ),
+            )
+            if updated["errors"] == 3:
+                self._notify("独立审查异常已挂起", pr, f"{head_sha[:12]} 连续 3 次审查失败，等待新提交或主控串回复。")
+
         try:
             workspace = prepare_review_workspace(
                 self.paths,
@@ -1344,6 +1401,10 @@ class ProjectCoordinator:
                         pr_number=number,
                     )
                     turn_state["acted"] = True
+                    if op == "ask_human":
+                        self._notify("Review 请求人工裁决", live_pr, str(req.get("body") or ""))
+                    elif verdict == "approve":
+                        self._notify("审查通过，待人工合并", live_pr, f"{head_sha[:12]} · {req.get('body') or ''}")
                     return {"ok": True, "output": f"Published {label} on {self.config.mr_kind} #{number}."}
                 return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent."}
 
@@ -1371,18 +1432,11 @@ class ProjectCoordinator:
                 should_interrupt=check_stale,
             )
         except CodexThreadBusyError as exc:
-            self._record_thread_busy("reviews", key, exc.thread_id)
+            self._record_thread_busy("reviews", key, exc.thread_id, pr)
             return False
         except (CodexRpcError, GitWorkspaceError, ProviderError) as exc:
-            log.warning("Standalone review #%d transient failure (%s)", number, exc)
-            self._update_task(
-                "reviews",
-                key,
-                lambda r: r.update(
-                    failed_signature=failed_sig,
-                    errors=(int(r.get("errors", 0)) + 1 if r.get("failed_signature") == failed_sig else 1),
-                ),
-            )
+            log.warning("Standalone review #%d transient failure (%s)", number, self._clean(str(exc)))
+            record_failure()
             return False
 
         if turn_state["acted"]:
@@ -1399,12 +1453,5 @@ class ProjectCoordinator:
             )
         elif not outcome.interrupted:
             log.warning("Standalone review #%d exited without publishing a verdict", number)
-            self._update_task(
-                "reviews",
-                key,
-                lambda r: r.update(
-                    failed_signature=failed_sig,
-                    errors=(int(r.get("errors", 0)) + 1 if r.get("failed_signature") == failed_sig else 1),
-                ),
-            )
+            record_failure()
         return False

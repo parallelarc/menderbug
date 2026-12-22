@@ -59,4 +59,17 @@ PYTHONPATH=src python3 -m menderbug --check
 PYTHONPATH=src python3 -m menderbug
 ```
 
+## 可选：飞书 / Lark 应用通知
+
+为自建应用开通向目标用户或群聊发消息的权限，再为所有仓库统一导入配置：
+
+```sh
+PYTHONPATH=src python3 -m menderbug secret feishu app-id < /private/path/app-id
+PYTHONPATH=src python3 -m menderbug secret feishu app-secret < /private/path/app-secret
+PYTHONPATH=src python3 -m menderbug secret feishu receive-id < /private/path/receive-id
+PYTHONPATH=src python3 -m menderbug --check
+```
+
+`--check` 仅验证应用鉴权，不发测试消息。宿主机只在请求人工裁决、审查通过待合并、会话写锁持续占用（默认 120 秒）、达到轮次上限或连续失败 3 次挂起时通知。正常交接与重试保持静默。单仓库可设置 `feishu_notify = false` 关闭；接收人类型、Lark 主机与项目级覆盖见[飞书应用通知](docs/configuration.md#飞书应用通知)。
+
 更多细节请参阅 [安装指南](INSTALL.md)、[配置指南](docs/configuration.md)、[运维指南](docs/operations.md)、[架构导览](docs/architecture.md) 与 [安全说明](SECURITY.md)。
