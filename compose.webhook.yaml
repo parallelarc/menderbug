@@ -1,4 +1,0 @@
-services:
-  menderbug:
-    ports:
-      - "127.0.0.1:8765:8765"

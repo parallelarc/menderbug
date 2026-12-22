@@ -1,33 +1,17 @@
 # Minimal GitLab project configuration for Menderbug.
-# Only MRs and Issues explicitly assigned (Assign) to this project's Bot account start working.
+# Only MRs and Issues explicitly assigned (Assign) to the bot account trigger work.
 [[projects]]
+provider = "gitlab"
 path = "example-group/example-project"
 project_id = 12345
-features = ["review"] # Combine any of: "review", "issues", "feishu"
+trusted_users = ["maintainer-username"]
+features = ["review", "issues"]   # Combine any of: "review", "issues"
 
 # --- Optional settings (defaults shown) ---
-# auto_assign = false   # Assign Menderbug-created MRs to its bot. Requires review, issues and review_mrs = "all".
-# gitlab_service_account_id = 24680 # Shared GitLab user ID. Import once with secret token gitlab-service 24680.
-# Both modes send selected review threads and linked same-repository Issue discussions to Codex.
-# review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
-# A GitLab merge lock pauses delivery and keeps pending review comments for retry.
-# publish = false       # false (local report only) | "queue" | [42] | "all"
-# review_mrs = "all"    # "all" | [42, 57]
-# queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
-# With "issues", configure checks.toml for independent review before human merge.
-# Issue and review sessions resume separately. See docs/operations.md for retention.
-# New feedback on a bot-created request can resume the assigned Issue even at the same commit.
-# Common acknowledgements leave the session idle. Inline suggestions like > → >= trigger follow-up.
-# New findings reset the consecutive stall count, but the total repair limit still applies.
-# Pending replies to reviews, comments and threads keep their original commit.
-# A partial sync holds the merge notice. Queued feedback over 64 KiB per turn pauses for human input.
-# Shorten queued comments or their parent discussions before resuming. Changing a queued comment to a simple acknowledgement withdraws it.
-# issue_repair_rounds = 4  # Set to 0 for manual fixes and independent review on resume.
-# issue_retry_limit = 2    # Additional attempts per failed follow-up step
-# fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
-
-# --- Optional Feishu / Lark interactive cards (credentials in .env suffix 12345) ---
-# features = ["review", "issues", "feishu"]
-# feishu_receive_id_type = "chat_id" # chat_id | open_id | user_id | union_id | email
-# feishu_review_mode = "issues"      # "issues" (default) | "all"
-# feishu_host = "open.feishu.cn"     # or "open.larksuite.com"
+# bot_login = "project-bot"       # Optional verification of expected GitLab bot username
+# gitlab_service_account_id = 24680 # Shared GitLab service account user ID (uses GITLAB_SERVICE_TOKEN_24680)
+# auto_assign = true              # Auto-assign bot-created MRs to the bot account
+# max_rounds = 3                  # Hard circuit breaker for automatic Dev <-> Review rounds
+# poll_seconds = 20               # Outbound polling interval
+# test_command = "pytest"         # Canonical test command shown in `mb.py context`
+# network_access = false          # Keep Codex sandbox offline; all GitLab I/O goes through mb.py
