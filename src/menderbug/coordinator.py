@@ -10,15 +10,15 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-import time
 from typing import Callable
 
 from menderbug import mb as mb_module
 from menderbug.codex_rpc import CodexAppClient, CodexRpcError
 from menderbug.config import ProjectConfig, RuntimePaths, redact_secrets
-from menderbug.providers import BaseProvider, ChangeRequest, Comment, Issue, ProviderError
+from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue, ProviderError
 from menderbug.worktrees import (
     GitWorkspaceError,
+    ensure_mailbox_dirs,
     prepare_dev_workspace,
     prepare_review_workspace,
     push_dev_commit,
@@ -51,23 +51,36 @@ class _TaskSlot:
     dirty: bool = False
 
 
+def _is_bot_author(author: Actor, bot: Actor) -> bool:
+    if bot.id and author.id and str(author.id) == str(bot.id):
+        return True
+    if bot.login and author.login and author.login.casefold() == bot.login.casefold():
+        return True
+    return False
+
+
 def classify_comment(
     comment: Comment,
+    bot_actor: Actor,
     is_trusted_fn: Callable[[str], bool],
     agent_comments: dict[str, str],
 ) -> str | None:
-    """Return 'dev', 'review', 'system', 'human', or None (untrusted stranger -> dropped)."""
-    recorded = agent_comments.get(str(comment.id))
-    if recorded in ("dev", "review", "system"):
-        return recorded
+    """Return 'dev', 'review', 'system', 'human', or None (untrusted stranger -> dropped).
 
-    stripped = comment.body.lstrip()
-    if stripped.startswith(DEV_PREFIX):
-        return "dev"
-    if stripped.startswith(REVIEW_PREFIX):
-        return "review"
-    if stripped.startswith(SYSTEM_PREFIX):
-        return "system"
+    Agent roles are accepted ONLY when the comment was actually authored by `bot_actor`,
+    preventing non-whitelisted users from spoofing agent headers.
+    """
+    if _is_bot_author(comment.author, bot_actor):
+        recorded = agent_comments.get(str(comment.id))
+        if recorded in ("dev", "review", "system"):
+            return recorded
+        stripped = comment.body.lstrip()
+        if stripped.startswith(DEV_PREFIX):
+            return "dev"
+        if stripped.startswith(REVIEW_PREFIX):
+            return "review"
+        if stripped.startswith(SYSTEM_PREFIX):
+            return "system"
 
     if is_trusted_fn(comment.author.login):
         return "human"
@@ -80,10 +93,10 @@ def dev_instructions(config: ProjectConfig) -> str:
         f"你是 `{config.path}` 的 Dev Agent，在独立本地 Git 工作区中解决 Issue 并维护 {config.mr_kind}。\n"
         f"所有平台交互请统一调用免安装脚本 `python3 {MB_SCRIPT_PATH}`（不要直接运行 git push 或 gh/glab）：\n"
         f"1. 获取需求与白名单主控串上下文：`python3 {MB_SCRIPT_PATH} context`\n"
-        f"2. 在当前特性分支完成修改、测试并 `git commit` 后交付审查：`python3 {MB_SCRIPT_PATH} deliver [--title '标题'] -m '修改与验证说明'`（长文可用 `--body-file -`）\n"
-        f"3. 提问澄清、环境受阻、或拒绝修改不合理/过度设计/吹毛求疵的审查意见：`python3 {MB_SCRIPT_PATH} ask-human [--push] -m '说明'`\n"
+        f"2. 完成代码修改与测试后交付审查：`python3 {MB_SCRIPT_PATH} deliver -c 'git提交信息' [--title '标题'] -m '修改与验证说明'`（长文可用 `--body-file -`；沙箱内 `.git` 只读时守护进程会自动按 `-c` 代为提交并推送）\n"
+        f"3. 提问澄清、环境受阻、或拒绝修改不合理/过度设计/吹毛求疵的审查意见：`python3 {MB_SCRIPT_PATH} ask-human [--push -c '提交信息'] -m '说明'`\n"
         f"{test_line}\n"
-        "反扯皮原则：你对审查意见拥有否决与挂起裁决权。认同的实质缺陷请修复并 commit；"
+        "反扯皮原则：你对审查意见拥有否决与挂起裁决权。认同的实质缺陷请修复；"
         "遇到偏离原需求、低概率极端假想反例或过度工程要求时，请直接用 `ask-human`（若同批已修完真缺陷可加 `--push`）停机交由维护者拍板，切勿盲目堆砌复杂补丁。"
         "若维护者最新留言仅是致谢或确认无需再改，读完 `context` 后无需调用输出命令，直接结束本轮即可。"
     ).strip()
@@ -181,10 +194,7 @@ class ProjectCoordinator:
             return slot
 
     def schedule(self, slot_key: str, runner: Callable[[], bool]) -> bool:
-        """Single-flight scheduler with dirty-flag coalescing.
-
-        Returns True if a new worker was started, False if coalesced into an active run.
-        """
+        """Single-flight scheduler with dirty-flag coalescing."""
         slot = self._slot_for(slot_key)
         with slot.lock:
             if slot.running:
@@ -222,7 +232,7 @@ class ProjectCoordinator:
         self._drain_slot(slot_key, slot, runner)
 
     def poll_once(self, *, sync: bool = False) -> int:
-        """Scan assigned Issues and standalone PRs/MRs, scheduling eligible tasks."""
+        """Scan assigned Issues and standalone PRs/MRs, scheduling eligible tasks and terminal cleanups."""
         scheduled = 0
         managed_prs: set[int] = set()
 
@@ -254,11 +264,21 @@ class ProjectCoordinator:
 
         if self.config.enable_review:
             assigned_reqs = self.provider.assigned_requests()
-            for req in assigned_reqs:
-                if req.number in managed_prs or req.draft or not req.same_repo:
-                    continue
-                slot_key = f"{self.config.key}:review:{req.number}"
-                runner = lambda n=req.number: self._step_standalone_review(n)
+            open_eligible = {
+                req.number
+                for req in assigned_reqs
+                if req.number not in managed_prs and not req.draft and req.same_repo
+            }
+            with self._state_lock:
+                tracked_open_reviews = {
+                    int(num_str)
+                    for num_str, rec in self._state.get("reviews", {}).items()
+                    if int(num_str) not in managed_prs and rec.get("status") not in ("merged", "closed")
+                }
+
+            for pr_num in sorted(open_eligible | tracked_open_reviews):
+                slot_key = f"{self.config.key}:review:{pr_num}"
+                runner = lambda n=pr_num: self._step_standalone_review(n)
                 if sync:
                     self.run_task_sync(slot_key, runner)
                 else:
@@ -274,10 +294,11 @@ class ProjectCoordinator:
         pr: ChangeRequest | None,
         agent_comments: dict[str, str],
     ) -> list[FilteredMessage]:
+        bot = self.provider.bot_actor()
         messages: list[FilteredMessage] = []
-        if issue is not None:
+        if issue is not None and not issue.confidential:
             for c in self.provider.list_issue_comments(issue.iid):
-                role = classify_comment(c, self.provider.is_trusted_login, agent_comments)
+                role = classify_comment(c, bot, self.provider.is_trusted_login, agent_comments)
                 if role is not None:
                     messages.append(
                         FilteredMessage(
@@ -292,7 +313,7 @@ class ProjectCoordinator:
         if pr is not None:
             label = f"{self.config.mr_kind} #{pr.number}"
             for c in self.provider.list_request_comments(pr.number):
-                role = classify_comment(c, self.provider.is_trusted_login, agent_comments)
+                role = classify_comment(c, bot, self.provider.is_trusted_login, agent_comments)
                 if role is not None:
                     messages.append(
                         FilteredMessage(
@@ -315,9 +336,9 @@ class ProjectCoordinator:
         rec = self._get_task("issues", key)
         self.codex.archive_thread(rec.get("dev_thread_id"))
         self.codex.archive_thread(rec.get("review_thread_id"))
-        remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-issue-{iid}-dev")
+        remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-issue-{iid}-dev", self.paths)
         if rec.get("pr_number"):
-            remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-pr-{rec['pr_number']}-review")
+            remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-pr-{rec['pr_number']}-review", self.paths)
         self._update_task("issues", key, lambda r: r.update(status=terminal_status, next_actor="none"))
 
     def _decide_issue_actor(
@@ -332,7 +353,6 @@ class ProjectCoordinator:
         latest_human_id = max((m.comment_id for m in human_msgs), default=0)
         seen_human_id = int(rec.get("seen_human_comment_id", 0))
 
-        # Check if issue body itself is untrusted and no trusted human has commented yet.
         trusted_issue_author = self.provider.is_trusted_login(issue.author.login)
         if not trusted_issue_author and not human_msgs:
             return None
@@ -384,11 +404,22 @@ class ProjectCoordinator:
             return nxt
         return None
 
+    def _pr_is_eligible(self, pr: ChangeRequest) -> bool:
+        return (
+            pr.state == "open"
+            and not pr.draft
+            and pr.same_repo
+            and self.provider.is_assigned_to_bot(pr.assignees)
+        )
+
     def _step_issue(self, iid: int) -> bool:
         """Run at most one agent turn for Issue #iid. Return True if an immediate follow-up turn is queued."""
         key = str(iid)
         rec = self._get_task("issues", key)
         issue = self.provider.get_issue(iid)
+        if issue.confidential:
+            return False
+
         pr_number = rec.get("pr_number")
         pr: ChangeRequest | None = self.provider.get_request(int(pr_number)) if pr_number else None
 
@@ -403,7 +434,7 @@ class ProjectCoordinator:
 
         if not self.provider.is_assigned_to_bot(issue.assignees):
             return False
-        if pr is not None and (pr.draft or not self.provider.is_assigned_to_bot(pr.assignees) or not pr.same_repo):
+        if pr is not None and not self._pr_is_eligible(pr):
             return False
 
         messages = self._collect_control_thread(
@@ -462,7 +493,7 @@ class ProjectCoordinator:
                 f"- 关联 {self.config.mr_kind}：`#{pr.number}` | 头提交：`{pr.head_sha}` | 状态：`{pr.state}`"
             )
 
-        if issue is not None:
+        if issue is not None and not issue.confidential:
             lines.append("")
             lines.append(f"## Issue #{issue.iid}：{self._clean(issue.title)}")
             if self.provider.is_trusted_login(issue.author.login):
@@ -477,8 +508,13 @@ class ProjectCoordinator:
                 lines.append(self._clean(pr.body) or "（无描述）")
 
         lines.append("")
-        visible = messages if (full or seen_cursor <= 0) else [m for m in messages if m.comment_id > seen_cursor]
-        heading = "## 主控串白名单全部讨论" if (full or seen_cursor <= 0) else "## 主控串新增白名单发言"
+        if full or seen_cursor <= 0:
+            visible = messages
+            heading = "## 主控串白名单全部讨论"
+        else:
+            # Show all messages newer than seen_cursor except this agent's own earlier outbound posts.
+            visible = [m for m in messages if m.comment_id > seen_cursor and m.role != role]
+            heading = "## 主控串新增白名单发言"
         lines.append(heading)
         if not visible:
             lines.append("（暂无新增发言；如需查看完整历史可运行 `mb.py context --full`）")
@@ -493,11 +529,11 @@ class ProjectCoordinator:
 
     def _service_mailbox_once(
         self,
-        workspace: Path,
+        mailbox_dir: Path,
         handler: Callable[[dict], dict],
     ) -> None:
-        req_dir = workspace / ".git" / "menderbug" / "requests"
-        resp_dir = workspace / ".git" / "menderbug" / "responses"
+        req_dir = mailbox_dir / "requests"
+        resp_dir = mailbox_dir / "responses"
         if not req_dir.is_dir():
             return
         for req_file in sorted(req_dir.glob("*.json")):
@@ -550,6 +586,17 @@ class ProjectCoordinator:
         self._update_task(bucket, task_key, _record)
         return comment
 
+    @staticmethod
+    def _default_commit_msg(req: dict, fallback: str) -> str:
+        explicit = str(req.get("commit_message") or "").strip()
+        if explicit:
+            return explicit
+        title = str(req.get("title") or "").strip()
+        if title:
+            return title
+        body_first = (str(req.get("body") or "").strip().splitlines() or [""])[0].strip(" #*-")
+        return body_first[:120] or fallback
+
     def _run_issue_dev_turn(self, iid: int, issue: Issue, pr: ChangeRequest | None, rec: dict) -> bool:
         key = str(iid)
         base_branch = pr.base_ref if pr is not None and pr.base_ref else self.provider.default_branch
@@ -566,16 +613,20 @@ class ProjectCoordinator:
             feature_branch=feature_branch,
             bot_login=bot_login,
         )
+        mailbox = ensure_mailbox_dirs(self.paths, workspace)
 
         thread_id = self.codex.ensure_thread(
             rec.get("dev_thread_id"),
             title=f"[Dev] {self.config.path} #{iid}",
             cwd=workspace,
             instructions=dev_instructions(self.config),
+            writable_roots=[mailbox],
+            network_access=self.config.network_access,
         )
         if thread_id != rec.get("dev_thread_id"):
             self._update_task("issues", key, lambda r: r.update(dev_thread_id=thread_id))
 
+        # Only `context` reads advance `max_comment_seen`—never our own outbound comment IDs!
         turn_state = {"acted": False, "max_comment_seen": int(rec.get("dev_seen_comment_id", 0))}
 
         def handle_rpc(req: dict) -> dict:
@@ -584,8 +635,14 @@ class ProjectCoordinator:
             cur = self._get_task("issues", key)
             live_issue = self.provider.get_issue(iid)
             live_pr = self.provider.get_request(int(cur["pr_number"])) if cur.get("pr_number") else pr
-            if live_issue.state != "open" or not self.provider.is_assigned_to_bot(live_issue.assignees):
-                return {"ok": False, "error": "Issue is no longer open and assigned to bot."}
+            if (
+                live_issue.confidential
+                or live_issue.state != "open"
+                or not self.provider.is_assigned_to_bot(live_issue.assignees)
+            ):
+                return {"ok": False, "error": "Issue is no longer open, non-confidential, and assigned to bot."}
+            if live_pr is not None and not self._pr_is_eligible(live_pr):
+                return {"ok": False, "error": f"Linked {self.config.mr_kind} #{live_pr.number} is no longer open/assigned."}
 
             if op == "context":
                 msgs = self._collect_control_thread(
@@ -616,6 +673,7 @@ class ProjectCoordinator:
                     self.provider.git_auth_header(),
                     feature_branch=feature_branch,
                     default_branch=base_branch,
+                    commit_message=str(req.get("commit_message") or ""),
                 )
                 first_pr = live_pr is None
                 pr_title = str(req.get("title") or "").strip() or f"fix: resolve #{iid} {live_issue.title[:80]}"
@@ -638,7 +696,7 @@ class ProjectCoordinator:
                         issue_iid=iid,
                         pr_number=None,
                     )
-                comment = self._post_control_comment(
+                self._post_control_comment(
                     bucket="issues",
                     task_key=key,
                     role="dev",
@@ -648,7 +706,6 @@ class ProjectCoordinator:
                     pr_number=live_pr.number,
                 )
                 turn_state["acted"] = True
-                turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], comment.id)
 
                 def _after_deliver(r: dict) -> None:
                     r["pr_number"] = live_pr.number
@@ -675,6 +732,7 @@ class ProjectCoordinator:
                         self.provider.git_auth_header(),
                         feature_branch=feature_branch,
                         default_branch=base_branch,
+                        commit_message=self._default_commit_msg(req, f"fix: partial update for #{iid}"),
                     )
                     pr_title = str(req.get("title") or "").strip() or f"fix: resolve #{iid} {live_issue.title[:80]}"
                     first_pr = live_pr is None
@@ -707,7 +765,7 @@ class ProjectCoordinator:
                         ),
                     )
 
-                comment = self._post_control_comment(
+                self._post_control_comment(
                     bucket="issues",
                     task_key=key,
                     role="dev",
@@ -717,7 +775,6 @@ class ProjectCoordinator:
                     pr_number=live_pr.number if live_pr is not None else None,
                 )
                 turn_state["acted"] = True
-                turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], comment.id)
 
                 def _after_hold(r: dict) -> None:
                     r["dev_seen_comment_id"] = turn_state["max_comment_seen"]
@@ -731,7 +788,14 @@ class ProjectCoordinator:
 
         def check_unassigned() -> bool:
             live = self.provider.get_issue(iid)
-            return live.state != "open" or not self.provider.is_assigned_to_bot(live.assignees)
+            if live.confidential or live.state != "open" or not self.provider.is_assigned_to_bot(live.assignees):
+                return True
+            cur_pr_num = self._get_task("issues", key).get("pr_number")
+            if cur_pr_num:
+                live_req = self.provider.get_request(int(cur_pr_num))
+                if not self._pr_is_eligible(live_req):
+                    return True
+            return False
 
         round_num = int(rec.get("round", 0))
         prompt = (
@@ -743,12 +807,12 @@ class ProjectCoordinator:
             cwd=workspace,
             prompt=prompt,
             network_access=self.config.network_access,
-            on_tick=lambda: self._service_mailbox_once(workspace, handle_rpc),
+            writable_roots=[mailbox],
+            on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
             should_interrupt=check_unassigned,
         )
 
         if not turn_state["acted"] and not outcome.interrupted:
-            # No outbound command called (e.g. human merely said "Thanks, looks good"): go idle cleanly.
             def _idle(r: dict) -> None:
                 r["dev_seen_comment_id"] = turn_state["max_comment_seen"]
                 r["next_actor"] = "human"
@@ -775,12 +839,15 @@ class ProjectCoordinator:
             base_branch=base_branch,
             bot_login=bot_login,
         )
+        mailbox = ensure_mailbox_dirs(self.paths, workspace)
 
         thread_id = self.codex.ensure_thread(
             rec.get("review_thread_id"),
             title=f"[Review] {self.config.path} {self.config.mr_kind} #{pr.number}",
             cwd=workspace,
             instructions=review_instructions(self.config),
+            writable_roots=[mailbox],
+            network_access=self.config.network_access,
         )
         if thread_id != rec.get("review_thread_id"):
             self._update_task("issues", key, lambda r: r.update(review_thread_id=thread_id))
@@ -793,11 +860,10 @@ class ProjectCoordinator:
             live_issue = self.provider.get_issue(iid)
             live_pr = self.provider.get_request(pr.number)
             if (
-                live_issue.state != "open"
-                or live_pr.state != "open"
-                or live_pr.draft
+                live_issue.confidential
+                or live_issue.state != "open"
                 or not self.provider.is_assigned_to_bot(live_issue.assignees)
-                or not self.provider.is_assigned_to_bot(live_pr.assignees)
+                or not self._pr_is_eligible(live_pr)
             ):
                 return {"ok": False, "error": f"{self.config.mr_kind} or Issue is no longer open/assigned."}
             if live_pr.head_sha != head_sha:
@@ -832,7 +898,7 @@ class ProjectCoordinator:
                     }
                 verdict = req.get("verdict")
                 if verdict == "approve":
-                    comment = self._post_control_comment(
+                    self._post_control_comment(
                         bucket="issues",
                         task_key=key,
                         role="review",
@@ -842,7 +908,6 @@ class ProjectCoordinator:
                         pr_number=pr.number,
                     )
                     turn_state["acted"] = True
-                    turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], comment.id)
 
                     def _on_approve(r: dict) -> None:
                         r["review_seen_comment_id"] = turn_state["max_comment_seen"]
@@ -854,10 +919,9 @@ class ProjectCoordinator:
                     self._update_task("issues", key, _on_approve)
                     return {"ok": True, "output": f"Approved {self.config.mr_kind} #{pr.number}; waiting for human merge."}
 
-                # verdict == "changes"
                 new_round = int(cur.get("round", 0)) + 1
                 hit_limit = new_round >= self.config.max_rounds
-                comment = self._post_control_comment(
+                self._post_control_comment(
                     bucket="issues",
                     task_key=key,
                     role="review",
@@ -866,9 +930,8 @@ class ProjectCoordinator:
                     issue_iid=iid,
                     pr_number=pr.number,
                 )
-                turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], comment.id)
                 if hit_limit:
-                    pause_note = self._post_control_comment(
+                    self._post_control_comment(
                         bucket="issues",
                         task_key=key,
                         role="system",
@@ -880,7 +943,6 @@ class ProjectCoordinator:
                         issue_iid=iid,
                         pr_number=pr.number,
                     )
-                    turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], pause_note.id)
 
                 turn_state["acted"] = True
 
@@ -900,7 +962,7 @@ class ProjectCoordinator:
             if op == "ask_human":
                 if req.get("push"):
                     return {"ok": False, "error": "Review Agent is read-only and cannot use --push."}
-                comment = self._post_control_comment(
+                self._post_control_comment(
                     bucket="issues",
                     task_key=key,
                     role="review",
@@ -910,7 +972,6 @@ class ProjectCoordinator:
                     pr_number=pr.number,
                 )
                 turn_state["acted"] = True
-                turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], comment.id)
 
                 def _on_hold(r: dict) -> None:
                     r["review_seen_comment_id"] = turn_state["max_comment_seen"]
@@ -924,12 +985,14 @@ class ProjectCoordinator:
             return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent (read-only)."}
 
         def check_stale() -> bool:
+            live_issue = self.provider.get_issue(iid)
             live_pr = self.provider.get_request(pr.number)
             return (
-                live_pr.state != "open"
-                or live_pr.draft
+                live_issue.confidential
+                or live_issue.state != "open"
+                or not self.provider.is_assigned_to_bot(live_issue.assignees)
+                or not self._pr_is_eligible(live_pr)
                 or live_pr.head_sha != head_sha
-                or not self.provider.is_assigned_to_bot(live_pr.assignees)
             )
 
         next_round = int(rec.get("round", 0)) + 1
@@ -942,12 +1005,12 @@ class ProjectCoordinator:
             cwd=workspace,
             prompt=prompt,
             network_access=self.config.network_access,
-            on_tick=lambda: self._service_mailbox_once(workspace, handle_rpc),
+            writable_roots=[mailbox],
+            on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
             should_interrupt=check_stale,
         )
 
         if not turn_state["acted"] and not outcome.interrupted:
-            # Ensure we don't spin infinitely if Review exited without submitting a verdict.
             self._update_task(
                 "issues",
                 key,
@@ -969,16 +1032,11 @@ class ProjectCoordinator:
 
         if pr.state in ("merged", "closed"):
             self.codex.archive_thread(rec.get("review_thread_id"))
-            remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-pr-{number}-review")
+            remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-pr-{number}-review", self.paths)
             self._update_task("reviews", key, lambda r: r.update(status=pr.state))
             return False
 
-        if (
-            pr.draft
-            or not pr.same_repo
-            or not self.provider.is_assigned_to_bot(pr.assignees)
-            or not self.provider.is_trusted_login(pr.author.login)
-        ):
+        if not self._pr_is_eligible(pr) or not self.provider.is_trusted_login(pr.author.login):
             return False
 
         messages = self._collect_control_thread(
@@ -993,98 +1051,160 @@ class ProjectCoordinator:
         if not new_commit and not new_human:
             return False
 
+        # If previous attempts on the exact same (head_sha, latest_human_id) failed 3 times, wait for new activity.
+        failed_sig = f"{pr.head_sha}:{latest_human_id}"
+        if rec.get("failed_signature") == failed_sig and int(rec.get("errors", 0)) >= 3:
+            return False
+
         if not rec.get("acknowledged"):
             self.provider.react_request(number, "eyes")
-            self._update_task("reviews", key, lambda r: r.update(acknowledged=True))
+            self._update_task("reviews", key, lambda r: r.update(acknowledged=True, status="active"))
 
         head_sha = pr.head_sha
         base_branch = pr.base_ref or self.provider.default_branch
-        workspace = prepare_review_workspace(
-            self.paths,
-            self.config.key,
-            self.provider.git_remote_url(),
-            self.provider.git_auth_header(),
-            provider_name=self.config.provider,
-            pr_number=number,
-            head_sha=head_sha,
-            base_branch=base_branch,
-            bot_login=self.provider.bot_actor().login,
-        )
-        thread_id = self.codex.ensure_thread(
-            rec.get("review_thread_id"),
-            title=f"[Review] {self.config.path} {self.config.mr_kind} #{number}",
-            cwd=workspace,
-            instructions=review_instructions(self.config),
-        )
-        self._update_task("reviews", key, lambda r: r.update(review_thread_id=thread_id))
+        try:
+            workspace = prepare_review_workspace(
+                self.paths,
+                self.config.key,
+                self.provider.git_remote_url(),
+                self.provider.git_auth_header(),
+                provider_name=self.config.provider,
+                pr_number=number,
+                head_sha=head_sha,
+                base_branch=base_branch,
+                bot_login=self.provider.bot_actor().login,
+            )
+            mailbox = ensure_mailbox_dirs(self.paths, workspace)
+            thread_id = self.codex.ensure_thread(
+                rec.get("review_thread_id"),
+                title=f"[Review] {self.config.path} {self.config.mr_kind} #{number}",
+                cwd=workspace,
+                instructions=review_instructions(self.config),
+                writable_roots=[mailbox],
+                network_access=self.config.network_access,
+            )
+            self._update_task("reviews", key, lambda r: r.update(review_thread_id=thread_id, status="active"))
 
-        turn_state = {"max_comment_seen": int(rec.get("review_seen_comment_id", 0))}
+            turn_state = {
+                "acted": False,
+                "max_comment_seen": int(rec.get("review_seen_comment_id", 0)),
+                "max_human_seen": latest_human_id,
+            }
 
-        def handle_rpc(req: dict) -> dict:
-            op = req.get("op")
-            cur = self._get_task("reviews", key)
-            live_pr = self.provider.get_request(number)
-            if live_pr.state != "open" or live_pr.draft or not self.provider.is_assigned_to_bot(live_pr.assignees):
-                return {"ok": False, "error": f"{self.config.mr_kind} is no longer open/assigned."}
-            if op == "context":
-                msgs = self._collect_control_thread(
-                    issue=None, pr=live_pr, agent_comments=cur.get("agent_comments", {})
-                )
-                if msgs:
-                    turn_state["max_comment_seen"] = max(
-                        turn_state["max_comment_seen"], max(m.comment_id for m in msgs)
+            def handle_rpc(req: dict) -> dict:
+                op = req.get("op")
+                cur = self._get_task("reviews", key)
+                live_pr = self.provider.get_request(number)
+                if not self._pr_is_eligible(live_pr) or not self.provider.is_trusted_login(live_pr.author.login):
+                    return {"ok": False, "error": f"{self.config.mr_kind} is no longer open/assigned."}
+                if live_pr.head_sha != head_sha:
+                    return {
+                        "ok": False,
+                        "error": f"{self.config.mr_kind} head moved to {live_pr.head_sha[:12]} during review.",
+                    }
+                if op == "context":
+                    msgs = self._collect_control_thread(
+                        issue=None, pr=live_pr, agent_comments=cur.get("agent_comments", {})
                     )
-                text = self._format_context_markdown(
-                    role="review",
-                    issue=None,
-                    pr=live_pr,
-                    branch=live_pr.head_ref,
-                    round_num=0,
-                    seen_cursor=int(cur.get("review_seen_comment_id", 0)),
-                    messages=msgs,
-                    full=bool(req.get("full")),
-                )
-                return {"ok": True, "output": text}
-            if op in ("review", "ask_human"):
-                if req.get("push"):
-                    return {"ok": False, "error": "Review Agent is read-only."}
-                verdict = req.get("verdict", "hold")
-                label = (
-                    "审查通过"
-                    if verdict == "approve"
-                    else ("需修改" if verdict == "changes" else "等待人工确认")
-                )
-                comment = self._post_control_comment(
-                    bucket="reviews",
-                    task_key=key,
-                    role="review",
-                    header=f"**[Review Agent · {label}]**（提交 `{head_sha[:12]}`）",
-                    body=str(req.get("body") or ""),
-                    issue_iid=None,
-                    pr_number=number,
-                )
-                turn_state["max_comment_seen"] = max(turn_state["max_comment_seen"], comment.id)
-                return {"ok": True, "output": f"Published {label} on {self.config.mr_kind} #{number}."}
-            return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent."}
+                    if msgs:
+                        turn_state["max_comment_seen"] = max(
+                            turn_state["max_comment_seen"], max(m.comment_id for m in msgs)
+                        )
+                        human_in_ctx = [m.comment_id for m in msgs if m.role == "human"]
+                        if human_in_ctx:
+                            turn_state["max_human_seen"] = max(turn_state["max_human_seen"], max(human_in_ctx))
+                    text = self._format_context_markdown(
+                        role="review",
+                        issue=None,
+                        pr=live_pr,
+                        branch=live_pr.head_ref,
+                        round_num=0,
+                        seen_cursor=int(cur.get("review_seen_comment_id", 0)),
+                        messages=msgs,
+                        full=bool(req.get("full")),
+                    )
+                    return {"ok": True, "output": text}
+                if op in ("review", "ask_human"):
+                    if req.get("push"):
+                        return {"ok": False, "error": "Review Agent is read-only."}
+                    checked_out = workspace_head_sha(workspace)
+                    if checked_out != head_sha:
+                        return {
+                            "ok": False,
+                            "error": f"Review workspace HEAD ({checked_out[:12]}) does not match target ({head_sha[:12]}).",
+                        }
+                    verdict = req.get("verdict", "hold")
+                    label = (
+                        "审查通过"
+                        if verdict == "approve"
+                        else ("需修改" if verdict == "changes" else "等待人工确认")
+                    )
+                    self._post_control_comment(
+                        bucket="reviews",
+                        task_key=key,
+                        role="review",
+                        header=f"**[Review Agent · {label}]**（提交 `{head_sha[:12]}`）",
+                        body=str(req.get("body") or ""),
+                        issue_iid=None,
+                        pr_number=number,
+                    )
+                    turn_state["acted"] = True
+                    return {"ok": True, "output": f"Published {label} on {self.config.mr_kind} #{number}."}
+                return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent."}
 
-        prompt = (
-            f"请审查独立指派的 {self.config.mr_kind} #{number}（提交 `{head_sha[:12]}`）。\n"
-            f"请先运行 `python3 {MB_SCRIPT_PATH} context` 查看上下文，完成后通过该脚本发布审查结论。"
-        )
-        self.codex.run_turn(
-            thread_id,
-            cwd=workspace,
-            prompt=prompt,
-            network_access=self.config.network_access,
-            on_tick=lambda: self._service_mailbox_once(workspace, handle_rpc),
-        )
-        self._update_task(
-            "reviews",
-            key,
-            lambda r: r.update(
-                last_reviewed_sha=head_sha,
-                seen_human_comment_id=latest_human_id,
-                review_seen_comment_id=turn_state["max_comment_seen"],
-            ),
-        )
+            def check_stale() -> bool:
+                live_pr = self.provider.get_request(number)
+                return (
+                    not self._pr_is_eligible(live_pr)
+                    or not self.provider.is_trusted_login(live_pr.author.login)
+                    or live_pr.head_sha != head_sha
+                )
+
+            prompt = (
+                f"请审查独立指派的 {self.config.mr_kind} #{number}（提交 `{head_sha[:12]}`）。\n"
+                f"请先运行 `python3 {MB_SCRIPT_PATH} context` 查看上下文，完成后通过该脚本发布审查结论。"
+            )
+            outcome = self.codex.run_turn(
+                thread_id,
+                cwd=workspace,
+                prompt=prompt,
+                network_access=self.config.network_access,
+                writable_roots=[mailbox],
+                on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
+                should_interrupt=check_stale,
+            )
+        except (CodexRpcError, GitWorkspaceError, ProviderError) as exc:
+            log.warning("Standalone review #%d transient failure (%s)", number, exc)
+            self._update_task(
+                "reviews",
+                key,
+                lambda r: r.update(
+                    failed_signature=failed_sig,
+                    errors=(int(r.get("errors", 0)) + 1 if r.get("failed_signature") == failed_sig else 1),
+                ),
+            )
+            return False
+
+        if turn_state["acted"]:
+            self._update_task(
+                "reviews",
+                key,
+                lambda r: r.update(
+                    last_reviewed_sha=head_sha,
+                    seen_human_comment_id=turn_state["max_human_seen"],
+                    review_seen_comment_id=turn_state["max_comment_seen"],
+                    errors=0,
+                    failed_signature="",
+                ),
+            )
+        elif not outcome.interrupted:
+            log.warning("Standalone review #%d exited without publishing a verdict", number)
+            self._update_task(
+                "reviews",
+                key,
+                lambda r: r.update(
+                    failed_signature=failed_sig,
+                    errors=(int(r.get("errors", 0)) + 1 if r.get("failed_signature") == failed_sig else 1),
+                ),
+            )
         return False

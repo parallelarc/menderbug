@@ -11,7 +11,7 @@ Menderbug 专为个人开发者在受控主机（如 Mac mini）上自动化处�
 ## 2. 执行与凭证隔离
 
 - **无令牌工作区**：远端 Git 同步与推送均由协调守护进程在本地裸仓库缓存上通过临时 HTTP 头完成；Agent 所在的独立工作区（`state/worktrees/`）仅指向本地裸仓库，`.git/config` 与环境变量中均无平台访问令牌。
-- **原生沙箱限制**：通过 `codex app-server` 启动的会话默认运行在 `workspace-write` 沙箱且 `network_access = false`，只能读写自身任务工作区与 `/tmp`，通过 `.git/menderbug/` 文件信箱与协调器通信。
+- **原生沙箱限制**：通过 `codex app-server` 启动的会话默认运行在 `workspace-write` 沙箱且 `network_access = false`，工作区内 `.git/` 保持只读保护，通过 `.git/menderbug-mailbox` 只读指针与显式授权的 `state/mailboxes/` 外部文件信箱与协调器通信。
 - **最小角色权限**：
   - 不提供任何自动合并（Merge）接口，主分支合并权始终保留给人类（建议在 GitHub / GitLab 开启默认分支保护）；
   - `Review Agent` 检出独立只读提交快照，协调器拒绝其执行 `deliver` 或 `--push`；

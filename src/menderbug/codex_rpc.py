@@ -235,9 +235,18 @@ class CodexAppClient:
         title: str,
         cwd: Path,
         instructions: str,
+        writable_roots: list[Path] | None = None,
+        network_access: bool = False,
     ) -> str:
         """Resume an existing persistent thread or create and title a new one."""
         cwd_str = str(cwd.resolve())
+        extra_roots = [str(p.resolve()) for p in (writable_roots or ())]
+        sandbox_cfg = {
+            "sandbox_workspace_write": {
+                "writable_roots": extra_roots,
+                "network_access": bool(network_access),
+            }
+        }
         if thread_id:
             try:
                 self.call(
@@ -247,6 +256,7 @@ class CodexAppClient:
                         "cwd": cwd_str,
                         "approvalPolicy": "never",
                         "sandbox": "workspace-write",
+                        "config": sandbox_cfg,
                         "excludeTurns": True,
                     },
                     timeout=30.0,
@@ -261,6 +271,7 @@ class CodexAppClient:
                 "cwd": cwd_str,
                 "approvalPolicy": "never",
                 "sandbox": "workspace-write",
+                "config": sandbox_cfg,
                 "developerInstructions": instructions,
                 "ephemeral": False,
                 "serviceName": "Menderbug",
@@ -284,6 +295,7 @@ class CodexAppClient:
         cwd: Path,
         prompt: str,
         network_access: bool = False,
+        writable_roots: list[Path] | None = None,
         on_tick: Callable[[], None] | None = None,
         should_interrupt: Callable[[], bool] | None = None,
         timeout: float = 1800.0,
@@ -293,6 +305,7 @@ class CodexAppClient:
         with self._state_lock:
             self._turn_events[thread_id] = turn_q
 
+        extra_roots = [str(p.resolve()) for p in (writable_roots or ())]
         interrupted = False
         try:
             started = self.call(
@@ -304,7 +317,7 @@ class CodexAppClient:
                     "sandboxPolicy": {
                         "type": "workspaceWrite",
                         "networkAccess": bool(network_access),
-                        "writableRoots": [],
+                        "writableRoots": extra_roots,
                     },
                     "input": [{"type": "text", "text": prompt, "text_elements": []}],
                 },

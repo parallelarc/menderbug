@@ -20,7 +20,7 @@ flowchart LR
 | `src/menderbug/providers.py` | GitHub 与 GitLab 统一 REST 接口适配，支持 `ETag` `304` 缓存、分页及可选的 GitHub HMAC Webhook 即时唤醒。 |
 | `src/menderbug/worktrees.py` | 维护无磁盘令牌的本地裸仓库缓存（`state/repos/`），为每个 `Dev` 与 `Review` 会话分配物理隔离的本地克隆工作区（`state/worktrees/`）。 |
 | `src/menderbug/codex_rpc.py` | 连接本机 `codex app-server`（优先复用 `proxy` 控制套接字，自动回退 `--stdio`），管理持久线程的 `thread/start`、`thread/name/set`、`thread/resume`、`turn/start`、`turn/interrupt` 与 `thread/archive`。 |
-| `src/menderbug/mb.py` | 免安装纯标准库脚本（兼容 Python 3.9+），供 Agent 在沙箱工作区内通过 `.git/menderbug/` 原子文件信箱调用 `context`、`deliver`、`review` 和 `ask-human`。 |
+| `src/menderbug/mb.py` | 免安装纯标准库脚本（兼容 Python 3.9+），供 Agent 在沙箱工作区内通过 `.git/menderbug-mailbox` 指向的专属 `state/mailboxes/` 原子文件信箱调用 `context`、`deliver`、`review` 和 `ask-human`。 |
 | `src/menderbug/coordinator.py` | 核心单飞调度与状态机：按 `trusted_users` 提取唯一主控串、执行 `Single-Flight + Dirty` 事件合并、兑现 `Dev` 拒修挂起权（`ask-human`）以及 `max_rounds` 硬上限熔断。 |
 | `src/menderbug/__main__.py` | 命令行入口：常驻服务、只读预检 `--check` 与标准输入导密 `secret`。 |
 

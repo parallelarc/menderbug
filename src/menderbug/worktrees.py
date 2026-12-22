@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -11,6 +12,8 @@ from menderbug.config import RuntimePaths
 
 _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_FORBIDDEN_BASENAMES = frozenset({".env", "auth.json", "credentials.json", "id_rsa", "id_ed25519"})
+_FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".token")
 
 
 class GitWorkspaceError(RuntimeError):
@@ -51,15 +54,21 @@ def run_git(
     remote_url: str = "",
     timeout: float = 120.0,
 ) -> str:
-    cmd = ["git", "-c", "core.hooksPath=/dev/null"]
+    env = _git_env()
+    config_pairs = [("core.hooksPath", "/dev/null")]
     if auth_header and remote_url.startswith(("http://", "https://")):
-        cmd.extend(["-c", f"http.extraHeader={auth_header}"])
-    cmd.extend(args)
+        config_pairs.append(("http.extraHeader", auth_header))
+    env["GIT_CONFIG_COUNT"] = str(len(config_pairs))
+    for idx, (cfg_key, cfg_val) in enumerate(config_pairs):
+        env[f"GIT_CONFIG_KEY_{idx}"] = cfg_key
+        env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_val
+
+    cmd = ["git", *args]
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
-            env=_git_env(),
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -76,10 +85,18 @@ def run_git(
     return proc.stdout
 
 
-def ensure_mailbox_dirs(workspace: Path) -> Path:
-    mailbox = workspace / ".git" / "menderbug"
+def ensure_mailbox_dirs(paths: RuntimePaths, workspace: Path) -> Path:
+    """Create an external mailbox directory writable inside Codex workspace-write sandbox.
+
+    Codex marks `<workspace>/.git` read-only inside the sandbox, so we store a read-only
+    pointer file `<workspace>/.git/menderbug-mailbox` pointing to `paths.mailboxes_dir/<name>`
+    and grant `writableRoots=[str(mailbox)]` during `turn/start`.
+    """
+    mailbox = (paths.mailboxes_dir / workspace.name).resolve()
     (mailbox / "requests").mkdir(mode=0o700, parents=True, exist_ok=True)
     (mailbox / "responses").mkdir(mode=0o700, parents=True, exist_ok=True)
+    pointer = workspace / ".git" / "menderbug-mailbox"
+    pointer.write_text(str(mailbox) + "\n", encoding="utf-8")
     return mailbox
 
 
@@ -179,7 +196,7 @@ def prepare_dev_workspace(
             except GitWorkspaceError:
                 pass
 
-    ensure_mailbox_dirs(workspace)
+    ensure_mailbox_dirs(paths, workspace)
     return workspace
 
 
@@ -227,12 +244,27 @@ def prepare_review_workspace(
 
     run_git(["checkout", "--force", "--detach", head_sha], cwd=workspace)
     run_git(["clean", "-fd"], cwd=workspace)
-    ensure_mailbox_dirs(workspace)
+    ensure_mailbox_dirs(paths, workspace)
     return workspace
 
 
 def workspace_head_sha(workspace: Path) -> str:
     return run_git(["rev-parse", "HEAD"], cwd=workspace).strip()
+
+
+def _validate_worktree_files_for_autocommit(workspace: Path) -> None:
+    root = workspace.resolve()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for entry_name in (*dirnames, *filenames):
+            full = Path(dirpath) / entry_name
+            low = entry_name.lower()
+            if low in _FORBIDDEN_BASENAMES or low.endswith(_FORBIDDEN_SUFFIXES):
+                raise GitWorkspaceError(f"Refusing to commit sensitive file: {full.relative_to(root)}")
+            if full.is_symlink():
+                target = os.readlink(full)
+                if os.path.isabs(target) or not (full.parent / target).resolve().is_relative_to(root):
+                    raise GitWorkspaceError(f"Refusing unsafe symlink outside workspace: {full.relative_to(root)}")
 
 
 def push_dev_commit(
@@ -244,8 +276,9 @@ def push_dev_commit(
     *,
     feature_branch: str,
     default_branch: str,
+    commit_message: str = "",
 ) -> str:
-    """Validate clean committed feature branch in Dev workspace and push to remote via bare cache."""
+    """Commit working-tree edits on host if needed (since sandbox keeps .git read-only) and push via bare cache."""
     _validate_branch(feature_branch)
     _validate_branch(default_branch)
     if feature_branch == default_branch:
@@ -253,9 +286,14 @@ def push_dev_commit(
 
     status = run_git(["status", "--porcelain"], cwd=workspace).strip()
     if status:
-        raise GitWorkspaceError(
-            "Working tree has uncommitted changes. Please stage and `git commit` your changes before calling deliver."
-        )
+        msg = " ".join((commit_message or "").splitlines()).strip()
+        if not msg:
+            raise GitWorkspaceError(
+                "Working tree has uncommitted changes; pass --commit-message '...' (or commit first) when calling deliver."
+            )
+        _validate_worktree_files_for_autocommit(workspace)
+        run_git(["add", "-A"], cwd=workspace)
+        run_git(["commit", "-m", msg[:200]], cwd=workspace)
 
     head_sha = workspace_head_sha(workspace)
     try:
@@ -264,7 +302,7 @@ def push_dev_commit(
         base_sha = ""
     if head_sha == base_sha:
         raise GitWorkspaceError(
-            f"HEAD ({head_sha[:8]}) has no new commits ahead of {default_branch}. Commit changes before calling deliver."
+            f"HEAD ({head_sha[:8]}) has no changes ahead of {default_branch}. Edit files before calling deliver."
         )
 
     bare_dir = paths.repos_dir / f"{project_key}.git"
@@ -280,6 +318,9 @@ def push_dev_commit(
     return head_sha
 
 
-def remove_workspace(workspace: Path | None) -> None:
-    if workspace is not None and workspace.exists():
-        shutil.rmtree(workspace, ignore_errors=True)
+def remove_workspace(workspace: Path | None, paths: RuntimePaths | None = None) -> None:
+    if workspace is not None:
+        if paths is not None:
+            shutil.rmtree(paths.mailboxes_dir / workspace.name, ignore_errors=True)
+        if workspace.exists():
+            shutil.rmtree(workspace, ignore_errors=True)

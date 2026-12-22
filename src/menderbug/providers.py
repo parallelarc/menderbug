@@ -701,6 +701,31 @@ def make_provider(config: ProjectConfig) -> BaseProvider:
     raise ValueError(f"Unsupported provider: {config.provider}")
 
 
+def verify_github_webhook(
+    routes: dict[int, tuple[ProjectConfig, bytes, threading.Event]],
+    path: str,
+    signature: str,
+    body: bytes,
+) -> bool:
+    """Validate signed GitHub webhook payload and set the corresponding project's wake event."""
+    if path != "/github" or not (0 < len(body) <= 2 * 1024 * 1024):
+        return False
+    try:
+        payload = json.loads(body)
+        repo = payload.get("repository") or {}
+        entry = routes.get(repo.get("id"))
+        if entry is None:
+            return False
+        cfg, secret_bytes, wake = entry
+        expected = "sha256=" + hmac.new(secret_bytes, body, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(signature, expected) and str(repo.get("full_name") or "").casefold() == cfg.path.casefold():
+            wake.set()
+            return True
+    except (ValueError, KeyError, TypeError):
+        return False
+    return False
+
+
 def start_github_webhook_server(
     configs: list[ProjectConfig],
     wakes: dict[str, threading.Event],
@@ -727,22 +752,16 @@ def start_github_webhook_server(
             ok = False
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if self.path == "/github" and 0 < length <= 2 * 1024 * 1024:
+                if 0 < length <= 2 * 1024 * 1024:
                     body = self.rfile.read(length)
-                    payload = json.loads(body)
-                    repo = payload.get("repository") or {}
-                    entry = routes.get(repo.get("id"))
-                    if entry is not None:
-                        cfg, secret_bytes, wake = entry
-                        expected = "sha256=" + hmac.new(secret_bytes, body, hashlib.sha256).hexdigest()
-                        sig = self.headers.get("X-Hub-Signature-256", "")
-                        if (
-                            hmac.compare_digest(sig, expected)
-                            and str(repo.get("full_name") or "").casefold() == cfg.path.casefold()
-                        ):
-                            wake.set()
-                            ok = True
-            except (ValueError, KeyError, TypeError, OSError):
+                    if len(body) == length:
+                        ok = verify_github_webhook(
+                            routes,
+                            self.path,
+                            self.headers.get("X-Hub-Signature-256", ""),
+                            body,
+                        )
+            except (ValueError, OSError):
                 ok = False
             self.send_response(202 if ok else 403)
             self.end_headers()

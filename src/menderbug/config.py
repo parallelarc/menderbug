@@ -33,6 +33,7 @@ class RuntimePaths:
     state_dir: Path
     repos_dir: Path
     worktrees_dir: Path
+    mailboxes_dir: Path
 
     @classmethod
     def resolve(cls, root: Path, env: dict[str, str] | None = None) -> RuntimePaths:
@@ -51,6 +52,7 @@ class RuntimePaths:
             state_dir=data_dir / "tasks",
             repos_dir=data_dir / "repos",
             worktrees_dir=data_dir / "worktrees",
+            mailboxes_dir=data_dir / "mailboxes",
         )
 
     def ensure_dirs(self) -> None:
@@ -60,6 +62,7 @@ class RuntimePaths:
             self.state_dir,
             self.repos_dir,
             self.worktrees_dir,
+            self.mailboxes_dir,
         ):
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 

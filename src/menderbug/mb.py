@@ -15,6 +15,18 @@ import time
 import uuid
 
 
+def _resolve_git_mailbox(git_dir: Path) -> Path:
+    pointer = git_dir / "menderbug-mailbox"
+    if pointer.is_file():
+        target = Path(pointer.read_text(encoding="utf-8").strip()).resolve()
+        if (target / "requests").is_dir():
+            return target
+    legacy = git_dir / "menderbug"
+    if (legacy / "requests").is_dir():
+        return legacy
+    return Path()
+
+
 def _find_mailbox() -> Path:
     override = os.environ.get("MENDERBUG_MAILBOX", "").strip()
     if override:
@@ -29,19 +41,20 @@ def _find_mailbox() -> Path:
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
-        git_dir = Path(out).resolve()
-        box = git_dir / "menderbug"
-        if (box / "requests").is_dir():
+        box = _resolve_git_mailbox(Path(out).resolve())
+        if box != Path():
             return box
     except (OSError, subprocess.CalledProcessError):
         pass
 
     cur = Path.cwd().resolve()
     for parent in (cur, *cur.parents):
-        candidate = parent / ".git" / "menderbug"
-        if (candidate / "requests").is_dir():
-            return candidate
-    raise SystemExit("Not inside an active Menderbug agent workspace (.git/menderbug not found).")
+        git_entry = parent / ".git"
+        if git_entry.is_dir():
+            box = _resolve_git_mailbox(git_entry)
+            if box != Path():
+                return box
+    raise SystemExit("Not inside an active Menderbug agent workspace (mailbox pointer not found).")
 
 
 def _read_body(args: argparse.Namespace, *, required: bool = True) -> str:
@@ -112,9 +125,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     deliver = sub.add_parser(
         "deliver",
-        help="(Dev only) Push committed feature-branch changes, create/update PR or MR, and hand off to Review.",
+        help="(Dev only) Commit/push feature-branch changes, create/update PR or MR, and hand off to Review.",
     )
-    deliver.add_argument("--title", default="", help="PR/MR title (required when creating a new PR/MR if not inferred).")
+    deliver.add_argument("--title", default="", help="PR/MR title (used when creating a new PR/MR).")
+    deliver.add_argument(
+        "-c",
+        "--commit-message",
+        default="",
+        help="Git commit message if the working tree has uncommitted edits (Codex sandbox keeps .git read-only).",
+    )
     deliver.add_argument("-m", "--message", default="", help="Summary comment posted to the control thread.")
     deliver.add_argument("--body-file", default="", help="Read comment markdown from file (use '-' for stdin).")
 
@@ -135,8 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument(
         "--push",
         action="store_true",
-        help="(Dev only) Push already-committed partial fixes to the PR/MR branch before pausing for human decision.",
+        help="(Dev only) Commit/push partial fixes to the PR/MR branch before pausing for human decision.",
     )
+    ask.add_argument("-c", "--commit-message", default="", help="Optional commit message when using --push.")
     ask.add_argument("--title", default="", help="Optional PR/MR title if --push creates the PR/MR.")
     ask.add_argument("-m", "--message", default="", help="Questions, dispute rationale, or blocker summary.")
     ask.add_argument("--body-file", default="", help="Read markdown from file (use '-' for stdin).")
@@ -151,7 +171,12 @@ def main(argv: list = None) -> int:
     if args.action == "context":
         payload = {"op": "context", "full": bool(args.full)}
     elif args.action == "deliver":
-        payload = {"op": "deliver", "title": args.title.strip(), "body": _read_body(args)}
+        payload = {
+            "op": "deliver",
+            "title": args.title.strip(),
+            "commit_message": args.commit_message.strip(),
+            "body": _read_body(args),
+        }
     elif args.action == "review":
         payload = {
             "op": "review",
@@ -162,6 +187,7 @@ def main(argv: list = None) -> int:
         payload = {
             "op": "ask_human",
             "push": bool(args.push),
+            "commit_message": args.commit_message.strip(),
             "title": args.title.strip(),
             "body": _read_body(args),
         }

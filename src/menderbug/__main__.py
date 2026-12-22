@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 
-from menderbug.codex_rpc import CodexAppClient, CodexRpcError
+from menderbug.codex_rpc import CodexAppClient, CodexRpcError, normalize_host_proxy
 from menderbug.config import ConfigError, ProjectConfig, RuntimePaths, load_projects, write_secret_entry
 from menderbug.coordinator import ProjectCoordinator
 from menderbug.providers import ProviderError, make_provider, start_github_webhook_server
@@ -74,6 +74,23 @@ def _cmd_secret(root: Path, argv: list[str]) -> int:
     return 0
 
 
+def _apply_proxy_env(env: dict[str, str], configs: list[ProjectConfig]) -> str:
+    proxy = normalize_host_proxy(env.get("CODEX_HTTPS_PROXY", "") or env.get("HTTPS_PROXY", ""))
+    if proxy:
+        os.environ.setdefault("HTTPS_PROXY", proxy)
+        os.environ.setdefault("HTTP_PROXY", proxy)
+        no_proxy_hosts = {"127.0.0.1", "localhost"}
+        existing = os.environ.get("NO_PROXY", "") or env.get("NO_PROXY", "")
+        for item in existing.split(","):
+            if item.strip():
+                no_proxy_hosts.add(item.strip())
+        for cfg in configs:
+            if cfg.provider == "gitlab" and cfg.gitlab_host:
+                no_proxy_hosts.add(cfg.gitlab_host.split(":", 1)[0])
+        os.environ["NO_PROXY"] = ",".join(sorted(no_proxy_hosts))
+    return proxy
+
+
 def run_preflight(root: Path, *, codex_client: CodexAppClient | None = None) -> list[dict]:
     """Diagnostic check only: validates binaries, Codex App-Server, config, and repository API access."""
     if not shutil.which("git"):
@@ -81,11 +98,12 @@ def run_preflight(root: Path, *, codex_client: CodexAppClient | None = None) -> 
     env_path = root / ".env"
     projects_path = root / "projects.toml"
     configs, env = load_projects(projects_path, env_path)
+    proxy = _apply_proxy_env(env, configs)
     paths = RuntimePaths.resolve(root, env)
     paths.ensure_dirs()
 
     own_codex = codex_client is None
-    client = codex_client or CodexAppClient(https_proxy=env.get("CODEX_HTTPS_PROXY", ""))
+    client = codex_client or CodexAppClient(https_proxy=proxy)
     try:
         server_info = client.preflight()
     finally:
@@ -141,6 +159,7 @@ def run_daemon(root: Path) -> int:
     env_path = root / ".env"
     projects_path = root / "projects.toml"
     configs, env = load_projects(projects_path, env_path)
+    proxy = _apply_proxy_env(env, configs)
     paths = RuntimePaths.resolve(root, env)
     paths.ensure_dirs()
     _configure_logging(paths.logs_dir)
@@ -153,7 +172,7 @@ def run_daemon(root: Path) -> int:
             sys.stderr.write(f"Another Menderbug daemon already holds {lock_path}\n")
             return 1
 
-        codex = CodexAppClient(https_proxy=env.get("CODEX_HTTPS_PROXY", ""))
+        codex = CodexAppClient(https_proxy=proxy)
         info = codex.preflight()
         log.info("CODEX_CONNECTED codex_home=%s projects=%d", info.get("codexHome", ""), len(configs))
 
