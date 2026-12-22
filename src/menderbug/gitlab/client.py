@@ -457,16 +457,22 @@ class GitLabProject:
             raise Failure("request_comment_mismatch")
         return saved["id"], ""
 
-    def discuss(self, iid, bot_id, body, guard, *, root=None, finding=None):
+    def discuss(self, iid, bot_id, body, guard, *, root=None, finding=None, with_note_id=False):
         suffix = f"/{int(iid)}/discussions"
+
+        def match(discussion):
+            for note in discussion["notes"]:
+                if self.policy.author_id(note) == bot_id and note["body"].strip() == body:
+                    if with_note_id:
+                        return discussion["id"], int(note["id"])
+                    return discussion["id"]
+
         for discussion in self.pages(suffix):
             if root is not None and discussion["id"] != root:
                 continue
-            if any(
-                self.policy.author_id(note) == bot_id and note["body"].strip() == body
-                for note in discussion["notes"]
-            ):
-                return discussion["id"]
+            found = match(discussion)
+            if found:
+                return found
         path = f"projects/{self.id}/merge_requests{suffix}"
         guard()
         if root is None:
@@ -475,12 +481,10 @@ class GitLabProject:
         else:
             gitlab(f"{path}/{quote(root, safe='')}/notes", self.token, {"body": body}, "POST")
         saved = gitlab(f"{path}/{quote(root, safe='')}", self.token)
-        if saved["id"] != root or not any(
-            self.policy.author_id(note) == bot_id and note["body"].strip() == body
-            for note in saved["notes"]
-        ):
+        found = match(saved)
+        if saved["id"] != root or not found:
             raise Failure("discussion_mismatch")
-        return root
+        return found
 
     def create_pull_request(
         self, title, head_branch, base_branch, body, *, expected_sha=None, managed=False
@@ -520,11 +524,11 @@ class GitLabProject:
     def get(self, endpoint):
         return gitlab(f"projects/{self.id}/merge_requests{endpoint}", self.token)
 
-    def pages(self, endpoint, *, issue=None):
+    def pages(self, endpoint, *, issue=None, per_page=100):
         sep = "&" if "?" in endpoint else "?"
         page = 1
         while True:
-            path = f"{endpoint}{sep}per_page=100&page={page}"
+            path = f"{endpoint}{sep}per_page={per_page}&page={page}"
             if issue is None:
                 rows = self.get(path)
             else:
@@ -532,6 +536,6 @@ class GitLabProject:
             if not isinstance(rows, list):
                 raise Failure("unexpected GitLab response")
             yield from rows
-            if len(rows) < 100:
+            if len(rows) < per_page:
                 return
             page += 1

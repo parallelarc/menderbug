@@ -1,5 +1,6 @@
 """Read public MR and issue discussions, preserving GitLab's thread roots."""
 
+from menderbug.issues.feedback import comment_rows, version
 from menderbug.review.discussions import number, visible
 
 
@@ -106,3 +107,73 @@ def read(project, iid, evidence):
                             evidence.groups[scope] = group
                     else:
                         evidence.missing.add(scope)
+
+
+def changes(project, iid, inbox):
+    """Read the updated tail and resolve new or still-queued discussions."""
+    cursor = inbox.cursor
+    reviewers = set()
+    for item in project.pages(f"/{iid}/reviewers"):
+        ref = f"reviewer-{number(item['user']['id'])}"
+        reviewers.add(ref)
+        state = item["state"].upper()
+        if state == "REQUESTED_CHANGES":
+            state = "CHANGES_REQUESTED"
+        if inbox.take(ref, item, state):
+            inbox.add(ref, item)
+    for ref in list(inbox.versions):
+        if ref.startswith("reviewer-") and ref not in reviewers:
+            inbox.withdraw(ref)
+            del inbox.versions[ref]
+
+    last = cursor.get("notes", "")
+    size = 10 if last else 100
+
+    def read_notes():
+        return project.pages(f"/{iid}/notes?order_by=updated_at&sort=desc", per_page=size)
+
+    threaded = {}
+    for note in comment_rows(read_notes, size, last):
+        stamp = note.get("updated_at") or note.get("created_at")
+        if stamp:
+            cursor["notes"] = max(stamp, cursor.get("notes", ""))
+        ident = number(note["id"])
+        ref = f"note-{ident}"
+        if not inbox.take(ref, note):
+            continue
+        if note.get("type") in ("DiffNote", "DiscussionNote") or note.get("position"):
+            threaded[ident] = ref
+        else:
+            inbox.add(ref, note)
+    # The stored discussion ID identifies the parent even when the reply
+    # itself is older than this scan's notes cutoff.
+    for ref, key in inbox.queued.items():
+        if ref.startswith("note-") and key in inbox.cycle["threads"]:
+            threaded[number(int(ref.removeprefix("note-")))] = ref
+    if not threaded:
+        return
+    for discussion in project.pages(f"/{iid}/discussions"):
+        notes = discussion["notes"]
+        for note in notes:
+            ref = threaded.pop(note["id"], None)
+            if not ref:
+                continue
+            key = inbox.queued.get(ref)
+            if key in inbox.cycle["threads"] and inbox.cycle["threads"][key] != discussion["id"]:
+                raise ValueError("discussion mismatch")
+            if version(note.get("body") or "") != inbox.versions[ref]:
+                raise ValueError("discussion note changed during sync")
+            if not all(map(visible, (discussion, notes[0], note))):
+                inbox.withdraw(ref)
+                continue
+            position = notes[0].get("position") or {}
+            inbox.add(
+                ref, note, root=discussion["id"], parent=notes[0] if note is not notes[0] else None,
+                path=position.get("new_path") or position.get("old_path"),
+                line=position.get("new_line") or position.get("old_line"),
+                side="old" if position.get("old_line") and not position.get("new_line") else "new",
+            )
+        if not threaded:
+            return
+    # A newly posted note may not yet be present in the discussions API.
+    raise ValueError("missing discussion for new note")

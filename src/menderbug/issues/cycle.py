@@ -4,7 +4,8 @@ import logging
 import subprocess
 import time
 
-from menderbug.issues import agent, worker, workspace
+from menderbug.github.client import read_batch as github_read_batch
+from menderbug.issues import agent, feedback, worker, workspace
 from menderbug.issues.messages import check_outbound_field, safe_outbound_text
 from menderbug.projects import Failure, is_draft, row_assignees
 from menderbug.review import acceptance, checks, codex, context
@@ -95,6 +96,7 @@ def poll(project, iid, rec, bot, assigned, issue=None):
         def revoke(state):
             current = state["issues"].get(iid, {}).get("cycle")
             if current == cycle:
+                _defer_replies(current)
                 current.update(phase="superseded", outbox=[])
 
         worker.update_state(project, revoke)
@@ -115,7 +117,15 @@ def poll(project, iid, rec, bot, assigned, issue=None):
             return None
         if head == cycle["head"]:
             if phase == "ready" and not changed_base and not changed_issue and not cycle.get("outbox") and not project.conflicted(row):
-                return None
+                # Idle cycles own no worker. Serialize cursor updates with both
+                # workers and reject snapshots taken before a concurrent turn.
+                folder = worker.REPORTS / str(project.id) / f"issue-{iid}"
+                with worker.issue_lock(folder, blocking=False) as acquired:
+                    if not acquired or worker.load_state(project)["issues"].get(iid) != rec:
+                        return None
+                    if not Turn(project, iid, rec).discover():
+                        return None
+                    phase = cycle["phase"]
             if phase in ("paused", "assignment_failed") and not cycle.get("outbox") and not _resume(project, iid, cycle):
                 return None
             if cycle.get("retry_after", 0) > time.time():
@@ -125,6 +135,24 @@ def poll(project, iid, rec, bot, assigned, issue=None):
 
 def _open(findings):
     return {key: row for key, row in findings.items() if row["status"] != "fixed"}
+
+
+def _defer_replies(c):
+    """Keep replies with a known destination, including non-threaded feedback."""
+    if not c.get("outbox") or "replies" in c or c["phase"] not in ("review", "repair", "ready", "paused"):
+        return
+    # Do not open stale review roots or replay an approval. A developer response
+    # or a reply to a known source can still be delivered with the original SHA.
+    destinations = c["threads"].keys() | c.get("sources", {}).keys()
+    if c["phase"] == "review":
+        destinations.update(c["findings"])
+    keep = [row for row in c["outbox"] if row[0] in destinations]
+    if keep:
+        c["replies"] = {key: c[key] for key in ("head", "round", "sequence")}
+        c["replies"]["outbox"] = keep
+    # A pause stays in effect across revisions. Its notices must still be
+    # delivered on both surfaces, unlike a superseded approval.
+    c["outbox"] = [row for row in c["outbox"] if c["phase"] == "paused" and row[0] in ("issue", "request")]
 
 
 def _verified(proof, sha):
@@ -196,7 +224,7 @@ class Turn:
                 raise Stale
         if p.remote_branch_sha(self.rec["branch"]) != head:
             raise Stale
-        if not initial and p.conflicted(row) and self.c["phase"] in ("review", "repair", "ready", "pushing"):
+        if not initial and p.conflicted(row) and self.c["phase"] in ("sync", "review", "repair", "ready", "pushing"):
             raise Stale
         return row, head
 
@@ -209,6 +237,11 @@ class Turn:
         rebuilding = (c["phase"], phase) in (("repair", "pushing"), ("pushing", "repair"))
         if not rebuilding:
             c["failures"] = 0
+        if phase == "repair" and c["phase"] in ("ready", "sync"):
+            c["held_pass"] = True
+        else:
+            c.pop("held_pass", None)
+        c.pop("notice_head", None)
         c.update(phase=phase, sequence=c["sequence"] + 1, outbox=list(notes))
         c.pop("retry_after", None)
         self.save()
@@ -225,47 +258,138 @@ class Turn:
         self.c.setdefault("reactions", []).append(emoji)
         self.save()
 
+    def discover(self):
+        c = self.c
+        before = c.get("feedback")
+        queued = c.get("feedback_pending")
+        try:
+            added = feedback.sync(self.project, self.number, c)
+        except feedback.FeedbackTooLarge as error:
+            message = (
+                f"本批审查意见和原讨论过长（超过 {feedback.MAX_FEEDBACK_BYTES // 1024} KiB），"
+                f"无法完整核实 {error}。请暂缓合并。"
+                "本批未标为已读。请精简原评论，再在 Issue 中确认继续修复。"
+            )
+            self.pause(message, discussions=[("request", message)])
+            return True
+        except feedback.IncompleteFeedback:
+            if c["phase"] != "ready":
+                raise
+            # Keep the last complete cursor. Revoke approval durably before
+            # retrying, and never send a partial batch to the developer.
+            body = "审查意见尚未同步完整，旧版通过结论已失效。请暂缓合并，等待重新核实。"
+            self.transition("sync", [("request", body), ("issue", body)])
+            return True
+        if c["phase"] == "repair" and queued and not c.get("feedback_pending"):
+            # The author withdrew the last queued concern. Only an unchanged
+            # prior pass may be restored without independent review.
+            if c.get("held_pass") or c.get("after_repair") or not _open(c["findings"]):
+                self.transition("sync" if c.get("held_pass") else "review")
+                return True
+        if (c["phase"] == "review" and c.get("feedback_pending")
+                and self.project.policy.issue_repair_rounds == 0
+                and c["history"] and c["history"][-1]["role"] == "maintainer"):
+            # An authorized member took the developer's turn. Sync edits
+            # first, then let acceptance verify every still-open finding.
+            del c["feedback_pending"]
+            c["after_repair"] = False
+            self.save()
+            return False
+        if not added:
+            if before != c["feedback"]:
+                self.save()
+            return False
+        # Every new finding changes the set that the next repair must address.
+        c["stalled"] = False
+        if c["phase"] == "ready":
+            body = "收到新的审查意见，旧版通过结论已失效。正在逐项核实，请暂缓合并。"
+            self.transition("repair", [("request", body), ("issue", body)])
+        elif c["phase"] in ("sync", "review"):
+            self.transition("repair")
+        else:
+            self.save()
+        return True
+
+    @github_read_batch()
     def flush(self):
         """Persist the entire decision before posting. Reconcile lost responses by author and body."""
         c, p = self.c, self.project
-        while c.get("outbox"):
-            target, message = c["outbox"][0]
-            if c.get("watermark", 0) is None:
+        while True:
+            # Check authorization against the current head, but keep the original
+            # commit and marker for read-back and delivery of earlier evidence.
+            batch = c.get("replies", c) if c["phase"] == "review" else c
+            if not batch.get("outbox"):
+                return
+            target, message = batch["outbox"][0]
+            source = c.get("sources", {}).get(target)
+            if source:
+                message = f"回应 {source}\n\n{message}"
+            if target == "issue" and c.get("watermark", 0) is None:
                 c["watermark"] = max((int(n["id"]) for n in p.issue_comments(self.iid)), default=0)
                 self.save()
-            marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{c['sequence']}:{target} -->"
+            marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{batch['sequence']}:{target} -->"
+            revision = batch.get("notice_head", batch["head"])
             body = check_outbound_field(
-                f"{message}\n\n提交 `{c['head']}` · 第 {c['round']} 轮\n\n{marker}", p.policy.host
+                f"{message}\n\n提交 `{revision}` · 第 {batch['round']} 轮\n\n{marker}", p.policy.host
             )
             self.live()
-            if target in ("issue", "request"):
+            github = p.policy.provider == "github"
+
+            def before_post():
+                if target != "issue":
+                    feedback.posting(c, kind, target, body)
+                    self.save()
+                self.live()
+
+            if target in ("issue", "request") or (source and target not in c["threads"]):
                 issue = target == "issue"
                 number = self.iid if issue else self.number
                 read = p.issue_comments if issue else p.request_comments
                 post = p.post_issue_comment if issue else p.post_request_comment
-                if not any(
-                    p.policy.author_id(note) == c["bot_id"] and note["body"].strip() == body
-                    for note in read(number)
-                ):
-                    self.live()
-                    post(number, body, bot_id=c["bot_id"])
+                found = next((
+                    note["id"] for note in read(number)
+                    if p.policy.author_id(note) == c["bot_id"] and note["body"].strip() == body
+                ), None)
+                kind = "comment" if github else "note"
+                if found and not issue:
+                    feedback.published(c, f"{kind}-{found}", body)
+                # Check again after B and before each merge notice, including
+                # retries where the previous POST may already have succeeded.
+                if c["phase"] == "ready" and target in ("issue", "request") and self.discover():
+                    continue
+                if not found and not (target == "request" and feedback.confirmed(c, body)):
+                    before_post()
+                    ident, _ = post(number, body, bot_id=c["bot_id"])
+                    if not issue:
+                        feedback.published(c, f"{kind}-{ident}", body)
             else:
                 root = c["threads"].get(target)
-                note_id = p.discuss(
-                    self.number, c["bot_id"], body, self.live,
+                kind = "inline" if github else "note"
+                result = p.discuss(
+                    self.number, c["bot_id"], body, before_post,
                     root=root, finding=c["findings"][target],
+                    **({} if github else {"with_note_id": True}),
                 )
+                thread, note_id = (result, result) if github else result
+                feedback.published(c, f"{kind}-{note_id}", body)
                 if root is None:
-                    c["threads"][target] = note_id
+                    c["threads"][target] = thread
+            # Commit the receipt, any new thread root and dequeue together.
+            # A retry must never turn a confirmed root into a reply to itself.
+            c["failures"] = 0
+            batch["outbox"].pop(0)
+            if target == "request":
+                feedback.delivered(c, body)
+            if batch is not c and not batch["outbox"]:
+                del c["replies"]
+            self.save()
             self.live()
             if target != "issue":
                 self.react("rocket")
-            c["failures"] = 0
-            c["outbox"].pop(0)
-            self.save()
 
     def pause(self, reason, *, assignment=False, discussions=()):
         c = self.c
+        _defer_replies(c)
         try:
             notes = self.project.issue_comments(self.iid)
             c["watermark"] = max((int(note["id"]) for note in notes), default=0)
@@ -320,6 +444,12 @@ class Turn:
         findings, updates = acceptance.reconcile(result, changed, c, p.policy.host)
         prior = _open(c["findings"])
         pending = _open(findings)
+        unchanged = bool(prior) and prior.keys() == pending.keys()
+        if unchanged and c.get("after_repair"):
+            # A follow-up batch may have answered only the new findings
+            # while the preceding replies were still awaiting review.
+            latest = c["history"][-1] if c["history"] else {}
+            unchanged = latest.get("responses", {}).keys() == pending.keys()
         notes = []
         for key, item in updates.items():
             label = "已核实解决" if item["status"] == "fixed" else "待处理"
@@ -340,10 +470,9 @@ class Turn:
                 self.pause("独立复核仍有争议，请决定是否接受反例或调整实现。", discussions=notes)
             elif c["round"] >= p.policy.issue_repair_rounds:
                 self.pause("已达修复轮次上限，请决定剩余问题的处理方式。", discussions=notes)
-            elif c.get("after_repair") and prior and prior.keys() == pending.keys() and c.get("stalled"):
+            elif c.get("after_repair") and unchanged and c.get("stalled"):
                 self.pause("连续两次修复未减少相同的待处理项，请确认修改方案。", discussions=notes)
             else:
-                unchanged = prior and prior.keys() == pending.keys()
                 c["stalled"] = bool(unchanged and (c.get("after_repair") or c.get("stalled")))
                 c["after_repair"] = False
                 self.transition("repair", notes)
@@ -362,6 +491,7 @@ class Turn:
 
     def complete_repair(self, proposal):
         c = self.c
+        c.pop("feedback_pending", None)
         c.pop("proposal", None)
         c["head"] = proposal["sha"]
         c.pop("target", None)
@@ -381,6 +511,10 @@ class Turn:
             self.pause("已达修复轮次上限，请确认剩余问题的处理方案。")
             return
         pending = _open(c["findings"])
+        if c.get("after_repair") and c.get("feedback_pending"):
+            # Earlier answers still await B. Don't post them again when a
+            # second batch arrives during development or push recovery.
+            pending = {key: pending[key] for key in c["feedback_pending"]}
         payload = {
             **c["requirements"], "base_sha": head,
             "repair": {"request": self.number, "findings": pending, "history": c["history"]},
@@ -451,6 +585,8 @@ class Turn:
                 return
             self.react("eyes")
             latest, _ = self.live()
+            if self.discover():
+                return
             self.review(latest)
             self.flush()
             return
@@ -469,22 +605,24 @@ class Turn:
         if c["phase"] == "pushing" and head == c["proposal"]["sha"]:
             self.complete_repair(c["proposal"])
         elif (head != c["head"] or c["phase"] == "superseded"
-              or (c["phase"] in ("ready", "review", "repair") and c.get("target")
+              or (c["phase"] in ("ready", "sync", "review", "repair") and c.get("target")
                   and _target(row) != c["target"])):
+            _defer_replies(c)
             if c["phase"] == "pushing" and c.pop("count_on_confirmation", False):
                 # The parent moved again before read-back. Count the attempt
                 # conservatively but never claim that our candidate landed.
                 c["round"] += 1
             c.pop("target", None)
-            was_ready = c["phase"] in ("ready", "superseded")
+            was_ready = c["phase"] in ("ready", "sync", "superseded")
             if head != c["head"]:
                 c["stalled"] = False
                 c["after_repair"] = False
+            if c["phase"] in ("paused", "assignment_failed") and c.get("outbox"):
+                # Preserve the exact body for read-back after a lost POST.
+                c.setdefault("notice_head", c["head"])
             c["head"] = head
             c.pop("proposal", None)
             if c["phase"] in ("paused", "assignment_failed"):
-                # Never bind an old review or a reply to a new revision.
-                c["outbox"] = [item for item in c.get("outbox", []) if item[0] == "issue"]
                 self.save()
             elif c["phase"] in ("assign", "assigning"):
                 self.pause("指派前分支已有更新，请人工核对归属并指派。", assignment=True)
@@ -514,7 +652,11 @@ class Turn:
             c["issue_fp"] = worker.issue_fingerprint(p.issue(self.iid))
             c.pop("target", None)
             c.pop("dispute", None)
-            c.update(round=0, stalled=False, after_repair=False, watermark=int(note["id"]))
+            # Earlier answers awaiting review must not be sent to development
+            # a second time when another batch was queued before the pause.
+            if not c.get("feedback_pending"):
+                c["after_repair"] = False
+            c.update(round=0, stalled=False, watermark=int(note["id"]))
             self.transition("review")
         if p.conflicted(row):
             notices = [n for n in c.get("outbox", []) if n[0] == "request" and "旧版通过结论已失效" in n[1]]
@@ -522,11 +664,23 @@ class Turn:
                 notices = [("request", "旧版通过结论已失效，分支冲突导致复审暂停。请先解决冲突。")]
             self.pause("源分支与目标分支冲突，请先解决冲突。", discussions=notices)
         self.flush()
-        if c["phase"] in ("review", "repair"):
+        if c["phase"] in ("sync", "review", "repair"):
+            self.live()
+            self.discover()
+            if c["phase"] == "sync":
+                # We only enter sync from a verified pass. A changed head, base
+                # or requirement took the normal review/pause path above.
+                self.live()
+                body = "### 独立审查通过，待人工合并\n\n讨论同步已恢复，未发现新问题。原提交和基准未改变，原审查结论仍有效。"
+                self.transition("ready", [("request", body), ("issue", body)])
+                self.flush()
+                return
+            if c["phase"] == "review" and c.get("feedback_pending"):
+                self.transition("repair")
             if c["phase"] == "review":
                 from menderbug.review import worker as reviews
                 reviews.jobs.submit(p, self.number, c["head"], acceptance.Job(self.iid, c["sequence"]))
-            else:
+            elif c["phase"] == "repair":
                 self.live()
                 self.repair()
             self.flush()
@@ -568,12 +722,20 @@ def advance(project, iid, record, *, reviewing=False):
             turn.save()
             return
         if c["phase"] in (*TERMINAL, "paused", "assignment_failed"):
-            if c.get("watermark", 0) is None and c.get("outbox"):
+            failed = c["outbox"][0] if c.get("outbox") else None
+            _defer_replies(c)
+            if failed and failed[0] == "issue" and c.get("watermark", 0) is None:
                 # An unreadable comment stream must not permanently remove
-                # the only way to resume. Retry the notice at low frequency.
-                c["retry_after"] = time.time() + 3600
-            else:
-                c["outbox"] = []
+                # the only way to resume. Deliver the request hold first.
+                if len(c["outbox"]) > 1:
+                    c["outbox"].append(c["outbox"].pop(0))
+                    c["failures"] = 0
+                else:
+                    c["retry_after"] = time.time() + 3600
+            elif c.get("outbox") and c["outbox"][0] == failed:
+                # Only the first delivery exhausted its retry budget.
+                c["outbox"].pop(0)
+                c["failures"] = 0
             turn.save()
             return
         message = (

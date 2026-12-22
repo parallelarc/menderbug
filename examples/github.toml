@@ -16,7 +16,14 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
 # With "issues", configure checks.toml for independent review before human merge.
 # Issue and review sessions resume separately. See docs/operations.md for retention.
-# issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
+# Feedback on a bot-created PR, including edits to older reviews, can resume the assigned Issue without a push.
+# On submission, sync includes inline comments from previously hidden drafts.
+# Common acknowledgements leave the session idle. Inline suggestions like > → >= trigger follow-up.
+# Pending replies to reviews, comments and threads keep their original commit.
+# A partial sync holds the merge notice. Queued feedback over 64 KiB per turn pauses for human input.
+# Shorten queued comments or their parent discussions before resuming. Changing a queued comment to a simple acknowledgement withdraws it.
+# issue_repair_rounds = 4  # Set to 0 for manual fixes and independent review on resume.
+# A first connection or GET timeout gets one quick retry before the task retry policy applies.
 # issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # webhook = true        # Immediate wake via signed /github webhook (127.0.0.1:8765)
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }

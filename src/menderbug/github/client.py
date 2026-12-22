@@ -1,6 +1,8 @@
 """GitHub.com repository access and durable tracking of observed PR heads."""
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 import fcntl
 import hashlib
@@ -25,6 +27,24 @@ HEARTBEAT_INTERVAL = 300
 IDENTITY_TTL = 300
 MAX_CACHE_ENTRIES = 256
 BACKOFF = {}
+_READ_CONNECTIONS = ContextVar("github_read_connections", default=None)
+
+
+@contextmanager
+def read_batch():
+    """Reuse an HTTPS connection for live GETs within one synchronous delivery."""
+    connections = {}
+    scope = _READ_CONNECTIONS.set(connections)
+    try:
+        yield
+    finally:
+        _READ_CONNECTIONS.reset(scope)
+        for connection in connections.values():
+            connection.close()
+
+
+class _StaleConnection(Exception):
+    """GitHub closed a previously used read connection."""
 
 
 class RateLimited(Failure):
@@ -49,6 +69,31 @@ class Page(list):
 
 
 def request(token, path, payload=None, method=None, cache=None):
+    read_only = payload is None and method in (None, "GET")
+    for attempt in range(1, 4):
+        try:
+            return _request_once(token, path, payload, method, cache)
+        except _StaleConnection as exc:
+            if attempt > 1:
+                raise Failure("github_protocol_error") from exc
+        except (TimeoutError, ssl.SSLEOFError) as exc:
+            # After request() starts only a read is safe to replay. Ambiguous
+            # writes go back to the caller for reconciliation by receipt.
+            before_send = getattr(exc, "before_send", False)
+            if not before_send and not read_only:
+                raise
+            if isinstance(exc, TimeoutError):
+                if attempt > 1:
+                    raise
+                log.warning("GITHUB_TIMEOUT_RETRY delay_seconds=%d", attempt)
+            else:
+                if not before_send or attempt == 3:
+                    raise
+                log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
+            time.sleep(attempt)
+
+
+def _request_once(token, path, payload, method, cache):
     quota = hashlib.sha256(token.encode()).digest()
     if BACKOFF.get(quota, 0) > time.time():
         error = RateLimited(BACKOFF[quota])
@@ -63,21 +108,18 @@ def request(token, path, payload=None, method=None, cache=None):
         headers["Authorization"] = "Bearer " + token
     if cache is not None and path in cache:
         headers["If-None-Match"] = cache[path][0]
-    # A TLS EOF during setup cannot have submitted a comment. After request()
-    # starts, leave ambiguous writes to the existing read-back and queue logic.
-    for attempt in range(1, 4):
+    pool = _READ_CONNECTIONS.get() if payload is None and method in (None, "GET") else None
+    conn = pool.pop(quota, None) if pool is not None else None
+    reused = conn is not None
+    if not reused:
         conn = http.client.HTTPSConnection("api.github.com", timeout=30)
-        try:
-            conn.connect()
-            break
-        except OSError as exc:
-            conn.close()
-            if not isinstance(exc, ssl.SSLEOFError) or attempt == 3:
+    try:
+        if not reused:
+            try:
+                conn.connect()
+            except OSError as exc:
                 exc.before_send = True
                 raise
-            log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
-            time.sleep(attempt)
-    try:
         conn.request(
             method or ("GET" if payload is None else "POST"),
             path,
@@ -115,11 +157,19 @@ def request(token, path, payload=None, method=None, cache=None):
             elif len(cache) >= MAX_CACHE_ENTRIES:
                 cache.pop(next(iter(cache)), None)
             cache[path] = (res.getheader("ETag"), data)
+        # Only return a fully consumed, successful read to this batch.
+        if pool is not None and not res.will_close:
+            pool[quota] = conn
         return data
-    except http.client.HTTPException as exc:
-        raise Failure("github_protocol_error") from exc
+    except (ConnectionError, ssl.SSLEOFError, http.client.HTTPException) as exc:
+        if reused and isinstance(exc, (ConnectionError, ssl.SSLEOFError)):
+            raise _StaleConnection from exc
+        if isinstance(exc, http.client.HTTPException):
+            raise Failure("github_protocol_error") from exc
+        raise
     finally:
-        conn.close()
+        if pool is None or quota not in pool:
+            conn.close()
 
 
 def save(path, value):
@@ -152,9 +202,8 @@ class GitHubProject:
     def api(self, endpoint, payload=None, method=None, cache=None):
         return request(self.token, self.root + endpoint, payload, method, cache)
 
-    def pages(self, endpoint, cache=None):
+    def pages(self, endpoint, cache=None, *, page=1):
         sep = "&" if "?" in endpoint else "?"
-        page = 1
         while True:
             rows = self.api(f"{endpoint}{sep}per_page=100&page={page}", cache=cache)
             if not isinstance(rows, list):
@@ -333,7 +382,9 @@ class GitHubProject:
                 continue
             rest = cached_path[len(prefix) :]
             iid_part, sep, tail = rest.partition("/comments")
-            if sep and iid_part.isdecimal() and iid_part not in active_issue_ids:
+            # The incremental PR comment feed shares this endpoint. Its
+            # entries expire through the bounded ETag cache instead.
+            if sep and not tail.startswith("?since=") and iid_part.isdecimal() and iid_part not in active_issue_ids:
                 stale.append(cached_path)
         for key in stale:
             self.cache.pop(key, None)
