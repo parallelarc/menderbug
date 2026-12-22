@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from menderbug import runner
+from menderbug.issues.feedback import finding_numbers
 from menderbug.issues.messages import check_outbound_field
 from menderbug.projects import Failure
 from menderbug.review import codex, discussions
@@ -87,6 +88,7 @@ def reconcile(result, changed, cycle, host):
         raise Failure("missing_acceptance_verdict")
     check_outbound_field(result["summary"], host)
     findings = dict(cycle["findings"])
+    numbers = finding_numbers(cycle)
     updates = {}
     for row in result["issues"]:
         if (
@@ -102,7 +104,7 @@ def reconcile(result, changed, cycle, host):
             check_outbound_field(row[key], host)
         ident = row["id"]
         if row["status"] == "new" and not ident:
-            ident = f"F{len(findings) + 1}"
+            ident = f"F{next(numbers)}"
         elif row["status"] == "new" or ident not in cycle["findings"]:
             raise Failure("invalid_finding_id")
         if ident in updates or (

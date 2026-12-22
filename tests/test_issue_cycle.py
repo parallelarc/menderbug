@@ -632,6 +632,7 @@ class IssueCycle(unittest.TestCase):
             "LGTM — thanks for the fix!", "LGTM: thanks for the fix!", "🙇‍♂️", "🙇🏽‍♀️",
             "LGTM - thanks for the fix!", "**LGTM**", "*LGTM* – __thanks__!", "- **感谢修复**",
             "* LGTM", "+ LGTM", ":clap:", ":pray:", "LGTM !🎉!", "谢谢！:pray:！",
+            "🆒", "🆗 🆒", "LGTM, thanks for the quick fix!", "Thank you for your quick fixes!",
             "LGTM !:heart_with_arrow:!", "LGTM :clap: :arrow_right: :pray:",
         )
         for body in (*thanks, "Thank you for fixing this.", "感谢修复！", "Thanks so much for the updates."):
@@ -706,6 +707,7 @@ class IssueCycle(unittest.TestCase):
         self.feedback_ready()
         self.assertTrue(feedback.acknowledgement("👍！🎉！"))
         suggestions = (
+            "* :arrow_right: ?", "+ ➡️ !", "- :arrow_right: ?", "* :arrow_right: ?，谢谢",
             "! :arrow_right: !!", ": ➜ ::", "? ➡️ ??", "👍 !! :arrow_left: !",
             "! :arrow_right: !!，谢谢", "感谢，!! :arrow_left: !", "LGTM, ?:arrow_right:??,thanks",
         )
@@ -767,6 +769,120 @@ class IssueCycle(unittest.TestCase):
     def test_gitlab_shortened_pending_comment_read_after_new_note_releases_budget(self):
         self.resume_shortened_feedback("gitlab")
 
+    def test_shortened_queued_review_outside_rotating_page_releases_budget(self):
+        self.feedback_ready()
+        self.reviews.extend({"id": n, "state": "COMMENTED", "body": ""} for n in range(1, 204))
+        self.tick(queued=False)
+        original = self.reviews[0]
+        original["body"] = "x" * feedback.MAX_FEEDBACK_BYTES
+        worker.scan(self.p)
+        self.assertEqual(self.state()["feedback"]["review_recheck"], 2)
+        self.assertEqual(self.state()["sources"], {"F1": "review-1"})
+        self.post(self.request_notes, "核对负数")
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual(self.state()["feedback"]["review_recheck"], 2)
+        original["body"] = "检查空输入"
+        self.p.is_trusted_commenter.return_value = True
+        self.post(self.issue_notes, "继续修复", {"id": 8})
+        self.p.api.reset_mock()
+        self.solve.return_value = solve("F1", "F2")
+        self.assertEqual(self.tick(), "review")
+        self.p.api.assert_any_call("/pulls/16/reviews/1")
+        items = self.solve.call_args.args[3]["repair"]["findings"]
+        self.assertEqual({k: v["detail"] for k, v in items.items()}, {"F1": "检查空输入", "F2": "核对负数"})
+        self.assertEqual(sum("回应 review-1" in n["body"] for n in self.request_notes), 1)
+
+    def resume_shortened_parent(self, provider):
+        self.feedback_ready(provider)
+        parent = {"id": 71, "body": "x" * 50000 + "原文末尾"}
+        reply = {"id": 72, "body": "核对空数组", "type": "DiscussionNote", "in_reply_to_id": 71}
+        root = 71 if self.github else "thread71"
+        self.threads[root] = []
+        api = self.p.api.side_effect
+
+        def get(path, *args):
+            if path == "/pulls/comments/71":
+                return parent
+            if path == "/pulls/comments/72":
+                return reply
+            return api(path, *args)
+
+        self.p.api.side_effect = get
+        self.discussions.append({"id": root, "notes": [parent, reply]})
+        self.inline.append(reply)
+        worker.scan(self.p)
+        self.assertIn("原文末尾", self.state()["findings"]["F1"]["detail"])
+        self.assertFalse(feedback.sync(self.p, 16, self.state()))
+        self.inline.clear()  # The reply predates the next incremental page.
+        self.post(self.request_notes, "y" * 20000)
+        self.assertEqual(self.tick(), "paused")
+        self.solve.assert_called_once()
+        parent["body"] = "精简后的原讨论"
+        self.p.is_trusted_commenter.return_value = True
+        self.post(self.issue_notes, "继续修复", {"id": 8})
+        self.solve.return_value = solve("F1", "F2")
+        self.assertEqual(self.tick(), "review")
+        items = self.solve.call_args.args[3]["repair"]["findings"]
+        self.assertEqual(items["F1"]["detail"], "核对空数组\n讨论原文：精简后的原讨论")
+        self.assertEqual(items["F2"]["detail"], "y" * 20000)
+        self.assertEqual(len(self.threads[root]), 1)
+        self.assertIn("开发回复 F1", self.threads[root][0])
+
+    def test_github_shortened_parent_releases_queued_reply_budget(self):
+        self.resume_shortened_parent("github")
+
+    def test_gitlab_shortened_parent_releases_queued_reply_budget(self):
+        self.resume_shortened_parent("gitlab")
+
+    def test_withdrawn_feedback_restores_previous_pass_without_models(self):
+        self.queue_feedback("github")
+        self.request_notes[-1]["body"] = "LGTM"
+        self.assertEqual(self.tick(), "ready")
+        self.tick(queued=False)
+        for field in ("feedback_pending", "findings", "sources"):
+            self.assertFalse(self.state().get(field))
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        self.append.assert_not_called()
+        for notes in self.issue_notes, self.request_notes:
+            self.assertIn("待人工合并", notes[-1]["body"])
+
+    def test_withdrawn_thread_frees_budget_and_keeps_other_ids(self):
+        self.feedback_ready("gitlab")
+        note = {"id": 71, "body": "x" * 50000, "type": "DiffNote"}
+        self.inline.append(note)
+        self.discussions.append({"id": "thread71", "notes": [note]})
+        other = {"id": 72, "body": "核对空数组", "type": "DiffNote"}
+        self.inline.append(other)
+        self.discussions.append({"id": "thread72", "notes": [other]})
+        self.threads["thread72"] = []
+        worker.scan(self.p)
+        self.assertEqual(self.state()["threads"], {"F1": "thread71", "F2": "thread72"})
+        note["body"] = "谢谢"
+        self.post(self.request_notes, "y" * 20000)
+        self.solve.return_value = solve("F2", "F3")
+        self.assertEqual(self.tick(), "review")
+        items = self.solve.call_args.args[3]["repair"]["findings"]
+        self.assertEqual(set(items), {"F2", "F3"})
+        self.assertEqual(items["F2"]["detail"], "核对空数组")
+        self.assertEqual(self.state()["threads"], {"F2": "thread72"})
+        self.review.return_value = verdict(finding("新的独立问题"))
+        self.assertEqual(self.tick(), "repair")
+        self.assertEqual(set(self.state()["findings"]), {"F2", "F3", "F4"})
+
+    def test_withdrawal_during_followup_still_reviews_prior_repair(self):
+        self.feedback_ready()
+        self.post(self.request_notes, "核对空输入")
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.post(self.request_notes, "核对负数")
+        note = self.request_notes[-1]
+        self.assertTrue(cycle.Turn(self.p, "15", worker.load_state(self.p)["issues"]["15"]).discover())
+        note["body"] = "LGTM"
+        self.review.return_value = verdict(finding("空输入", "F1", "fixed"), decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual((self.solve.call_count, self.review.call_count), (2, 2))
+        self.assertEqual(list(self.state()["findings"]), ["F1"])
+
     def test_legacy_pending_versions_of_one_source_all_count_toward_budget(self):
         self.queue_feedback("github")
 
@@ -808,6 +924,36 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.review.call_count, 1)
         self.assertEqual(list(self.solve.call_args.args[3]["repair"]["findings"]), ["F1"])
         self.assertEqual(sum("开发回复 F1" in n["body"] for n in self.request_notes), 1)
+
+    def test_exhausted_issue_notice_does_not_drop_request_hold(self):
+        self.feedback_ready(issue_retry_limit=0)
+        self.post(self.request_notes, "x" * 70000)
+        self.p.post_issue_comment.reset_mock()
+        self.p.post_issue_comment.side_effect = TimeoutError()
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual([n[0] for n in self.state()["outbox"]], ["request"])
+        self.assertEqual(self.tick(), "paused")
+        self.tick(queued=False)
+        self.p.post_issue_comment.assert_called_once()
+        self.assertEqual(sum("暂缓合并" in n["body"] for n in self.request_notes), 1)
+        self.assertFalse(self.state()["outbox"])
+
+    def test_unreadable_issue_does_not_block_request_hold_or_allow_early_resume(self):
+        self.feedback_ready("gitlab", issue_retry_limit=0)
+        self.post(self.request_notes, "x" * 70000)
+        self.p.issue_comments.side_effect = TimeoutError()
+        self.assertEqual(self.tick(), "paused")
+        self.assertEqual(self.tick(), "paused")
+        self.assertIn("暂缓合并", self.request_notes[-1]["body"])
+        self.assertEqual([n[0] for n in self.state()["outbox"]], ["issue"])
+        self.assertIsNone(self.state()["watermark"])
+        self.post(self.issue_notes, "继续修复", {"id": 9})
+        self.p.issue_comments.side_effect = None
+        with patch("menderbug.issues.cycle.time.time", return_value=self.state()["retry_after"] + 1):
+            self.assertEqual(self.tick(), "paused")
+        self.assertIn("过长", self.issue_notes[-1]["body"])
+        self.assertFalse(self.state()["outbox"])
+        self.solve.assert_called_once()
 
     def test_hold_survives_revision(self):
         self.feedback_ready()

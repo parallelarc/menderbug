@@ -1,6 +1,6 @@
 """Read public MR and issue discussions, preserving GitLab's thread roots."""
 
-from menderbug.issues.feedback import comment_rows
+from menderbug.issues.feedback import comment_rows, version
 from menderbug.review.discussions import number, visible
 
 
@@ -110,7 +110,7 @@ def read(project, iid, evidence):
 
 
 def changes(project, iid, inbox):
-    """Read the updated tail. Only resolve discussions for newly observed threaded notes."""
+    """Read the updated tail and resolve new or still-queued discussions."""
     cursor = inbox.cursor
     reviewers = set()
     for item in project.pages(f"/{iid}/reviewers"):
@@ -123,6 +123,7 @@ def changes(project, iid, inbox):
             inbox.add(ref, item)
     for ref in list(inbox.versions):
         if ref.startswith("reviewer-") and ref not in reviewers:
+            inbox.withdraw(ref)
             del inbox.versions[ref]
 
     last = cursor.get("notes", "")
@@ -141,21 +142,29 @@ def changes(project, iid, inbox):
         if not inbox.take(ref, note):
             continue
         if note.get("type") in ("DiffNote", "DiscussionNote") or note.get("position"):
-            threaded[ident] = (ref, note.get("body"))
+            threaded[ident] = ref
         else:
             inbox.add(ref, note)
+    # The stored discussion ID identifies the parent even when the reply
+    # itself is older than this scan's notes cutoff.
+    for ref, key in inbox.queued.items():
+        if ref.startswith("note-") and key in inbox.cycle["threads"]:
+            threaded[number(int(ref.removeprefix("note-")))] = ref
     if not threaded:
         return
     for discussion in project.pages(f"/{iid}/discussions"):
         notes = discussion["notes"]
         for note in notes:
-            entry = threaded.pop(note["id"], None)
-            if not entry:
+            ref = threaded.pop(note["id"], None)
+            if not ref:
                 continue
-            ref, body = entry
-            if note.get("body") != body:
+            key = inbox.queued.get(ref)
+            if key in inbox.cycle["threads"] and inbox.cycle["threads"][key] != discussion["id"]:
+                raise ValueError("discussion mismatch")
+            if version(note.get("body") or "") != inbox.versions[ref]:
                 raise ValueError("discussion note changed during sync")
             if not all(map(visible, (discussion, notes[0], note))):
+                inbox.withdraw(ref)
                 continue
             position = notes[0].get("position") or {}
             inbox.add(

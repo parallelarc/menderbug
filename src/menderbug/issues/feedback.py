@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 import hashlib
-from itertools import islice
+from itertools import count, islice
 
 from menderbug.issues.acknowledgements import acknowledgement
 from menderbug.projects import Failure
@@ -10,6 +10,12 @@ from menderbug.review.discussions import Evidence, visible
 
 
 MAX_FEEDBACK_BYTES = 64 * 1024
+
+
+def finding_numbers(cycle):
+    """Keep references stable even when a queued finding is withdrawn."""
+    last = max((int(key[1:]) for key in cycle["findings"]), default=0)
+    return count(max(last, cycle.get("feedback", {}).get("withdrawn_through", 0)) + 1)
 
 
 class FeedbackTooLarge(Exception):
@@ -91,12 +97,21 @@ class Inbox:
         # unchanged queued bodies only once we know which ones were replaced.
         self.unchanged = {key: cycle["sources"][key] for key in cycle.get("feedback_pending", ())}
         self.queued = {ref: key for key, ref in self.unchanged.items()}
+        self.withdrawn = set()
+        self.numbers = finding_numbers(cycle)
         self.remaining = MAX_FEEDBACK_BYTES
         self.added = False
         self.observed = False
 
+    def withdraw(self, ref):
+        if self.queued.pop(ref, None):
+            self.withdrawn.add(ref)
+
     def take(self, ref, note, state=""):
         if not visible(note):
+            if ref in self.queued:
+                self.withdraw(ref)
+                self.versions.pop(ref, None)
             return False
         body = note.get("body") or ""
         digest = version(body, state)
@@ -105,7 +120,9 @@ class Inbox:
         self.versions[ref] = digest
         if self.baseline:
             return False
-        actionable = state == "CHANGES_REQUESTED" or not acknowledgement(body)
+        actionable = state == "CHANGES_REQUESTED" or (state != "DISMISSED" and not acknowledgement(body))
+        if not actionable:
+            self.withdraw(ref)
         self.observed |= actionable
         return actionable
 
@@ -133,8 +150,16 @@ class Inbox:
     def finish(self):
         # Account by finding ID: older queues may contain several versions
         # of one source, all of which would be sent to the developer.
+        c = self.cycle
         for key, ref in self.unchanged.items():
-            self._charge(ref, self.cycle["findings"][key]["detail"])
+            if ref in self.withdrawn:
+                self.cursor["withdrawn_through"] = max(self.cursor.get("withdrawn_through", 0), int(key[1:]))
+                del c["sources"][key], c["findings"][key]
+                c["threads"].pop(key, None)
+            else:
+                self._charge(ref, c["findings"][key]["detail"])
+        if self.withdrawn:
+            c["feedback_pending"] = [key for key in c["feedback_pending"] if key in c["findings"]]
 
     def add(self, ref, note, *, root=None, parent=None, path="", line=None, side="new"):
         if self.recovered(ref, note, root):
@@ -149,17 +174,21 @@ class Inbox:
         self._charge(ref, detail)
         key = self.queued.pop(ref, None)
         if key is None:
-            key = f"F{len(c['findings']) + 1}"
+            key = f"F{next(self.numbers)}"
             c.setdefault("sources", {})[key] = ref
             c.setdefault("feedback_pending", []).append(key)
         else:
             del self.unchanged[key]
-        c["findings"][key] = {
+        item = {
             "id": key, "status": "new", "sha": c["head"],
             "criterion": f"核实外部审查意见 {ref}", "detail": detail,
             "file": self.clean(path)[:300] or "请求讨论",
             "line": line if type(line) is int and line > 0 else 1, "side": side,
         }
+        # Re-reading a pending thread may yield exactly the same context.
+        if c["findings"].get(key) == item and c["threads"].get(key) == root:
+            return
+        c["findings"][key] = item
         if root is not None:
             c["threads"][key] = root
         self.added = True

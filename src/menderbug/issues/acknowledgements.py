@@ -11,19 +11,19 @@ _EMPHASIS = re.compile(
     r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)(.{1,256}?)(?<!\s)\1(?!\w)", re.ASCII | re.DOTALL
 )
 _SHORTCODE = re.compile(r"(?<!\w):(?:[+-]1|[a-z][a-z0-9_+-]{0,63}):(?!\w)", re.ASCII)
-_EMOJI = re.compile(r"[\U0001F1E6-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793➡\u2B50\uFE0F\u200D]+")
+_EMOJI = re.compile(r"[\U0001F170-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793➡\u2B50\uFE0F\u200D]+")
 _VOTE = re.compile(r"(?<!\S)[+-]1(?!\S)")
 _SEPARATORS = str.maketrans({c: " " for c in ".,:;!?…–—，。！？、：；"})
 # Normalize directional shortcodes before checking adjacent operands. Colons
 # belonging to other shortcodes are decoration, not punctuation operands.
 _ARROW = re.compile(r":(?:arrows?_\w+|(?:left|right|up|down|heavy|twisted)\w*_arrows?):")
-_REPLACEMENT = re.compile(r"[.,:;!?]\s*[➡🔀🔁🔂🔃🔄🔙🔚🔛🔜🔝]\ufe0f?\s*[.,:;!?]")
+_REPLACEMENT = re.compile(r"[.,:;!?*+#-]\s*[➡🔀🔁🔂🔃🔄🔙🔚🔛🔜🔝]\ufe0f?\s*[.,:;!?*+#-]")
 _HAN_GAP = re.compile(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])")
 
 _ENGLISH = re.compile(
     r"(?:lgtm|looks good(?: to me)?|approved?|ok(?:ay)?|"
     r"thanks?(?: you)?(?: (?:very|so) much| a (?:lot|bunch|ton))?"
-    r"(?: for (?:(?:the |your )?(?:fix(?:es)?|updates?|changes?|help|work)|fixing (?:this|it)))?|"
+    r"(?: for (?:(?:the |your )?(?:(?:quick )?fix(?:es)?|updates?|changes?|help|work)|fixing (?:this|it)))?|"
     r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed)(?![a-z0-9_])"
 )
 _CHINESE = re.compile(
@@ -57,14 +57,14 @@ def acknowledgement(body):
         return True
     if "`" in body:
         return False
-    text = unicodedata.normalize("NFKC", body).casefold()
-    text = _EMPHASIS.sub(_unwrap, _BLOCK.sub("", text))
-    # Pictographs can decorate a phrase. Keep their presence separately so
-    # they never turn into words, numbers or operands in that phrase.
-    text, shortcodes = _SHORTCODE.subn(lambda m: "➡" if _ARROW.fullmatch(m[0]) else " ", text)
+    # Keep pictographs such as 🆒 intact when folding compatibility forms.
+    text = re.sub(r"[^\U0001F170-\U0001FAFF]+", lambda m: unicodedata.normalize("NFKC", m[0]), body).casefold()
+    # Check both operands before a leading wildcard can become a list marker.
+    text = _EMPHASIS.sub(_unwrap, text)
+    text = _SHORTCODE.sub(lambda m: "➡" if _ARROW.fullmatch(m[0]) else "🎉", text)
     if _REPLACEMENT.search(text):
         return False
-    text, emoji = _EMOJI.subn(" ", text)
+    text, emoji = _EMOJI.subn(" ", _BLOCK.sub("", text))
     text = text.translate(_SEPARATORS)
     text, votes = _VOTE.subn(" ", text)
     # A single +1 or -1 can be a vote. Two values may be a replacement,
@@ -73,7 +73,7 @@ def acknowledgement(body):
         return False
     text = " ".join(text.split()).replace(" - ", " ")
     if not text:
-        return bool(emoji or shortcodes or votes)
+        return bool(emoji or votes)
     # A decoration is a word boundary in English, but may split a single
     # Chinese word. Join only adjacent Han characters, never code or numbers.
     return _only_phrases(_HAN_GAP.sub("", text))

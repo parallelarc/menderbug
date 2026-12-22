@@ -21,7 +21,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # New findings reset the consecutive stall count, but the total repair limit still applies.
 # Pending replies to reviews, comments and threads keep their original commit.
 # A partial sync holds the merge notice. Queued feedback over 64 KiB per turn pauses for human input.
-# Shorten queued comments before resuming. Only their latest versions count toward the limit.
+# Shorten queued comments or their parent discussions before resuming. Changing a queued comment to a simple acknowledgement withdraws it.
 # issue_repair_rounds = 4  # Set to 0 for manual fixes and independent review on resume.
 # issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }

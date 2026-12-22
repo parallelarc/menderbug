@@ -237,6 +237,10 @@ class Turn:
         rebuilding = (c["phase"], phase) in (("repair", "pushing"), ("pushing", "repair"))
         if not rebuilding:
             c["failures"] = 0
+        if phase == "repair" and c["phase"] in ("ready", "sync"):
+            c["held_pass"] = True
+        else:
+            c.pop("held_pass", None)
         c.pop("notice_head", None)
         c.update(phase=phase, sequence=c["sequence"] + 1, outbox=list(notes))
         c.pop("retry_after", None)
@@ -257,6 +261,7 @@ class Turn:
     def discover(self):
         c = self.c
         before = c.get("feedback")
+        queued = c.get("feedback_pending")
         try:
             added = feedback.sync(self.project, self.number, c)
         except feedback.FeedbackTooLarge as error:
@@ -275,6 +280,12 @@ class Turn:
             body = "审查意见尚未同步完整，旧版通过结论已失效。请暂缓合并，等待重新核实。"
             self.transition("sync", [("request", body), ("issue", body)])
             return True
+        if c["phase"] == "repair" and queued and not c.get("feedback_pending"):
+            # The author withdrew the last queued concern. Only an unchanged
+            # prior pass may be restored without independent review.
+            if c.get("held_pass") or c.get("after_repair") or not _open(c["findings"]):
+                self.transition("sync" if c.get("held_pass") else "review")
+                return True
         if (c["phase"] == "review" and c.get("feedback_pending")
                 and self.project.policy.issue_repair_rounds == 0
                 and c["history"] and c["history"][-1]["role"] == "maintainer"):
@@ -313,7 +324,7 @@ class Turn:
             source = c.get("sources", {}).get(target)
             if source:
                 message = f"回应 {source}\n\n{message}"
-            if c.get("watermark", 0) is None:
+            if target == "issue" and c.get("watermark", 0) is None:
                 c["watermark"] = max((int(n["id"]) for n in p.issue_comments(self.iid)), default=0)
                 self.save()
             marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{batch['sequence']}:{target} -->"
@@ -711,13 +722,20 @@ def advance(project, iid, record, *, reviewing=False):
             turn.save()
             return
         if c["phase"] in (*TERMINAL, "paused", "assignment_failed"):
-            if c.get("watermark", 0) is None and c.get("outbox"):
+            failed = c["outbox"][0] if c.get("outbox") else None
+            _defer_replies(c)
+            if failed and failed[0] == "issue" and c.get("watermark", 0) is None:
                 # An unreadable comment stream must not permanently remove
-                # the only way to resume. Retry the notice at low frequency.
-                c["retry_after"] = time.time() + 3600
-            else:
-                _defer_replies(c)
-                c["outbox"] = []
+                # the only way to resume. Deliver the request hold first.
+                if len(c["outbox"]) > 1:
+                    c["outbox"].append(c["outbox"].pop(0))
+                    c["failures"] = 0
+                else:
+                    c["retry_after"] = time.time() + 3600
+            elif c.get("outbox") and c["outbox"][0] == failed:
+                # Only the first delivery exhausted its retry budget.
+                c["outbox"].pop(0)
+                c["failures"] = 0
             turn.save()
             return
         message = (

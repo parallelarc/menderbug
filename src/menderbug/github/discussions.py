@@ -191,7 +191,7 @@ def changes(project, iid, inbox):
         if not inbox.baseline and ref not in inbox.versions and visible(row):
             inbox.observed = True  # Inline backfill may be the only copy of a hidden draft.
             newly_submitted.add(ident)
-        if inbox.take(ref, row, state) and state != "DISMISSED":
+        if inbox.take(ref, row, state):
             inbox.add(ref, row)
 
     def lookup(ident):
@@ -204,6 +204,14 @@ def changes(project, iid, inbox):
         if page is not None:
             cursor["review_page"] = page
         review(row)
+
+    # A failed batch rolls back the rotating page too. A queued review on
+    # another page must still be editable before we charge its original size.
+    for ref in list(inbox.queued):
+        if ref.startswith("review-"):
+            ident = number(int(ref.removeprefix("review-")))
+            if ident not in submitted and ident not in pending:
+                lookup(ident)
 
     def comments(kind, path):
         last = cursor.get(kind)
@@ -238,11 +246,13 @@ def changes(project, iid, inbox):
             return
         take = inbox.take(ref, note)
         seen[ref] = inbox.versions[ref] if visible(note) else None
-        if not take:
-            return
         parent = note.get("in_reply_to_id")
+        if not take and not (parent and ref in inbox.queued and visible(note)):
+            return
         root = number(parent or note["id"])
         original = project.api(f"/pulls/comments/{root}") if parent else None
+        if parent and number(original["id"]) != root:
+            raise ValueError("inline parent mismatch")
         location = original or note
         inbox.add(
             ref, note, root=root, parent=original, path=location.get("path"),
@@ -281,5 +291,16 @@ def changes(project, iid, inbox):
     for ident in sorted(newly_submitted):
         path = f"/pulls/{iid}/reviews/{ident}/comments"
         for note in comment_rows(lambda: project.pages(path), 100):
+            inline(note)
+    # An edit to the root need not advance the timestamp of a pending reply.
+    for ref, key in list(inbox.queued.items()):
+        if not ref.startswith("inline-") or ref in seen:
+            continue
+        root = inbox.cycle["threads"][key]
+        ident = number(int(ref.removeprefix("inline-")))
+        if root != ident:
+            note = project.api(f"/pulls/comments/{ident}")
+            if number(note["id"]) != ident or note.get("in_reply_to_id") != root:
+                raise ValueError("inline reply mismatch")
             inline(note)
     cursor["pending_reviews"] = sorted(pending)
