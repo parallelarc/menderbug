@@ -10,10 +10,13 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 from menderbug.codex_rpc import (
     PROFILE_ID,
     CodexAppClient,
+    CodexRpcError,
+    CodexThreadBusyError,
     build_permission_config,
     default_denied_paths,
     sanitize_subprocess_env,
@@ -112,6 +115,53 @@ MOCK_SERVER_CODE = textwrap.dedent(
 
 
 class CodexRpcTests(unittest.TestCase):
+    def test_resume_only_replaces_missing_threads(self) -> None:
+        client = CodexAppClient()
+
+        def resume() -> str:
+            return client.ensure_thread("saved", title="test", cwd=Path.cwd(), instructions="test")
+
+        for message in ("No Rollout Found for saved", "Rollout not found", "Thread saved NOT FOUND", "Not Found"):
+            with self.subTest(message=message), patch.object(
+                client, "call", side_effect=[CodexRpcError(message), {"thread": {"id": "fresh"}}, {}]
+            ) as rpc:
+                self.assertEqual(resume(), "fresh")
+                self.assertEqual(
+                    [call.args[0] for call in rpc.call_args_list],
+                    ["thread/resume", "thread/start", "thread/name/set"],
+                )
+
+        busy = CodexRpcError("codex thread/resume error: thread saved already has an active writer")
+        with patch.object(client, "call", side_effect=busy) as rpc:
+            with self.assertRaises(CodexThreadBusyError) as raised:
+                resume()
+            self.assertEqual(raised.exception.thread_id, "saved")
+            self.assertEqual(rpc.call_count, 1)
+
+        for message in (
+            "Timed out",
+            "connection closed",
+            "codex thread/resume error: Method not found",
+            "Codex CLI binary 'codex' not found on PATH",
+        ):
+            error = CodexRpcError(message)
+            with self.subTest(message=message), patch.object(client, "call", side_effect=error) as rpc:
+                with self.assertRaises(CodexRpcError) as raised:
+                    resume()
+                self.assertIs(raised.exception, error)
+                self.assertEqual(rpc.call_count, 1)
+
+    def test_unsubscribe_is_best_effort(self) -> None:
+        client = CodexAppClient()
+        with patch.object(client, "call") as rpc:
+            client.unsubscribe_thread(None)
+            rpc.assert_not_called()
+            client.unsubscribe_thread("saved")
+            rpc.assert_called_once_with("thread/unsubscribe", {"threadId": "saved"}, timeout=10.0)
+            for message in ("not loaded", "not subscribed", "connection closed"):
+                rpc.side_effect = CodexRpcError(message)
+                client.unsubscribe_thread("saved")
+
     def test_jsonrpc_lifecycle_approvals_and_interrupt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)

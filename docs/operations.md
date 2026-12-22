@@ -20,6 +20,20 @@ Menderbug 通过本机 `codex app-server` 创建持久化的原生 Codex 线程�
 
 打开桌面端 `Codex.app`（或运行 `codex agents` / `codex resume`），即可在侧边栏实时查看每个 Agent 的流式推理、调用的本机 Skills、运行的测试命令以及代码差异。当关联的 PR/MR 合并或关闭后，Menderbug 会自动调用 `thread/archive` 将对应会话归档并清理临时工作区目录。
 
+## 会话等待写锁
+
+如果你在 `Codex.app` 中继续对话，桌面端可能持有该会话的写锁。结束桌面端对该会话的使用并释放写锁后，守护进程会在下一次轮询时自动恢复原会话。轮询间隔由 `poll_seconds` 控制，默认 20 秒，无需重新指派或发评论。
+
+可在 `state/tasks/<provider>-<id>.json` 的 `issues["<Issue 编号>"]` 或 `reviews["<独立 PR/MR 编号>"]` 中查看等待情况。
+
+| 字段 | 含义 |
+| :--- | :--- |
+| `busy_thread_id` | 当前被占用的开发或审查会话 ID |
+| `busy_since` | 首次检测到该会话被占用的时间（UTC，ISO 8601），连续等待期间保持不变 |
+| `busy_count` | 连续检测到同一会话被占用的轮询次数，从 1 开始 |
+
+等待期间，写锁冲突不会增加 `errors`、更新 `failed_signature` 或触发异常挂起评论。守护进程在进入下一回合前或任务归档清理时删除这三个字段。
+
 ## 本地数据目录结构
 
 默认位于项目根目录下的 `state/` 与 `logs/`（可通过 `.env` 中的 `MENDERBUG_DATA` 与 `MENDERBUG_LOGS` 调整）：

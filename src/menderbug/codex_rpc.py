@@ -118,6 +118,14 @@ class CodexRpcError(RuntimeError):
     """Raised when codex app-server fails or returns a JSON-RPC error."""
 
 
+class CodexThreadBusyError(CodexRpcError):
+    """Another writer holds the persistent thread. Retry with the same ID."""
+
+    def __init__(self, thread_id: str):
+        self.thread_id = thread_id
+        super().__init__(f"thread {thread_id} already has an active writer")
+
+
 @dataclass(frozen=True)
 class TurnOutcome:
     thread_id: str
@@ -360,7 +368,19 @@ class CodexAppClient:
                 )
                 return thread_id
             except CodexRpcError as exc:
-                log.warning("Resuming thread %s failed (%s); creating fresh thread", thread_id, exc)
+                detail = str(exc).lower().removeprefix("codex thread/resume error: ").strip()
+                if "already has an active writer" in detail:
+                    raise CodexThreadBusyError(thread_id) from exc
+                # A missing RPC method or CLI binary does not imply a missing thread.
+                if not (
+                    "no rollout found" in detail
+                    or detail.startswith("not found")
+                    or "rollout not found" in detail
+                    or "thread not found" in detail
+                    or f"thread {thread_id.lower()} not found" in detail
+                ):
+                    raise
+                log.warning("Thread %s missing (%s); creating fresh thread", thread_id, exc)
 
         started = self.call(
             "thread/start",
@@ -480,6 +500,15 @@ class CodexAppClient:
             with self._state_lock:
                 if self._turn_events.get(thread_id) is turn_q:
                     self._turn_events.pop(thread_id, None)
+
+    def unsubscribe_thread(self, thread_id: str | None) -> None:
+        """Release this client's subscription without archiving the thread."""
+        if not thread_id:
+            return
+        try:
+            self.call("thread/unsubscribe", {"threadId": thread_id}, timeout=10.0)
+        except CodexRpcError as exc:
+            log.debug("Unsubscribing from thread %s skipped: %s", thread_id, exc)
 
     def archive_thread(self, thread_id: str | None) -> None:
         if not thread_id:
