@@ -1,5 +1,6 @@
 # Minimal GitLab project configuration for Menderbug.
 # Only MRs and Issues explicitly assigned (Assign) to the bot account trigger work.
+# Reserve menderbug/issue-<number> for automatic cleanup. New MRs request source branch removal on merge.
 [[projects]]
 provider = "gitlab"
 path = "example-group/example-project"

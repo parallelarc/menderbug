@@ -9,6 +9,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -248,6 +249,25 @@ class BaseProvider:
     ) -> ChangeRequest:
         raise NotImplementedError
 
+    def delete_branch(self, branch: str) -> None:
+        """Best-effort cleanup restricted to the exact ref format generated for Issues."""
+        if not re.fullmatch(r"menderbug/issue-[0-9]+", branch):
+            return
+        try:
+            if branch == self.default_branch:
+                return
+            self._delete_branch(branch)
+        except Exception as exc:
+            # Never log the response body, URL or exception text, which may contain credentials.
+            status = exc.status if isinstance(exc, ProviderError) else 0
+            if status == 404:
+                return
+            reason = f"HTTP {status}" if status else type(exc).__name__
+            log.warning("%s failed to delete branch %s (%s)", self.config.key, branch, reason)
+
+    def _delete_branch(self, branch: str) -> None:
+        raise NotImplementedError
+
     def react_issue(self, iid: int, emoji: str) -> None:
         raise NotImplementedError
 
@@ -447,6 +467,15 @@ class GitHubProvider(BaseProvider):
             if not pr.same_repo:
                 raise ProviderError(f"GitHub PR #{pr.number} is not a same-repository pull request")
         return pr
+
+    def _delete_branch(self, branch: str) -> None:
+        ref = urllib.parse.quote(branch, safe="/")
+        try:
+            self._request_json("DELETE", f"{self.base_api}/repos/{self.config.path}/git/refs/heads/{ref}")
+        except ProviderError as exc:
+            if exc.status == 422 and "reference does not exist" in str(exc).casefold():
+                return
+            raise
 
     def react_issue(self, iid: int, emoji: str) -> None:
         try:
@@ -681,6 +710,7 @@ class GitLabProvider(BaseProvider):
             "source_branch": branch,
             "target_branch": base,
             "target_project_id": self.config.project_id,
+            "remove_source_branch": True,
             "title": title,
             "description": body,
         }
@@ -695,6 +725,10 @@ class GitLabProvider(BaseProvider):
         if not mr.same_repo:
             raise ProviderError(f"Created GitLab MR !{mr.number} is not a same-repository merge request")
         return mr
+
+    def _delete_branch(self, branch: str) -> None:
+        ref = urllib.parse.quote(branch, safe="")
+        self._request_json("DELETE", f"{self.base_api}/projects/{self.config.project_id}/repository/branches/{ref}")
 
     def _award(self, kind: str, iid: int, emoji: str) -> None:
         try:

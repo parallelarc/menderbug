@@ -63,6 +63,9 @@ class InMemoryProvider(BaseProvider):
     def _branch_sha(self, branch: str) -> str:
         return run_git(["rev-parse", f"refs/heads/{branch}"], cwd=self.remote_git_dir).strip()
 
+    def _delete_branch(self, branch: str) -> None:
+        run_git(["update-ref", "-d", f"refs/heads/{branch}"], cwd=self.remote_git_dir)
+
     def assigned_issues(self) -> list[Issue]:
         return [
             i for i in self.issues.values() if i.state == "open" and self.is_assigned_to_bot(i.assignees) and not i.confidential
@@ -420,13 +423,60 @@ class WorkflowIntegrationTests(unittest.TestCase):
 
         # Human merges PR #30 -> threads archived in Codex.app and workspaces cleaned up!
         pr30 = self.provider.get_request(30)
+        self.assertEqual(self.provider._branch_sha("menderbug/issue-28"), pr30.head_sha)
         self.provider.requests[30] = ChangeRequest(**{**pr30.__dict__, "state": "merged", "merged": True})
         self.coord.poll_once(sync=True)
+        self.assertEqual(run_git(["branch", "--list", "menderbug/issue-28"], cwd=self.remote), "")
         self.assertEqual(len(self.codex.archived), 2)
         self.assertFalse((self.paths.worktrees_dir / "github-42-issue-28-dev").exists())
         self.assertFalse((self.paths.worktrees_dir / "github-42-pr-30-review").exists())
         self._drain_notifications()
         self.assertEqual(len(self.messages), 1)
+
+    def test_closed_request_or_issue_removes_only_its_own_branch_once(self) -> None:
+        for iid in (36, 37):
+            run_git(["branch", f"menderbug/issue-{iid}", "main"], cwd=self.remote)
+            state = "open" if iid == 36 else "closed"
+            self.provider.issues[iid] = Issue(iid, "Task", "", state, "", self.owner, (self.owner,))
+            self.coord._update_task("issues", str(iid), lambda rec: rec.update(status="active"))
+        pr = self.provider.find_or_create_request("menderbug/issue-36", "main", "Linked", "")
+        self.coord._update_task("issues", "36", lambda rec: rec.update(pr_number=pr.number))
+        self.provider.requests[pr.number] = replace(pr, state="closed")
+
+        with patch.object(self.provider, "delete_branch", wraps=self.provider.delete_branch) as delete:
+            self.coord.poll_once(sync=True)
+            self.coord.poll_once(sync=True)  # Issue #36 is still open and assigned.
+            self.assertEqual([c.args[0] for c in delete.call_args_list], ["menderbug/issue-36", "menderbug/issue-37"])
+        self.assertEqual(run_git(["branch", "--format=%(refname:short)"], cwd=self.remote).splitlines(), ["main"])
+        for iid in ("36", "37"):
+            self.assertEqual(self.coord._get_task("issues", iid)["status"], "closed")
+
+    def test_branch_delete_failure_preserves_archive_and_persisted_status(self) -> None:
+        self.provider.issues[36] = Issue(36, "Task", "", "closed", "", self.owner, (self.owner,))
+        self.coord._update_task("issues", "36", lambda rec: rec.update(dev_thread_id="dev"))
+        workspace = self.paths.worktrees_dir / f"{self.cfg.key}-issue-36-dev"
+        workspace.mkdir()
+        with patch.object(self.provider, "_delete_branch", side_effect=OSError(self.cfg.token)):
+            with self.assertLogs("menderbug.providers", "WARNING") as logs:
+                self.coord.poll_once(sync=True)
+        self.assertNotIn(self.cfg.token, " ".join(logs.output))
+        self.assertEqual(self.codex.archived, ["dev"])
+        self.assertFalse(workspace.exists())
+        saved = json.loads(self.coord.state_file.read_text())["issues"]["36"]
+        self.assertEqual((saved["status"], saved["next_actor"]), ("closed", "none"))
+
+    def test_standalone_terminal_reviews_never_request_branch_deletion(self) -> None:
+        for state in ("merged", "closed"):
+            branch = f"human/{state}"
+            run_git(["branch", branch, "main"], cwd=self.remote)
+            pr = self.provider.find_or_create_request(branch, "main", "Standalone", "")
+            self.coord._update_task("reviews", str(pr.number), lambda rec: rec.update(status="active"))
+            self.provider.requests[pr.number] = replace(pr, state=state, merged=state == "merged")
+            with patch.object(self.provider, "delete_branch", wraps=self.provider.delete_branch) as delete:
+                self.coord.poll_once(sync=True)
+                delete.assert_not_called()
+            self.assertEqual(self.coord._get_task("reviews", str(pr.number))["status"], state)
+            self.assertEqual(self.provider._branch_sha(branch), pr.head_sha)
 
     def test_dev_veto_hold_with_partial_push_stops_loop_until_human_decides(self) -> None:
         self._enable_feishu()

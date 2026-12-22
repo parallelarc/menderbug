@@ -45,6 +45,54 @@ class ProviderTests(unittest.TestCase):
     def setUp(self) -> None:
         self.gh_etag_hits = 0
 
+    def _branch_providers(self):
+        for name, adapter, path in (
+            ("github", GitHubProvider, "/repos/owner/demo/git/refs/heads/menderbug/issue-36"),
+            ("gitlab", GitLabProvider, "/projects/500/repository/branches/menderbug%2Fissue-36"),
+        ):
+            provider = adapter(ProjectConfig(
+                provider=name, path="owner/demo", project_id=500, token="private-test-value",
+                bot_login="bot", trusted_users=frozenset(), features=frozenset({"issues"}),
+                api_base_url="http://api.test/v1",
+            ))
+            provider._default_branch = "menderbug/issue-1"
+            yield provider, f"http://api.test/v1{path}"
+
+    def test_delete_branch_restricts_target_and_encodes_ref(self) -> None:
+        for provider, url in self._branch_providers():
+            with self.subTest(url=url), patch("urllib.request.urlopen", return_value=_FakeHttpResponse(204, None)) as http:
+                for branch in ("main", "feature/human", provider.default_branch, "menderbug/issue-",
+                               "menderbug/issue-36/../main", "menderbug/issue-36.lock", "menderbug/issue-36\n"):
+                    provider.delete_branch(branch)
+                http.assert_not_called()
+                with self.assertNoLogs("menderbug.providers", "WARNING"):
+                    provider.delete_branch("menderbug/issue-36")
+                http.assert_called_once()
+                request = http.call_args.args[0]
+                self.assertEqual((request.get_method(), request.full_url), ("DELETE", url))
+
+    def test_delete_branch_ignores_absent_refs_and_warns_safely_on_failure(self) -> None:
+        for provider, url in self._branch_providers():
+            for status, message, silent in (
+                (404, "Not found", True),
+                (422, "Reference does not exist", provider.config.provider == "github"),
+                (422, "Protected branch", False),
+                (403, "Forbidden", False),
+                (0, "Offline", False),
+            ):
+                detail = f"{message} {provider.config.token}"
+                error = (urllib.error.HTTPError(url, status, message, {}, io.BytesIO(detail.encode()))
+                         if status else TimeoutError(detail))
+                with self.subTest(url=url, message=message), patch("urllib.request.urlopen", side_effect=error) as http:
+                    if silent:
+                        with self.assertNoLogs("menderbug.providers", "WARNING"):
+                            provider.delete_branch("menderbug/issue-36")
+                    else:
+                        with self.assertLogs("menderbug.providers", "WARNING") as logs:
+                            provider.delete_branch("menderbug/issue-36")
+                        self.assertNotIn(provider.config.token, " ".join(logs.output))
+                    http.assert_called_once()
+
     def _fake_urlopen(self, req: urllib.request.Request, timeout: float = 20.0) -> _FakeHttpResponse:
         parsed = urllib.parse.urlsplit(req.full_url)
         path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
@@ -346,6 +394,7 @@ class ProviderTests(unittest.TestCase):
             mr = GitLabProvider(gl_cfg).find_or_create_request("menderbug/issue-5", "trunk", "fix: #5", "Closes #5")
             self.assertEqual(mr.number, 405)
             self.assertTrue(mr.same_repo)
+            self.assertIs(calls[-1][2]["remove_source_branch"], True)
             # Must NEVER PUT assignee changes onto fork MR !404!
             self.assertFalse(any(m == "PUT" for m, _, _ in calls))
 

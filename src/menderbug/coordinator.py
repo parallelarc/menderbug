@@ -424,6 +424,9 @@ class ProjectCoordinator:
     def _archive_and_cleanup_issue(self, iid: int, terminal_status: str) -> None:
         key = str(iid)
         rec = self._get_task("issues", key)
+        # An assigned Issue may still be open on every poll after its PR closes.
+        if rec.get("status") == terminal_status:
+            return
         self.codex.archive_thread(rec.get("dev_thread_id"))
         self.codex.archive_thread(rec.get("review_thread_id"))
         remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-issue-{iid}-dev", self.paths)
@@ -435,6 +438,7 @@ class ProjectCoordinator:
             r.update(status=terminal_status, next_actor="none")
 
         self._update_task("issues", key, _finish)
+        self.provider.delete_branch(f"menderbug/issue-{iid}")
 
     def _decide_issue_actor(
         self,
