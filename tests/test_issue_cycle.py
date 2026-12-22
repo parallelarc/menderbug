@@ -207,6 +207,8 @@ class IssueCycle(unittest.TestCase):
             path = endpoint.partition("?")[0]
             if path == "/pulls/16/reviews":
                 return self.reviews[(page - 1) * 100:]
+            if path == "/pulls/16/reviews/24/comments":
+                return [row for row in self.inline if row.get("pull_request_review_id") == 24]
             if path == "/16/reviewers":
                 return self.reviews
             if path == "/issues/16/comments":
@@ -430,13 +432,198 @@ class IssueCycle(unittest.TestCase):
             "id": 75, "body": "检查空输入", "pull_request_review_id": 24,
             "updated_at": "2026-05-01T01:02:03Z",
         })
+        self.inline.append({"id": 76, "body": "LGTM", "updated_at": "2026-05-02T01:02:03Z"})
         self.tick(queued=False)
-        self.assertNotIn("inline", self.state()["feedback"])
+        self.assertEqual(self.state()["feedback"]["inline"], "2026-05-02T01:02:03Z")
+        pages = self.p.pages.side_effect
+
+        def incremental(endpoint, **kw):
+            if endpoint.startswith("/pulls/16/comments"):
+                self.assertIn("?since=2026-05-02T01:02:02Z", endpoint)
+                return self.inline[1:]
+            return pages(endpoint, **kw)
+
+        self.p.pages.side_effect = incremental
+        self.tick(queued=False)
         self.reviews[0]["state"] = "COMMENTED"
         self.threads[75] = []
         self.solve.return_value = solve("F1")
         self.assertEqual(self.tick(), "review")
         self.assertIn("开发回复 F1", self.threads[75][0])
+
+    def test_gitlab_thread_version_must_match_notes_before_advancing(self):
+        self.feedback_ready("gitlab")
+        before = self.state()
+        note = {"id": 51, "type": "DiffNote", "body": "旧意见", "updated_at": "2026-05-01T01:02:03Z"}
+        self.inline.append(note)
+        self.discussions.append({"id": "abc", "notes": [dict(note)]})
+        self.threads["abc"] = []
+        for notes, thread in (("旧意见", "新意见"), ("新意见", "旧意见")):
+            note["body"] = notes
+            self.discussions[0]["notes"][0]["body"] = thread
+            self.tick(queued=False)
+            self.assertEqual(self.state(), before)
+        self.discussions[0]["notes"][0]["body"] = "新意见"
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["findings"]["F1"]["detail"], "新意见")
+        self.review.return_value = verdict(finding("边界", "F1", "fixed"), decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.tick(queued=False)
+        self.assertEqual(len(self.state()["findings"]), 1)
+
+    def test_thanks_alone_does_not_wake_but_followup_problem_does(self):
+        self.feedback_ready()
+        for body in ("LGTM, thanks for the fix!", "Thank you for fixing this.", "感谢修复！"):
+            self.post(self.request_notes, body)
+        self.tick(queued=False)
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        self.post(self.request_notes, "LGTM, thanks for the fix! Empty inputs still crash.")
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertIn("still crash", self.state()["findings"]["F1"]["detail"])
+
+    def test_github_late_inline_review_checked_before_issue_notice(self):
+        self.feedback_ready()
+        self.set_head(SECOND)
+        pages, api = self.p.pages.side_effect, self.p.api.side_effect
+
+        def late_inline(endpoint, **kw):
+            latest = self.request_notes[-1]["body"]
+            if (endpoint.startswith("/pulls/16/comments") and not self.inline
+                    and "待人工合并" in latest and SECOND in latest):
+                self.inline.append({"id": 81, "body": "漏掉边界", "pull_request_review_id": 33})
+            return pages(endpoint, **kw)
+
+        def lookup(path, *args):
+            if path == "/pulls/16/reviews/33":
+                return {"id": 33, "state": "COMMENTED"}
+            return api(path, *args)
+
+        self.p.pages.side_effect = late_inline
+        self.p.api.side_effect = lookup
+        self.assertEqual(self.tick(), "repair")
+        self.assertEqual(self.state()["threads"]["F1"], 81)
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+        self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in self.issue_notes))
+
+    def test_github_unconfirmed_inline_review_holds_both_notices(self):
+        self.feedback_ready()
+        self.set_head(SECOND)
+        api = self.p.api.side_effect
+
+        def unknown(path, *args):
+            if path == "/pulls/16/reviews/33":
+                return {"id": 33, "state": "UNKNOWN"}
+            return api(path, *args)
+
+        def late_review(*args, **kw):
+            self.inline.append({"id": 81, "body": "漏掉边界", "pull_request_review_id": 33})
+            return verdict(decision="approve")
+
+        self.review.side_effect = late_review
+        self.p.api.side_effect = unknown
+        self.tick()
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+        self.assertNotIn("inline-81", self.state()["feedback"]["versions"])
+        self.reviews.append({"id": 33, "state": "COMMENTED"})
+        self.threads[81] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertIn("开发回复 F1", self.threads[81][0])
+
+    def test_lost_reply_survives_head_change_and_shared_account_feedback(self):
+        self.feedback_ready()
+        self.post(self.request_notes, "边界问题")
+        self.solve.return_value = solve("F1")
+        post = self.p.post_request_comment.side_effect
+
+        def lost(iid, body, **kwargs):
+            result = post(iid, body, **kwargs)
+            if "开发回复" in body:
+                raise Failure("response_lost")
+            return result
+
+        self.p.post_request_comment.side_effect = lost
+        self.assertEqual(self.tick(), "review")
+        reply = self.request_notes[-1]
+        self.assertIn("开发回复 F1", reply["body"])
+        self.p.post_request_comment.side_effect = post
+        self.set_head(THIRD)
+        self.review.return_value = verdict(finding("边界", "F1", "fixed"), decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.solve.call_count, 2)
+        versions = self.state()["feedback"]["versions"]
+        self.assertEqual(versions[f"comment-{reply['id']}"], feedback.version(reply["body"]))
+        self.assertEqual(sum("开发回复 F1" in n["body"] for n in self.request_notes), 1)
+        self.post(self.request_notes, "仍需测试负数")
+        self.solve.return_value = solve("F2", decision="dispute")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["findings"]["F2"]["detail"], "仍需测试负数")
+
+    def test_feedback_before_next_repair_changes_the_stalled_set(self):
+        self.feedback_ready(issue_repair_rounds=4)
+        self.candidate.side_effect = [
+            nullcontext((Mock(), sha, ["app.py"])) for sha in (SECOND, THIRD, "e" * 40)
+        ]
+        self.post(self.request_notes, "检查边界")
+        self.solve.return_value = solve("F1")
+        first = finding("边界", "F1", "unchanged")
+        self.review.return_value = verdict(first)
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.tick(), "repair")
+        self.assertTrue(self.state()["stalled"])
+        self.post(self.request_notes, "还有空输入")
+        self.solve.return_value = solve("F1", "F2")
+        self.review.return_value = verdict(first, finding("空输入", "F2", "unchanged"))
+        for phase in ("review", "repair", "review", "paused"):
+            self.assertEqual(self.tick(), phase)
+        self.assertEqual(self.state()["round"], 3)
+        self.assertIn("连续两次", self.issue_notes[-1]["body"])
+
+    def test_partial_batches_are_not_a_stall_of_the_combined_set(self):
+        self.feedback_ready()
+        first = finding("边界", "F1", "unchanged")
+        second = finding("负数", "F2", "unchanged")
+        self.post(self.request_notes, "检查边界")
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.post(self.request_notes, "还要检查负数")
+        self.solve.return_value = solve("F2")
+        self.assertEqual(self.tick(), "review")
+        self.review.return_value = verdict(first, second)
+        self.assertEqual(self.tick(), "repair")
+        self.assertFalse(self.state()["stalled"])
+        self.assertEqual(self.state()["round"], 2)
+
+    def test_lost_gitlab_thread_post_recovers_root_after_head_change(self):
+        self.feedback_ready("gitlab")
+        self.set_head(SECOND)
+        self.review.return_value = verdict(finding("边界"))
+
+        def lost(number, bot_id, body, guard, **kwargs):
+            guard()
+            note = {"id": 91, "type": "DiscussionNote", "body": body, "author": BOT}
+            self.inline.append(note)
+            self.discussions.append({"id": "thread91", "notes": [note]})
+            self.threads["thread91"] = [body]
+            raise Failure("response_lost")
+
+        self.p.discuss.side_effect = lost
+        self.assertEqual(self.tick(), "repair")
+        self.assertTrue(self.state()["feedback"]["posting"])
+        self.p.discuss.side_effect = self.discuss
+        self.set_head(THIRD)
+        self.review.return_value = verdict(finding("边界", "F1", "fixed"), decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.state()["threads"], {"F1": "thread91"})
+        self.assertFalse(self.state()["feedback"]["posting"])
+        self.assertEqual(len(self.threads["thread91"]), 2)
+        self.assertIn("已核实解决", self.threads["thread91"][-1])
+        self.assertEqual(self.solve.call_count, 1)
+        self.tick(queued=False)
 
     def test_feedback_during_development_is_a_separate_batch(self):
         self.feedback_ready()
@@ -897,6 +1084,62 @@ class IssueCycle(unittest.TestCase):
 
 
 class CycleInterfaces(unittest.TestCase):
+    def test_deletion_between_comment_pages_does_not_skip_the_next_row(self):
+        for provider, endpoint, size in (
+            ("github", "/issues/16/comments", 100),
+            ("github", "/pulls/16/comments", 100),
+            ("gitlab", "/16/notes", 10),
+        ):
+            with self.subTest(endpoint=endpoint):
+                github = provider == "github"
+                p = Mock(policy=Policy("team/repo", 7, provider=provider), _use_read_cache=False)
+                cls = GitHubProject if github else gitlab.GitLabProject
+                p.pages = cls.pages.__get__(p)
+                state = {"feedback": {"notes": "2026-05-01T00:00:00Z"}, "head": FIRST,
+                         "findings": {}, "threads": {}}
+                minutes = [0] * size + [1, 5] if github else range(size + 2, 0, -1)
+                rows = [
+                    {"id": n, "body": "LGTM", "updated_at": f"2026-05-01T01:{minute:02d}:00Z"}
+                    for n, minute in enumerate(minutes, 1)
+                ]
+                rows[size]["body"] = "不能跳过"
+
+                def api(path, **kwargs):
+                    if not path.startswith(endpoint):
+                        return []
+                    page = int(path.rsplit("=", 1)[1])
+                    if page == 2 and len(rows) == size + 2:
+                        rows.pop(0)
+                    visible = rows
+                    if "?since=" in path:
+                        since = path.split("?since=")[1].split("&")[0]
+                        visible = [row for row in rows if row["updated_at"] > since]
+                    return visible[(page - 1) * size:page * size]
+
+                (p.api if github else p.get).side_effect = api
+                self.assertTrue(feedback.sync(p, 16, state))
+                self.assertEqual(state["findings"]["F1"]["detail"], "不能跳过")
+                self.assertFalse(feedback.sync(p, 16, state))
+                self.assertEqual(len(state["findings"]), 1)
+
+    def test_repeated_page_shifts_keep_the_previous_feedback_snapshot(self):
+        p = Mock(policy=Policy("team/repo", 7))
+        before = {"feedback": {"notes": "2026-05-01T00:00:00Z"}, "head": FIRST,
+                  "findings": {}, "threads": {}}
+        state = json.loads(json.dumps(before))
+        rows = [{"id": n, "body": "检查边界", "updated_at": "2026-05-01T01:00:00Z"} for n in range(1, 14)]
+
+        def pages(endpoint, **kw):
+            if not endpoint.startswith("/16/notes"):
+                return []
+            rows.pop(0)
+            return rows[:]
+
+        p.pages.side_effect = pages
+        with self.assertRaises(feedback.PageShift):
+            feedback.sync(p, 16, state)
+        self.assertEqual(state, before)
+
     def test_github_comment_edit_during_pagination_is_read_next_scan(self):
         for endpoint in ("/issues/16/comments", "/pulls/16/comments"):
             with self.subTest(endpoint=endpoint):

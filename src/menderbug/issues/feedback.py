@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+from itertools import islice
 import re
 
 from menderbug.review.discussions import Evidence, visible
@@ -10,8 +11,10 @@ from menderbug.review.discussions import Evidence, visible
 # Ignore acknowledgements only when they account for the entire comment.
 REACTION = re.compile(
     r"(?:[+-]1|:thumbsup:|:tada:|:heart:|:rocket:|:white_check_mark:|"
-    r"lgtm|looks good(?: to me)?|approved?|thanks?(?: you)?|ok(?:ay)?|"
-    r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed|收到|已阅|同意|赞同?|谢谢|感谢|辛苦了|"
+    r"lgtm|looks good(?: to me)?|approved?|ok(?:ay)?|"
+    r"thanks?(?: you)?(?: for (?:the (?:fix|update|changes?)|fixing (?:this|it)))?|"
+    r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed|收到|已阅|同意|赞同?|"
+    r"(?:谢谢|感谢)(?:修复|修改|更新)?|辛苦了|"
     r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|[\W_])*+", re.I,
 )
 
@@ -20,10 +23,39 @@ def version(body, state=""):
     return hashlib.sha256((state + "\0" + body.strip()).encode()).hexdigest()
 
 
+def posting(cycle, kind, target, body):
+    if "feedback" in cycle:
+        cycle["feedback"].setdefault("posting", {})[version(body)] = [kind, target]
+
+
 def published(cycle, ref, body):
     # Only called after platform read-back, including recovery of a lost POST.
     if "feedback" in cycle:
-        cycle["feedback"].setdefault("versions", {})[ref] = version(body)
+        cursor = cycle["feedback"]
+        digest = version(body)
+        cursor.setdefault("versions", {})[ref] = digest
+        cursor.get("posting", {}).pop(digest, None)
+
+
+class PageShift(ValueError):
+    """A deletion or reorder changed the offsets of later pages."""
+
+
+def comment_rows(read, size, cutoff=""):
+    """Recheck crossed page boundaries before committing an offset-based scan."""
+    ids = []
+    for row in read():
+        stamp = row.get("updated_at") or row.get("created_at")
+        if cutoff and stamp and stamp < cutoff:
+            break
+        ids.append(row["id"])
+        yield row
+    crossed = len(ids) // size * size
+    if crossed:
+        # Check even when the next page was empty: its only row may have
+        # shifted onto the preceding page. Never re-read beyond the delta.
+        if [row["id"] for row in islice(read(), crossed)] != ids[:crossed]:
+            raise PageShift("comment page shifted")
 
 
 class Inbox:
@@ -48,7 +80,25 @@ class Inbox:
             return False
         return state == "CHANGES_REQUESTED" or not REACTION.fullmatch(body.strip())
 
+    def recovered(self, ref, note, root=None):
+        """Match a lost POST even after a later revision replaced the outbox."""
+        posting = self.cursor.get("posting", {})
+        digest = self.versions[ref]
+        if digest not in posting:
+            return False
+        kind, target = posting[digest]
+        if not ref.startswith(kind + "-") or self.project.policy.author_id(note) != self.cycle["bot_id"]:
+            return False
+        if root is not None:
+            if self.cycle["threads"].get(target, root) != root:
+                return False
+            self.cycle["threads"][target] = root
+        del posting[digest]
+        return True
+
     def add(self, ref, note, *, root=None, parent=None, path="", line=None, side="new"):
+        if self.recovered(ref, note, root):
+            return
         c = self.cycle
         if self.clean is None:
             self.clean = Evidence(self.project).clean
@@ -77,9 +127,15 @@ def sync(project, number, cycle):
         from menderbug.gitlab.discussions import changes
 
     # Stage only the fields Inbox uses. History and requirements can be large.
-    fields = ("head", "feedback", "findings", "sources", "threads", "feedback_pending")
-    staged = {key: deepcopy(cycle[key]) for key in fields if key in cycle}
-    inbox = Inbox(project, staged)
-    changes(project, int(number), inbox)
+    fields = ("head", "bot_id", "feedback", "findings", "sources", "threads", "feedback_pending")
+    for attempt in range(2):
+        staged = {key: deepcopy(cycle[key]) for key in fields if key in cycle}
+        inbox = Inbox(project, staged)
+        try:
+            changes(project, int(number), inbox)
+            break
+        except PageShift:
+            if attempt:
+                raise
     cycle.update(staged)
     return inbox.added

@@ -17,6 +17,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # With "issues", configure checks.toml for independent review before human merge.
 # Issue and review sessions resume separately. See docs/operations.md for retention.
 # Feedback on a bot-created PR, including edits to older reviews, can resume the assigned Issue without a push.
+# Draft reviews wait for submission. Common acknowledgements alone leave the session idle.
 # issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
 # issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # webhook = true        # Immediate wake via signed /github webhook (127.0.0.1:8765)

@@ -1,5 +1,6 @@
 """Read public MR and issue discussions, preserving GitLab's thread roots."""
 
+from menderbug.issues.feedback import comment_rows
 from menderbug.review.discussions import number, visible
 
 
@@ -125,11 +126,14 @@ def changes(project, iid, inbox):
             del inbox.versions[ref]
 
     last = cursor.get("notes", "")
+    size = 10 if last else 100
+
+    def read_notes():
+        return project.pages(f"/{iid}/notes?order_by=updated_at&sort=desc", per_page=size)
+
     threaded = {}
-    for note in project.pages(f"/{iid}/notes?order_by=updated_at&sort=desc", per_page=10 if last else 100):
+    for note in comment_rows(read_notes, size, last):
         stamp = note.get("updated_at") or note.get("created_at")
-        if stamp and stamp < last:
-            break
         if stamp:
             cursor["notes"] = max(stamp, cursor.get("notes", ""))
         ident = number(note["id"])
@@ -137,7 +141,7 @@ def changes(project, iid, inbox):
         if not inbox.take(ref, note):
             continue
         if note.get("type") in ("DiffNote", "DiscussionNote") or note.get("position"):
-            threaded[ident] = ref
+            threaded[ident] = (ref, note.get("body"))
         else:
             inbox.add(ref, note)
     if not threaded:
@@ -145,8 +149,13 @@ def changes(project, iid, inbox):
     for discussion in project.pages(f"/{iid}/discussions"):
         notes = discussion["notes"]
         for note in notes:
-            ref = threaded.pop(note["id"], None)
-            if not ref or not all(map(visible, (discussion, notes[0], note))):
+            entry = threaded.pop(note["id"], None)
+            if not entry:
+                continue
+            ref, body = entry
+            if note.get("body") != body:
+                raise ValueError("discussion note changed during sync")
+            if not all(map(visible, (discussion, notes[0], note))):
                 continue
             position = notes[0].get("position") or {}
             inbox.add(

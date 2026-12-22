@@ -3,6 +3,8 @@
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 
+from menderbug.issues.feedback import comment_rows
+from menderbug.projects import Failure
 from menderbug.review.discussions import MAX_PAGES, number, visible
 
 THREADS = """
@@ -170,47 +172,66 @@ def changes(project, iid, inbox):
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     cursor = inbox.cursor
     cache = project.cache if project._use_read_cache else None
-    pending = False
-    # Never advance past an unpublished review on the shared account.
-    for page, row in _review_rows(project, iid, cursor, cache):
+    drafts = set(cursor.get("pending_reviews", []))
+    pending = set()
+    submitted = set()
+
+    def review(row):
         ident = number(row["id"])
         state = row.get("state")
         if state == "PENDING":
-            pending = True
-        if page is not None and not pending:
+            pending.add(ident)
+            return
+        if state not in ("CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"):
+            raise ValueError("unconfirmed review state")
+        submitted.add(ident)
+        ref = f"review-{ident}"
+        if inbox.take(ref, row, state) and state != "DISMISSED":
+            inbox.add(ref, row)
+
+    def lookup(ident):
+        row = project.api(f"/pulls/{iid}/reviews/{ident}")
+        if number(row["id"]) != ident:
+            raise ValueError("review mismatch")
+        review(row)
+
+    for page, row in _review_rows(project, iid, cursor, cache):
+        if page is not None:
             cursor["review_page"] = page
-        if state in ("CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"):
-            ref = f"review-{ident}"
-            if inbox.take(ref, row, state) and state != "DISMISSED":
-                inbox.add(ref, row)
+        review(row)
+
+    # Drafts may have left the rotating review pages or been deleted.
+    for ident in sorted(drafts - submitted - pending):
+        try:
+            lookup(ident)
+        except Failure as error:
+            if str(error) != "github_http_404":
+                raise
 
     def comments(kind, path):
         last = cursor.get(kind)
         latest = last or ""
-        incomplete = kind == "inline" and pending
         if last:
             since = datetime.fromisoformat(last) - timedelta(seconds=1)
             path += "?since=" + since.strftime("%Y-%m-%dT%H:%M:%SZ")
-        for note in project.pages(path, cache=cache):
-            review = note.get("pull_request_review_id")
-            if review and f"review-{number(review)}" not in inbox.versions:
-                # A draft may have appeared between reads. Revisit the
-                # overlapped interval after the review is submitted.
-                incomplete = True
-                continue
+        for note in comment_rows(lambda: project.pages(path, cache=cache), 100):
             stamp = note.get("updated_at") or note.get("created_at")
             if stamp:
                 latest = max(latest, stamp)
-            ref = f"{kind}-{number(note['id'])}"
-            if inbox.take(ref, note):
-                yield ref, note
-        if latest and not incomplete:
+            yield note
+        if latest:
             # A later page can be newer than an edit to an already read page.
             cursor[kind] = min(latest, started)
 
-    for ref, note in comments("comment", f"/issues/{iid}/comments"):
-        inbox.add(ref, note)
-    for ref, note in comments("inline", f"/pulls/{iid}/comments"):
+    for note in comments("comment", f"/issues/{iid}/comments"):
+        ref = f"comment-{number(note['id'])}"
+        if inbox.take(ref, note):
+            inbox.add(ref, note)
+
+    def inline(note):
+        ref = f"inline-{number(note['id'])}"
+        if not inbox.take(ref, note):
+            return
         parent = note.get("in_reply_to_id")
         root = number(parent or note["id"])
         original = project.api(f"/pulls/comments/{root}") if parent else None
@@ -220,3 +241,26 @@ def changes(project, iid, inbox):
             line=location.get("line") or location.get("original_line"),
             side="old" if location.get("side") == "LEFT" else "new",
         )
+
+    seen = set()
+    for note in comments("inline", f"/pulls/{iid}/comments"):
+        ident = note.get("pull_request_review_id")
+        if ident is not None:
+            ident = number(ident)
+            if ident not in pending and ident not in submitted and f"review-{ident}" not in inbox.versions:
+                # A review can appear between the review and comment reads.
+                # An unavailable or ambiguous response must stop merge notices.
+                lookup(ident)
+            if ident in pending:
+                continue
+        seen.add(number(note["id"]))
+        inline(note)
+
+    # Submission need not update old draft comment timestamps. Fetch only
+    # the newly submitted review, without holding back the inline cursor.
+    for ident in sorted(drafts & submitted):
+        path = f"/pulls/{iid}/reviews/{ident}/comments"
+        for note in comment_rows(lambda: project.pages(path), 100):
+            if number(note["id"]) not in seen:
+                inline(note)
+    cursor["pending_reviews"] = sorted(pending)

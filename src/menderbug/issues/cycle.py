@@ -240,8 +240,9 @@ class Turn:
             if before != c["feedback"]:
                 self.save()
             return False
+        # Every new finding changes the set that the next repair must address.
+        c["stalled"] = False
         if c["phase"] == "ready":
-            c["stalled"] = False
             body = "收到新的审查意见，旧版通过结论已失效。正在逐项核实，请暂缓合并。"
             self.transition("repair", [("request", body), ("issue", body)])
         elif c["phase"] == "review":
@@ -267,6 +268,13 @@ class Turn:
             )
             self.live()
             github = p.policy.provider == "github"
+
+            def before_post():
+                if target != "issue":
+                    feedback.posting(c, kind, target, body)
+                    self.save()
+                self.live()
+
             if target in ("issue", "request") or (source and target not in c["threads"]):
                 issue = target == "issue"
                 number = self.iid if issue else self.number
@@ -284,19 +292,19 @@ class Turn:
                 if c["phase"] == "ready" and target in ("issue", "request") and self.discover():
                     continue
                 if not found:
-                    self.live()
+                    before_post()
                     ident, _ = post(number, body, bot_id=c["bot_id"])
                     if not issue:
                         feedback.published(c, f"{kind}-{ident}", body)
             else:
                 root = c["threads"].get(target)
+                kind = "inline" if github else "note"
                 result = p.discuss(
-                    self.number, c["bot_id"], body, self.live,
+                    self.number, c["bot_id"], body, before_post,
                     root=root, finding=c["findings"][target],
                     **({} if github else {"with_note_id": True}),
                 )
                 thread, note_id = (result, result) if github else result
-                kind = "inline" if github else "note"
                 feedback.published(c, f"{kind}-{note_id}", body)
                 if root is None:
                     c["threads"][target] = thread
@@ -367,6 +375,12 @@ class Turn:
         findings, updates = acceptance.reconcile(result, changed, c, p.policy.host)
         prior = _open(c["findings"])
         pending = _open(findings)
+        unchanged = bool(prior) and prior.keys() == pending.keys()
+        if unchanged and c.get("after_repair"):
+            # A follow-up batch may have answered only the new findings
+            # while the preceding replies were still awaiting review.
+            latest = c["history"][-1] if c["history"] else {}
+            unchanged = latest.get("responses", {}).keys() == pending.keys()
         notes = []
         for key, item in updates.items():
             label = "已核实解决" if item["status"] == "fixed" else "待处理"
@@ -387,10 +401,9 @@ class Turn:
                 self.pause("独立复核仍有争议，请决定是否接受反例或调整实现。", discussions=notes)
             elif c["round"] >= p.policy.issue_repair_rounds:
                 self.pause("已达修复轮次上限，请决定剩余问题的处理方式。", discussions=notes)
-            elif c.get("after_repair") and prior and prior.keys() == pending.keys() and c.get("stalled"):
+            elif c.get("after_repair") and unchanged and c.get("stalled"):
                 self.pause("连续两次修复未减少相同的待处理项，请确认修改方案。", discussions=notes)
             else:
-                unchanged = prior and prior.keys() == pending.keys()
                 c["stalled"] = bool(unchanged and (c.get("after_repair") or c.get("stalled")))
                 c["after_repair"] = False
                 self.transition("repair", notes)
