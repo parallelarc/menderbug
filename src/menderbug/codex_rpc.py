@@ -1,0 +1,403 @@
+"""Host-native Codex App-Server JSON-RPC client for persistent threads visible in Codex.app."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import threading
+import time
+from typing import Callable
+
+from menderbug import __version__
+
+log = logging.getLogger("menderbug.codex")
+
+
+class CodexRpcError(RuntimeError):
+    """Raised when codex app-server fails or returns a JSON-RPC error."""
+
+
+@dataclass(frozen=True)
+class TurnOutcome:
+    thread_id: str
+    turn_id: str
+    status: str
+    interrupted: bool = False
+    error: str = ""
+
+
+def normalize_host_proxy(proxy: str) -> str:
+    """Translate legacy container `host.docker.internal` proxy URLs to `127.0.0.1` on the host."""
+    cleaned = (proxy or "").strip()
+    if not cleaned:
+        return ""
+    return cleaned.replace("://host.docker.internal:", "://127.0.0.1:").replace(
+        "://host.docker.internal/", "://127.0.0.1/"
+    )
+
+
+class CodexAppClient:
+    """Thread-safe JSON-RPC 2.0 client talking to `codex app-server` over newline-delimited JSON."""
+
+    def __init__(
+        self,
+        *,
+        codex_bin: str = "codex",
+        command: list[str] | None = None,
+        prefer_daemon_proxy: bool = True,
+        https_proxy: str = "",
+    ):
+        self.codex_bin = codex_bin
+        self._explicit_command = list(command) if command is not None else None
+        self._prefer_daemon_proxy = prefer_daemon_proxy
+        self._https_proxy = normalize_host_proxy(https_proxy)
+        self._proc: subprocess.Popen[str] | None = None
+        self._conn_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._next_id = 0
+        self._pending: dict[int, queue.Queue[dict]] = {}
+        self._turn_events: dict[str, queue.Queue[dict]] = {}
+        self._server_info: dict = {}
+
+    def _select_command(self) -> list[str]:
+        if self._explicit_command is not None:
+            return list(self._explicit_command)
+        binary = shutil.which(self.codex_bin)
+        if not binary:
+            raise CodexRpcError(f"Codex CLI binary {self.codex_bin!r} not found on PATH")
+        control_sock = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+        if self._prefer_daemon_proxy and control_sock.exists():
+            return [binary, "app-server", "proxy"]
+        return [binary, "app-server", "--stdio"]
+
+    def _ensure_connected(self) -> None:
+        with self._conn_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            self._close_locked()
+            cmd = self._select_command()
+            import os
+
+            sub_env = dict(os.environ)
+            if self._https_proxy:
+                sub_env.setdefault("HTTPS_PROXY", self._https_proxy)
+                sub_env.setdefault("HTTP_PROXY", self._https_proxy)
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=sub_env,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                raise CodexRpcError(f"Failed to start {' '.join(cmd)}: {exc}") from None
+            self._proc = proc
+            threading.Thread(
+                target=self._reader_loop, args=(proc,), name="codex-rpc-reader", daemon=True
+            ).start()
+            threading.Thread(
+                target=self._stderr_loop, args=(proc,), name="codex-rpc-stderr", daemon=True
+            ).start()
+            info = self._call_unlocked(
+                "initialize",
+                {"clientInfo": {"name": "menderbug", "version": __version__}},
+                timeout=15.0,
+            )
+            self._server_info = info if isinstance(info, dict) else {}
+            self._notify_unlocked("initialized", {})
+
+    def _stderr_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                text = line.strip()
+                if text:
+                    log.debug("codex app-server: %s", text[:300])
+        except (OSError, ValueError):
+            return
+
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    req_id = msg["id"]
+                    with self._state_lock:
+                        waiter = self._pending.get(req_id)
+                    if waiter is not None:
+                        waiter.put(msg)
+                elif "id" in msg and "method" in msg:
+                    self._handle_server_request(msg)
+                elif "method" in msg:
+                    self._handle_notification(msg)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._state_lock:
+                for waiter in self._pending.values():
+                    waiter.put({"error": {"message": "codex app-server connection closed"}})
+                for turn_q in self._turn_events.values():
+                    turn_q.put({"_closed": True})
+
+    def _handle_server_request(self, msg: dict) -> None:
+        """Auto-decline unexpected interactive approval prompts so headless turns never deadlock."""
+        req_id = msg["id"]
+        method = str(msg.get("method") or "")
+        if "Approval" in method or "requestApproval" in method:
+            result: dict = {"decision": "decline"}
+        elif method == "item/tool/requestUserInput":
+            result = {"answers": {}}
+        else:
+            self._send_raw(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unsupported: {method}"}}
+            )
+            return
+        self._send_raw({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _handle_notification(self, msg: dict) -> None:
+        method = msg.get("method")
+        params = msg.get("params")
+        if method == "turn/completed" and isinstance(params, dict):
+            thread_id = str(params.get("threadId") or "")
+            with self._state_lock:
+                turn_q = self._turn_events.get(thread_id)
+            if turn_q is not None:
+                turn_q.put(params)
+
+    def _send_raw(self, payload: dict) -> None:
+        with self._write_lock:
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                raise CodexRpcError("codex app-server is not connected")
+            try:
+                proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except OSError as exc:
+                raise CodexRpcError(f"Failed writing to codex app-server: {exc}") from None
+
+    def _notify_unlocked(self, method: str, params: dict) -> None:
+        self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _call_unlocked(self, method: str, params: dict, *, timeout: float = 30.0) -> dict:
+        with self._state_lock:
+            self._next_id += 1
+            req_id = self._next_id
+            waiter: queue.Queue[dict] = queue.Queue(maxsize=1)
+            self._pending[req_id] = waiter
+        try:
+            self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            try:
+                response = waiter.get(timeout=timeout)
+            except queue.Empty:
+                raise CodexRpcError(f"Timed out waiting for codex {method}") from None
+        finally:
+            with self._state_lock:
+                self._pending.pop(req_id, None)
+        if "error" in response:
+            err = response["error"]
+            detail = err.get("message") if isinstance(err, dict) else str(err)
+            raise CodexRpcError(f"codex {method} error: {detail}")
+        res = response.get("result")
+        return res if isinstance(res, dict) else {}
+
+    def call(self, method: str, params: dict, *, timeout: float = 30.0) -> dict:
+        self._ensure_connected()
+        return self._call_unlocked(method, params, timeout=timeout)
+
+    def preflight(self) -> dict:
+        """Verify local Codex App-Server connectivity without invoking a model."""
+        self._ensure_connected()
+        return dict(self._server_info)
+
+    def ensure_thread(
+        self,
+        thread_id: str | None,
+        *,
+        title: str,
+        cwd: Path,
+        instructions: str,
+    ) -> str:
+        """Resume an existing persistent thread or create and title a new one."""
+        cwd_str = str(cwd.resolve())
+        if thread_id:
+            try:
+                self.call(
+                    "thread/resume",
+                    {
+                        "threadId": thread_id,
+                        "cwd": cwd_str,
+                        "approvalPolicy": "never",
+                        "sandbox": "workspace-write",
+                        "excludeTurns": True,
+                    },
+                    timeout=30.0,
+                )
+                return thread_id
+            except CodexRpcError as exc:
+                log.warning("Resuming thread %s failed (%s); creating fresh thread", thread_id, exc)
+
+        started = self.call(
+            "thread/start",
+            {
+                "cwd": cwd_str,
+                "approvalPolicy": "never",
+                "sandbox": "workspace-write",
+                "developerInstructions": instructions,
+                "ephemeral": False,
+                "serviceName": "Menderbug",
+            },
+            timeout=30.0,
+        )
+        thread_obj = started.get("thread")
+        if not isinstance(thread_obj, dict) or not thread_obj.get("id"):
+            raise CodexRpcError("thread/start did not return a thread.id")
+        new_id = str(thread_obj["id"])
+        try:
+            self.call("thread/name/set", {"threadId": new_id, "name": title}, timeout=10.0)
+        except CodexRpcError as exc:
+            log.debug("Setting thread name failed for %s: %s", new_id, exc)
+        return new_id
+
+    def run_turn(
+        self,
+        thread_id: str,
+        *,
+        cwd: Path,
+        prompt: str,
+        network_access: bool = False,
+        on_tick: Callable[[], None] | None = None,
+        should_interrupt: Callable[[], bool] | None = None,
+        timeout: float = 1800.0,
+    ) -> TurnOutcome:
+        """Start a turn on a persistent thread and service mailbox callbacks until completion."""
+        turn_q: queue.Queue[dict] = queue.Queue()
+        with self._state_lock:
+            self._turn_events[thread_id] = turn_q
+
+        interrupted = False
+        try:
+            started = self.call(
+                "turn/start",
+                {
+                    "threadId": thread_id,
+                    "cwd": str(cwd.resolve()),
+                    "approvalPolicy": "never",
+                    "sandboxPolicy": {
+                        "type": "workspaceWrite",
+                        "networkAccess": bool(network_access),
+                        "writableRoots": [],
+                    },
+                    "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                },
+                timeout=30.0,
+            )
+            turn_obj = started.get("turn") if isinstance(started, dict) else None
+            if not isinstance(turn_obj, dict) or not turn_obj.get("id"):
+                raise CodexRpcError("turn/start did not return turn.id")
+            turn_id = str(turn_obj["id"])
+            initial_status = str(turn_obj.get("status") or "")
+            if initial_status in ("completed", "failed", "interrupted", "cancelled"):
+                if on_tick is not None:
+                    on_tick()
+                return TurnOutcome(thread_id=thread_id, turn_id=turn_id, status=initial_status)
+
+            deadline = time.monotonic() + timeout
+            last_interrupt_check = 0.0
+            while time.monotonic() < deadline:
+                if on_tick is not None:
+                    on_tick()
+                now = time.monotonic()
+                if not interrupted and should_interrupt is not None and now - last_interrupt_check >= 2.0:
+                    last_interrupt_check = now
+                    try:
+                        if should_interrupt():
+                            interrupted = True
+                            self.call("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=10.0)
+                    except Exception as exc:
+                        log.debug("Interrupt check warning on %s: %s", thread_id, exc)
+                try:
+                    event = turn_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if event.get("_closed"):
+                    raise CodexRpcError("codex app-server disconnected during active turn")
+                done_turn = event.get("turn")
+                if isinstance(done_turn, dict) and str(done_turn.get("id") or "") == turn_id:
+                    if on_tick is not None:
+                        on_tick()
+                    status = str(done_turn.get("status") or "completed")
+                    err_obj = done_turn.get("error")
+                    err_msg = ""
+                    if isinstance(err_obj, dict):
+                        err_msg = str(err_obj.get("message") or "")
+                    elif err_obj:
+                        err_msg = str(err_obj)
+                    return TurnOutcome(
+                        thread_id=thread_id,
+                        turn_id=turn_id,
+                        status=status,
+                        interrupted=interrupted,
+                        error=err_msg,
+                    )
+
+            # Timeout reached: request interruption before raising.
+            try:
+                self.call("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=5.0)
+            except CodexRpcError:
+                pass
+            raise CodexRpcError(f"Turn {turn_id} on thread {thread_id} timed out after {timeout}s")
+        finally:
+            with self._state_lock:
+                if self._turn_events.get(thread_id) is turn_q:
+                    self._turn_events.pop(thread_id, None)
+
+    def archive_thread(self, thread_id: str | None) -> None:
+        if not thread_id:
+            return
+        try:
+            self.call("thread/archive", {"threadId": thread_id}, timeout=10.0)
+        except CodexRpcError as exc:
+            log.debug("Archiving thread %s skipped: %s", thread_id, exc)
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+    def close(self) -> None:
+        with self._conn_lock:
+            self._close_locked()

@@ -1,35 +1,17 @@
 # Minimal GitHub repository configuration for Menderbug.
-# Only PRs and Issues explicitly assigned (Assign) to github_bot_login start working.
+# Only PRs and Issues explicitly assigned (Assign) to bot_login trigger work.
 [[projects]]
 provider = "github"
 path = "owner/repo"
 project_id = 67890
-github_bot_login = "menderbug-bot"
-features = ["review"] # Combine any of: "review", "issues", "feishu"
+bot_login = "owner"               # Can be your personal login or a dedicated bot login
+trusted_users = ["owner"]         # Whitelist of human logins allowed in the control thread
+features = ["review", "issues"]   # Combine any of: "review", "issues"
 
 # --- Optional settings (defaults shown) ---
-# auto_assign = false   # Assign new same-repo PRs by github_bot_login to that account.
-# Both modes send selected review threads and linked same-repository Issue discussions to Codex.
-# review_mode = "static" # "static" (default) | "agent" (ONLY for fully trusted repos built/owned by you)
-# publish = false       # false (local report only) | "queue" | [42] | "all"
-# review_mrs = "all"    # "all" | [42, 57]
-# queue_limit = 10      # Waiting jobs per queue. Service-wide limits are four reviews and four Issue jobs.
-# With "issues", configure checks.toml for independent review before human merge.
-# Issue and review sessions resume separately. See docs/operations.md for retention.
-# Feedback on a bot-created PR, including edits to older reviews, can resume the assigned Issue without a push.
-# On submission, sync includes inline comments from previously hidden drafts.
-# Common acknowledgements leave the session idle. Inline suggestions like > → >= trigger follow-up.
-# Pending replies to reviews, comments and threads keep their original commit.
-# A partial sync holds the merge notice. Queued feedback over 64 KiB per turn pauses for human input.
-# Shorten queued comments or their parent discussions before resuming. Changing a queued comment to a simple acknowledgement withdraws it.
-# issue_repair_rounds = 4  # Set to 0 for manual fixes and independent review on resume.
-# A first connection or GET timeout gets one quick retry before the task retry policy applies.
-# issue_retry_limit = 2    # Additional attempts per failed follow-up step
-# webhook = true        # Immediate wake via signed /github webhook (127.0.0.1:8765)
-# fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }
-
-# --- Optional Feishu / Lark interactive cards (credentials in .env suffix GITHUB_67890) ---
-# features = ["review", "issues", "feishu"]
-# feishu_receive_id_type = "chat_id" # chat_id | open_id | user_id | union_id | email
-# feishu_review_mode = "issues"      # "issues" (default) | "all"
-# feishu_host = "open.feishu.cn"     # or "open.larksuite.com"
+# auto_assign = true              # Auto-assign bot-created PRs to bot_login
+# max_rounds = 3                  # Hard circuit breaker for automatic Dev <-> Review rounds
+# poll_seconds = 20               # Outbound polling interval (uses ETag 304 caching)
+# test_command = "./tests/run"    # Canonical test command shown in `mb.py context`
+# network_access = false          # Keep Codex sandbox offline; all GitHub I/O goes through mb.py
+# webhook = false                 # Immediate wake via signed /github webhook on 127.0.0.1:8765

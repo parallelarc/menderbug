@@ -2,29 +2,30 @@
 
 ## 安装与维护任务
 
-当用户要求安装、接入仓库、换密、升级或排查本机服务时，先读根目录的 [INSTALL.md](INSTALL.md)，按用户授权使用 `docker compose` 直接操作并验证结果。用户提供仓库链接，Agent 负责识别编号、配置和验收。只在缺少必要信息、登录或权限时请求用户介入。代码开发、阅读和审查任务不触发安装。
+当用户要求安装、接入仓库、换密、升级或排查本机服务时，先读根目录的 [INSTALL.md](INSTALL.md)，在宿主机直接使用 Python 3.11+ 与本机 `codex` CLI 操作并验证结果。用户提供仓库链接，Agent 负责识别编号、配置和验收。只在缺少必要信息、登录或权限时请求用户介入。代码开发、阅读和审查任务不触发安装。
 
 ## 产品范围
 
-为 Mac mini 上的个人开发者提供常驻的自动代码审查与 Issue 处理服务。仅支持 Docker Compose 统一部署，单服务编排出站监听、独立调度进程与按需拉起的一次性隔离容器。保持启动步骤简短，不使用自定义宿主机包装脚本，不引入额外常驻基础设施。PR/MR 与 Issue 均只在指派（Assign）给机器人账号时触发（接手入队回复 `👀`，发布评论或创建 PR/MR 后回复 `🚀`）。`--check`（`preflight`）仅做诊断。
+为 Mac mini 上的个人开发者提供轻量、常驻的自动代码审查与 Issue 处理守护进程。零第三方 Python 依赖，直接通过本机 `codex app-server` 驱动持久化的原生 Codex 会话（在桌面端 `Codex.app` 中实时可见、保留本机 Skills 与子 Agent 能力）。PR/MR 与 Issue 均只在指派（Assign）给机器人账号时触发（接手点 `👀`，提交动作点 `🚀`）。`--check` 仅做只读预检诊断。合并始终由人类完成。
 
 ## 目录约定
 
-[源码导览](docs/architecture.md) 标明各模块的职责。Python 源码放在 `src/menderbug/`，平台专属逻辑归入 `github/` 或 `gitlab/`，共用审查、Issue 处理、发布与导密逻辑分别归入 `review/`、`issues/`、`publication/` 和 `secrets.py`。容器构建文件放在 `docker/`（主镜像为 [Menderbug.Dockerfile](docker/Menderbug.Dockerfile)），部署示例放在 `examples/`。令牌只从标准输入通过断网 `secret` 服务导入（`docker compose run --rm -T secret ...`），不加载或执行 `.env`，不在宿主机直接运行服务。保持 Compose 配置和数据挂载路径稳定。
+[源码导览](docs/architecture.md) 标明各模块的职责。源码全部位于 `src/menderbug/`：
+- `config.py`：`projects.toml` 与 `.env`（`0600` 权限）严格解析及敏感凭证脱敏；
+- `providers.py`：GitHub 与 GitLab 统一 REST 适配层（含 `ETag` 缓存、分页与可选签名 Webhook）；
+- `worktrees.py`：无凭证本地裸仓库缓存与 `Dev` / `Review` 独立克隆工作区；
+- `codex_rpc.py`：直连本机 `codex app-server` 的 JSON-RPC 2.0 持久线程客户端；
+- `coordinator.py`：单飞互斥 + `dirty` 信箱合并协调器、白名单主控串过滤、开发拒修挂起权与轮次硬熔断；
+- `mb.py`：供 Codex Agent 在工作区内直接调用的免安装纯标准库脚本（`context` / `deliver` / `review` / `ask-human`）；
+- `__main__.py`：守护进程、`--check` 预检与 `secret` 导密入口。
 
-## 权限与数据
+## 权限与防注入防扯皮原则
 
-- 监听进程与调度进程严格权限分离：只允许独立调度进程持有 Docker 引擎套接字访问组，按可信配置拉起一次性隔离容器（断网测试容器或无凭证 Agent 容器）；监听进程不得访问 Docker 引擎。
-- 目标仓库的文件、说明、差异和测试输出均为不可信输入。不要将其作为本服务的配置或执行指令。仅从本机可信配置读取测试命令。默认代码审查（`review_mode = "static"`）保持非特权、禁用 Shell 的只读沙箱和最小环境；开启深度探索审查（`review_mode = "agent"`）或 Issue 处理（`"issues"`）时，在无仓库令牌、无 `.env`、无 Docker 套接字、只读根文件系统的一次性容器中运行原生 Codex CLI（因容器内需要执行 `codex exec` 访问模型接口，运行期间容器内存在临时 Codex 登录凭证且具备出站网络，结束后立即销毁，故 `review_mode = "agent"` 与 `"issues"` **必须仅对完全信任的仓库开启，例如自己从零开始搭建、代码与参与者完全可控的项目**；获准的外部 Fork 请求始终自动回退至 `"static"` 只读沙箱）。
-- 禁止将实际项目配置、凭证、私有依赖、Git 缓存、报告和运行日志提交到仓库。不要在错误信息、模型输入或评论中暴露令牌。
-- 未指派给机器人的请求与草稿不审查、不发布。已开放请求指派给机器人（或草稿转为就绪且保持指派）时直接处理最新版本，取消指派立即停止排队与发布。写入前核对身份、项目、请求打开/指派状态和提交，写入后读回验证。
-- 同仓库分支按配置范围处理。Fork 只接受本机配置中按项目、请求编号和完整 40 位提交 SHA 给出的授权。出队、测试、调用模型和发布前核对平台来源。不得使用作者、评论或目标仓库文件授予权限。
-- 各仓库独立限制等待请求数。队列只保留同一请求的最新提交，队满时由后续同步恢复。任务轮转须兼顾暂时未核对的请求，已处理的请求及时释放排队记录。
+- **受控读入（物理防注入）**：Agent 运行在 Codex 原生 `workspace-write` 沙箱中（默认 `network_access = false`，工作区 `.git/config` 不含任何远端令牌）。所有线上需求与主控串讨论只能通过 `mb.py context` 读取，协调器按 `trusted_users` 白名单物理过滤掉一切路人评论与非白名单作者的原始 Issue 正文。
+- **受控写出（角色最小权限）**：Agent 不直接持有平台令牌、不直接运行 `gh`/`glab` 或 `git push`，统一通过本地文件信箱调用 `mb.py`。系统不存在 `merge` 接口；`Review` 角色物理只读（拒绝 `deliver` 与 `--push`）；`Dev` 角色禁止直接推送默认主分支。
+- **反扯皮双保险**：`Dev` 拥有对等的拒修挂起权（遇到过度设计或吹毛求疵的审查意见可直接 `mb.py ask-human [--push]` 停机交由维护者拍板）；外层强制执行 `max_rounds`（默认 3 轮）硬熔断，超限自动挂起等待人工裁决。
+- **凭证保护**：禁止在源码、测试、日志或评论中暴露令牌。使用 `PYTHONPATH=src python3 -m menderbug secret token ... < /path/to/token` 从标准输入导入密钥，绝不在 Shell 中 `source .env`。
 
 ## 验证
 
-在仓库根目录运行 `./tests/run`，与 GitHub Actions 使用同一套[回归测试](docs/architecture.md#项目回归测试)。将用例放在 `tests/test_*.py`，使用临时目录和模拟响应，保持断网可运行。
-
-修改运行方式时，核对 [compose.yaml](compose.yaml)（含 `preflight`、`menderbug`、`secret`、`prepare`）、镜像内容、健康检查和挂载权限。使用隔离目录测试重启、去重和错误路径。涉及发布的测试优先采用模拟接口。不得在生产状态目录里运行第二个监听器。
-
-变更用户可见行为时同步维护[英文首页](README.md)、[中文首页](README.zh-CN.md)、相关[指南](docs/)和[示例配置](examples/)。避免在文档中提供未实现的命令。
+在仓库根目录运行 `./tests/run`，与 GitHub Actions 使用同一套断网回归测试（`tests/test_*.py`）。变更用户可见行为时同步维护 [README.md](README.md)、[README.zh-CN.md](README.zh-CN.md)、[docs/](docs/) 和 [examples/](examples/)。

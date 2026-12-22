@@ -3,7 +3,6 @@
 projects.toml
 checks.toml
 !examples/projects.toml
-!examples/checks.toml
 *.local.*
 *.plist
 *.log
