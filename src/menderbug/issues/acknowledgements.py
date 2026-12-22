@@ -7,11 +7,12 @@ import unicodedata
 # Presentation is independent of the vocabulary. Only unwrap markup around
 # content. Preserve code, link destinations, operators and unrecognized words.
 _BLOCK = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d{1,9}[.)]|#{1,6})[ \t]+(?:\[[xX]\][ \t]+)?(?=\S)")
-_EMPHASIS = re.compile(r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)([^*_\n]{1,256}?)(?<!\s)\1(?!\w)")
-_SHORTCODE = re.compile(r"(?<!\w):(?:[+-]1|[a-z][a-z0-9_+-]{0,63}):(?!\w)", re.I)
+_EMPHASIS = re.compile(r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)([^*_\n]{1,256}?)(?<!\s)\1(?!\w)", re.ASCII)
+_SHORTCODE = re.compile(r"(?<!\w):(?:[+-]1|[a-z][a-z0-9_+-]{0,63}):(?!\w)", re.ASCII)
 _EMOJI = re.compile(r"[\U0001F1E6-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793\u2B50\uFE0F\u200D]+")
 _VOTE = re.compile(r"(?<!\S)[+-]1(?!\S)")
 _SEPARATORS = str.maketrans({c: " " for c in ".,:;!?…–—，。！？、：；"})
+_HAN_GAP = re.compile(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])")
 
 _ENGLISH = re.compile(
     r"(?:lgtm|looks good(?: to me)?|approved?|ok(?:ay)?|"
@@ -20,7 +21,7 @@ _ENGLISH = re.compile(
     r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed)(?![a-z0-9_])"
 )
 _CHINESE = re.compile(
-    r"收到|已阅|同意|赞同?|(?:非常|十分)?(?:谢谢|感谢)(?:你|您|修复|修改|更新|了)?|"
+    r"收到|已阅|同意|赞同?|(?:非常|十分)?(?:谢谢|感谢|多谢)(?:你|您)?(?:的?(?:修复|修改|更新))?了?|"
     r"辛苦了?|没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?"
 )
 
@@ -59,4 +60,6 @@ def acknowledgement(body):
     text = " ".join(text.split()).replace(" - ", " ")
     if not text:
         return bool(emoji or shortcodes or votes)
-    return _only_phrases(text)
+    # A decoration is a word boundary in English, but may split a single
+    # Chinese word. Join only adjacent Han characters, never code or numbers.
+    return _only_phrases(_HAN_GAP.sub("", text))

@@ -138,17 +138,19 @@ def _open(findings):
 
 
 def _defer_replies(c):
-    """Preserve developer evidence and replies to existing review threads only."""
-    if not c.get("outbox") or "replies" in c or c["phase"] not in ("review", "repair", "ready"):
+    """Keep replies with a known destination, including non-threaded feedback."""
+    if not c.get("outbox") or "replies" in c or c["phase"] not in ("review", "repair", "ready", "paused"):
         return
-    # A batch may contain an acknowledgement, a new review root and an
-    # approval notice. Only the acknowledgement can follow its old thread.
-    keep = [row for row in c["outbox"] if row[0] in c["findings"]
-            and (c["phase"] == "review" or row[0] in c["threads"])]
+    # Do not open stale review roots or replay an approval. A developer response
+    # or a reply to a known source can still be delivered with the original SHA.
+    destinations = c["threads"].keys() | c.get("sources", {}).keys()
+    if c["phase"] == "review":
+        destinations.update(c["findings"])
+    keep = [row for row in c["outbox"] if row[0] in destinations]
     if keep:
         c["replies"] = {key: c[key] for key in ("head", "round", "sequence")}
         c["replies"]["outbox"] = keep
-    c["outbox"] = []
+    c["outbox"] = [row for row in c["outbox"] if c["phase"] == "paused" and row[0] == "issue"]
 
 
 def _verified(proof, sha):
@@ -254,6 +256,14 @@ class Turn:
         before = c.get("feedback")
         try:
             added = feedback.sync(self.project, self.number, c)
+        except feedback.FeedbackTooLarge as error:
+            message = (
+                f"本批审查意见和原讨论过长（超过 {feedback.MAX_FEEDBACK_BYTES // 1024} KiB），"
+                f"无法完整核实 {error}。请暂缓合并。"
+                "本批未标为已读。请精简原评论，再在 Issue 中确认继续修复。"
+            )
+            self.pause(message, discussions=[("request", message)])
+            return True
         except feedback.IncompleteFeedback:
             if c["phase"] != "ready":
                 raise
@@ -642,7 +652,7 @@ class Turn:
             if c["phase"] == "review":
                 from menderbug.review import worker as reviews
                 reviews.jobs.submit(p, self.number, c["head"], acceptance.Job(self.iid, c["sequence"]))
-            else:
+            elif c["phase"] == "repair":
                 self.live()
                 self.repair()
             self.flush()
@@ -689,6 +699,7 @@ def advance(project, iid, record, *, reviewing=False):
                 # the only way to resume. Retry the notice at low frequency.
                 c["retry_after"] = time.time() + 3600
             else:
+                _defer_replies(c)
                 c["outbox"] = []
             turn.save()
             return

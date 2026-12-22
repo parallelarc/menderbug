@@ -603,6 +603,102 @@ class IssueCycle(unittest.TestCase):
         for item in self.state()["findings"].values():
             self.assertIn("still crash", item["detail"])
 
+    def test_han_phrases_tolerate_decorations_at_every_boundary(self):
+        self.feedback_ready()
+        for phrase in ("感谢修复", "非常感谢您的修改", "谢谢你更新", "辛苦了", "没有问题", "已解决"):
+            for mark in (" ", "\n", "🙏", " 🙇🏽‍♀️ ", ":pray:", "，", "🎉\n"):
+                for i in range(len(phrase) + 1):
+                    decorated = phrase[:i] + mark + phrase[i:] + "！"
+                    self.assertTrue(feedback.acknowledgement(decorated), decorated)
+                    for problem in ("但越界了", " -1 ➜ +1", " `==`", " missing tests"):
+                        self.assertFalse(feedback.acknowledgement(decorated + problem))
+        for body in ("感谢🙏修复！", "非常**感谢**您的修复", "谢谢:pray:你", "LGTM 👍 谢谢修改"):
+            self.post(self.request_notes, body)
+        self.tick(queued=False)
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        self.post(self.request_notes, "感谢🙏修复！但负数还会出错")
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertIn("负数还会出错", self.state()["findings"]["F1"]["detail"])
+
+    def test_long_reply_and_original_reach_developer_without_losing_tail(self):
+        self.feedback_ready()
+        parent = {"id": 71, "body": "logs\n" * 900 + "原问题在空数组"}
+        api = self.p.api.side_effect
+        self.p.api.side_effect = lambda path, *args: parent if path == "/pulls/comments/71" else api(path, *args)
+        self.threads[71] = []
+        body = "logs\n" * 1100 + "另请修复越界并验证"
+        self.inline.append({"id": 72, "in_reply_to_id": 71, "body": body})
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        detail = self.solve.call_args.args[3]["repair"]["findings"]["F1"]["detail"]
+        self.assertIn(body, detail)
+        self.assertIn(parent["body"], detail)
+        self.assertEqual(len(self.threads[71]), 1)
+
+    def test_feedback_over_budget_pauses_atomically_until_edited_and_resumed(self):
+        self.feedback_ready("gitlab")
+        old = self.state()["feedback"]["versions"]
+        self.post(self.request_notes, "日志" * 7000 + "核对负数")
+        long_note = self.request_notes[-1]
+        self.post(self.request_notes, "日志" * 7000 + "核对空输入")
+        self.assertEqual(self.tick(), "paused")
+        self.assertIn("暂缓合并", self.request_notes[-1]["body"])
+        self.assertIn("过长", self.issue_notes[-1]["body"])
+        self.assertNotIn("日志", self.issue_notes[-1]["body"])
+        self.assertFalse(self.state()["findings"])
+        self.assertTrue(old.items() <= self.state()["feedback"]["versions"].items())
+        self.assertNotIn(f"note-{long_note['id']}", self.state()["feedback"]["versions"])
+        self.tick(queued=False)
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        long_note["body"] = "核对负数"
+        self.p.is_trusted_commenter.return_value = True
+        self.post(self.issue_notes, "继续修复", {"id": 9})
+        self.solve.return_value = solve("F1", "F2")
+        self.assertEqual(self.tick(), "review")
+        details = [v["detail"] for v in self.solve.call_args.args[3]["repair"]["findings"].values()]
+        self.assertCountEqual(details, ["核对负数", "日志" * 7000 + "核对空输入"])
+
+    def test_feedback_budget_includes_full_redacted_utf8_at_exact_limit(self):
+        self.feedback_ready()
+        prefix = "输入越界\n"
+        suffix = "\n[REDACTED]\n请核实末尾"
+        size = feedback.MAX_FEEDBACK_BYTES - len((prefix + suffix).encode("utf-8"))
+        expected = prefix + "x" * size + suffix
+        self.post(self.request_notes, expected.replace("[REDACTED]", "password=example-private-value"))
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        detail = self.solve.call_args.args[3]["repair"]["findings"]["F1"]["detail"]
+        self.assertEqual(detail, expected)
+        self.assertNotIn("example-private-value", str(self.state()))
+
+    def test_oversized_review_during_development_cannot_fall_through_to_repair(self):
+        self.feedback_ready()
+        self.set_head(SECOND)
+        self.review.return_value = verdict(finding("边界"))
+        self.assertEqual(self.tick(), "repair")
+        self.reviews.append({"id": 92, "state": "CHANGES_REQUESTED", "body": "x" * 70000})
+        self.assertEqual(self.tick(), "paused")
+        self.assertIn("review-92", self.issue_notes[-1]["body"])
+        self.assertNotIn("review-92", self.state()["feedback"]["versions"])
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 2))
+
+    def test_oversized_note_during_review_cancels_both_merge_notices(self):
+        self.feedback_ready()
+        self.set_head(SECOND)
+
+        def approve(*args, **kwargs):
+            self.inline.append({"id": 81, "body": "问" * 22000})
+            return verdict(decision="approve")
+
+        self.review.side_effect = approve
+        self.assertEqual(self.tick(), "paused")
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+            self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in notes))
+        self.assertNotIn("inline-81", self.state()["feedback"]["versions"])
+        self.tick(queued=False)
+
     def test_formatting_does_not_change_the_meaning_of_feedback(self):
         for text in ("LGTM", "Thanks for the fixes", "辛苦了", "🙇‍♂️", ":clap:", ":pray:", "👍！"):
             for decoration in ("{}", "* {}", "+ {}", "- {}", "1. {}", "**{}**", "__{}__", "- [x] **{}**"):
@@ -1015,6 +1111,64 @@ class IssueCycle(unittest.TestCase):
         for notes in self.issue_notes, self.request_notes:
             self.assertIn(THIRD, notes[-1]["body"])
             self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in notes))
+
+    def keep_source_reply(self, provider, *, lost=False, overall=False, pause=False):
+        self.feedback_ready(provider)
+        if overall:
+            self.reviews.append({"id": 82, "state": "COMMENTED", "body": "检查空输入"})
+        else:
+            self.post(self.request_notes, "检查空输入")
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        ref = self.state()["sources"]["F1"]
+        self.assertNotIn("F1", self.state()["threads"])
+        self.review.return_value = verdict(
+            finding("空输入", "F1", "fixed"), decision="blocked" if pause else "approve"
+        )
+        publish = self.p.post_request_comment.side_effect
+
+        def fail(iid, body, **kw):
+            if lost:
+                publish(iid, body, **kw)
+            raise TimeoutError()
+
+        self.p.post_request_comment.side_effect = fail
+        self.assertEqual(self.tick(), "paused" if pause else "ready")
+        self.assertEqual(self.state()["outbox"][0][0], "F1")
+        self.p.post_request_comment.side_effect = publish
+        self.set_head(THIRD)
+        if pause:
+            self.assertEqual(self.tick(), "paused")
+            self.tick(queued=False)
+            self.assertEqual(self.state()["replies"]["head"], SECOND)
+            self.p.is_trusted_commenter.return_value = True
+            self.post(self.issue_notes, "继续修复", {"id": 9})
+        self.review.return_value = verdict(decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.tick(queued=False)
+        replies = [n["body"] for n in self.request_notes if "独立审查 F1 · 已核实解决" in n["body"]]
+        self.assertEqual(len(replies), 1)
+        self.assertIn("回应 " + ref, replies[0])
+        self.assertIn(SECOND, replies[0])
+        self.assertNotIn(THIRD, replies[0])
+        self.assertNotIn("replies", self.state())
+        self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"]
+                             for n in self.request_notes + self.issue_notes))
+
+    def test_github_pending_comment_confirmation_keeps_source(self):
+        self.keep_source_reply("github")
+
+    def test_github_overall_review_confirmation_keeps_source(self):
+        self.keep_source_reply("github", overall=True)
+
+    def test_gitlab_pending_comment_confirmation_keeps_source(self):
+        self.keep_source_reply("gitlab")
+
+    def test_lost_confirmation_is_not_duplicated_after_head_change(self):
+        self.keep_source_reply("github", lost=True)
+
+    def test_paused_review_reply_waits_for_resume_after_head_change(self):
+        self.keep_source_reply("github", pause=True)
 
     def test_gitlab_pending_replies_keep_original_revision(self):
         self.resume_partial_replies("gitlab")

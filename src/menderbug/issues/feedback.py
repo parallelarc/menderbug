@@ -9,6 +9,13 @@ from menderbug.projects import Failure
 from menderbug.review.discussions import Evidence, visible
 
 
+MAX_FEEDBACK_BYTES = 64 * 1024
+
+
+class FeedbackTooLarge(Exception):
+    """The full batch needs operator input. Do not commit any of its cursor."""
+
+
 def version(body, state=""):
     return hashlib.sha256((state + "\0" + body.strip()).encode()).hexdigest()
 
@@ -80,6 +87,7 @@ class Inbox:
         self.versions = self.cursor.setdefault("versions", {})
         self.project = project
         self.clean = None
+        self.remaining = MAX_FEEDBACK_BYTES
         self.added = False
         self.observed = False
 
@@ -120,9 +128,13 @@ class Inbox:
         if self.clean is None:
             self.clean = Evidence(self.project).clean
         key = f"F{len(c['findings']) + 1}"
-        detail = self.clean(note.get("body"))[:4000] or "审查者请求修改，未附说明。"
+        detail = self.clean(note.get("body")) or "审查者请求修改，未附说明。"
         if parent and visible(parent):
-            detail += "\n讨论原文：" + self.clean(parent.get("body"))[:1600]
+            detail += "\n讨论原文：" + self.clean(parent.get("body"))
+        # A digest covers the full body. Never mark a partial copy as read.
+        self.remaining -= len(detail.encode("utf-8"))
+        if self.remaining < 0:
+            raise FeedbackTooLarge(ref)
         c["findings"][key] = {
             "id": key, "status": "new", "sha": c["head"],
             "criterion": f"核实外部审查意见 {ref}", "detail": detail,
