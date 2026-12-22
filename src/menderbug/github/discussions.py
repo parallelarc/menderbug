@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from itertools import islice
 
-from menderbug.issues.feedback import comment_rows
+from menderbug.issues.feedback import comment_rows, version
 from menderbug.projects import Failure
 from menderbug.review.discussions import MAX_PAGES, number, visible
 
@@ -185,6 +185,7 @@ def changes(project, iid, inbox):
             return
         if state not in ("CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"):
             raise ValueError("unconfirmed review state")
+        pending.discard(ident)
         submitted.add(ident)
         ref = f"review-{ident}"
         if not inbox.baseline and ref not in inbox.versions and visible(row):
@@ -202,14 +203,6 @@ def changes(project, iid, inbox):
         if page is not None:
             cursor["review_page"] = page
         review(row)
-
-    # Drafts may have left the rotating review pages or been deleted.
-    for ident in sorted(drafts - submitted - pending):
-        try:
-            lookup(ident)
-        except Failure as error:
-            if str(error) != "github_http_404":
-                raise
 
     def comments(kind, path):
         last = cursor.get(kind)
@@ -231,9 +224,20 @@ def changes(project, iid, inbox):
         if inbox.take(ref, note):
             inbox.add(ref, note)
 
+    seen = {}
+
     def inline(note):
         ref = f"inline-{number(note['id'])}"
-        if not inbox.take(ref, note):
+        if ref in seen:
+            # The review backfill and the delta must agree before we can
+            # discard either copy, even if the first was an acknowledgement.
+            digest = version(note.get("body") or "") if visible(note) else None
+            if seen[ref] != digest:
+                raise ValueError("inline comment changed during sync")
+            return
+        take = inbox.take(ref, note)
+        seen[ref] = inbox.versions[ref] if visible(note) else None
+        if not take:
             return
         parent = note.get("in_reply_to_id")
         root = number(parent or note["id"])
@@ -245,25 +249,33 @@ def changes(project, iid, inbox):
             side="old" if location.get("side") == "LEFT" else "new",
         )
 
-    seen = set()
+    deferred = {}
     for note in comments("inline", f"/pulls/{iid}/comments"):
         ident = note.get("pull_request_review_id")
         if ident is not None:
             ident = number(ident)
-            if ident not in pending and ident not in submitted and f"review-{ident}" not in inbox.versions:
-                # A review can appear between the review and comment reads.
-                # An unavailable or ambiguous response must stop merge notices.
-                lookup(ident)
-            if ident in pending:
+            if ident in pending or (ident not in submitted and f"review-{ident}" not in inbox.versions):
+                deferred.setdefault(ident, []).append(note)
                 continue
-        seen.add(number(note["id"]))
         inline(note)
+
+    # A draft can be submitted between the review and inline reads. Confirm
+    # each uncertain review once, after the delta, even if its notes predate it.
+    for ident in sorted((drafts | pending | deferred.keys()) - submitted):
+        try:
+            lookup(ident)
+        except Failure as error:
+            # Only a previously tracked draft absent from both feeds may have been deleted.
+            if str(error) != "github_http_404" or ident in pending or ident in deferred:
+                raise
+        if ident in submitted:
+            for note in deferred.get(ident, ()):
+                inline(note)
 
     # Other reviewers' drafts are invisible until submission. Their comments
     # can predate the inline cursor even on a review we have never seen.
     for ident in sorted(newly_submitted):
         path = f"/pulls/{iid}/reviews/{ident}/comments"
         for note in comment_rows(lambda: project.pages(path), 100):
-            if number(note["id"]) not in seen:
-                inline(note)
+            inline(note)
     cursor["pending_reviews"] = sorted(pending)

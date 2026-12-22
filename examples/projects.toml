@@ -17,6 +17,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # With "issues", configure checks.toml for independent review before human merge.
 # Issue and review sessions resume separately. See docs/operations.md for retention.
 # New feedback on a bot-created request can resume the assigned Issue even at the same commit.
+# Common acknowledgements leave the session idle. Inline suggestions like > → >= trigger follow-up.
 # New findings reset the consecutive stall count, but the total repair limit still applies.
 # Pending developer replies keep their original commit if the branch moves.
 # issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention

@@ -8,15 +8,17 @@ import re
 from menderbug.review.discussions import Evidence, visible
 
 
-# Ignore acknowledgements only when they account for the entire comment.
+# Match entire acknowledgements. Keep operators and code delimiters out
+# of the punctuation and emoji set: an inline suggestion can be all symbols.
 REACTION = re.compile(
-    r"(?:[+-]1|:thumbsup:|:tada:|:heart:|:rocket:|:white_check_mark:|"
+    r"(?:[+-]1|:[+-]1:|:thumbsup:|:tada:|:heart:|:rocket:|:white_check_mark:|"
     r"lgtm|looks good(?: to me)?|approved?|ok(?:ay)?|"
     r"thanks?(?: you)?(?: (?:very|so) much| a lot)?"
     r"(?: for (?:the (?:fix(?:es)?|updates?|changes?)|fixing (?:this|it)))?|"
     r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed|收到|已阅|同意|赞同?|"
-    r"(?:谢谢|感谢)(?:修复|修改|更新)?|辛苦了|"
-    r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|[\W_])*+", re.I,
+    r"(?:非常|十分)?(?:谢谢|感谢)(?:修复|修改|更新)?|辛苦了|"
+    r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|"
+    r"[ .,!?…，。！？、❤♥❣☺✅✔☑✊✋✌✨⭐\ufe0f\u200d\U0001F300-\U0001FAFF])*+", re.I,
 )
 
 
@@ -79,7 +81,7 @@ class Inbox:
         self.versions[ref] = digest
         if self.baseline:
             return False
-        return state == "CHANGES_REQUESTED" or not REACTION.fullmatch(body.strip())
+        return state == "CHANGES_REQUESTED" or not REACTION.fullmatch(" ".join(body.split()))
 
     def recovered(self, ref, note, root=None):
         """Match a lost POST even after a later revision replaced the outbox."""

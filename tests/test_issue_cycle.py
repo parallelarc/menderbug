@@ -206,6 +206,15 @@ class IssueCycle(unittest.TestCase):
     def feedback_ready(self, provider="github", **limits):
         self.create(provider, **limits)
         self.inline, self.reviews, self.discussions = [], [], []
+        api = self.p.api.side_effect
+
+        def review_api(path, *args):
+            if path.startswith("/pulls/16/reviews/"):
+                for row in self.reviews:
+                    if path == f"/pulls/16/reviews/{row['id']}":
+                        return dict(row)
+                raise Failure("github_http_404")
+            return api(path, *args)
 
         def pages(endpoint, *, page=1, cache=None, per_page=100):
             path = endpoint.partition("?")[0]
@@ -227,6 +236,7 @@ class IssueCycle(unittest.TestCase):
             self.assertEqual(path, "/issues/16/events")
             return []
 
+        self.p.api.side_effect = review_api
         self.p.pages.side_effect = pages
         self.review.return_value = verdict(decision="approve")
         self.assertEqual(self.tick(), "ready")
@@ -517,18 +527,94 @@ class IssueCycle(unittest.TestCase):
 
     def test_thanks_alone_does_not_wake_but_followup_problem_does(self):
         self.feedback_ready()
-        for body in ("LGTM, thanks for the fix!", "Thank you for fixing this.", "感谢修复！",
-                     "LGTM, thanks for the fixes!", "Thank you very much!", "Thanks so much for the updates."):
+        thanks = (
+            "LGTM, thanks for the fix!", "LGTM, thanks for the fixes!", "Thank you very much!",
+            "Thank you  very much!", "thanks\nfor the fixes", "非常感谢！",
+        )
+        for body in (*thanks, "Thank you for fixing this.", "感谢修复！", "Thanks so much for the updates."):
             self.post(self.request_notes, body)
         self.tick(queued=False)
         self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
-        for prefix in ("LGTM, thanks for the fix!", "LGTM, thanks for the fixes!", "Thank you very much!"):
+        for prefix in thanks:
             self.post(self.request_notes, prefix + " Empty inputs still crash.")
-        self.solve.return_value = solve("F1", "F2", "F3")
+        self.solve.return_value = solve(*(f"F{i}" for i in range(1, len(thanks) + 1)))
         self.assertEqual(self.tick(), "review")
-        self.assertEqual(len(self.state()["findings"]), 3)
+        self.assertEqual(len(self.state()["findings"]), len(thanks))
         for item in self.state()["findings"].values():
             self.assertIn("still crash", item["detail"])
+
+    def test_inline_operator_suggestions_wake_but_emoji_do_not(self):
+        self.feedback_ready()
+        self.inline.extend([
+            {"id": 80, "body": "👍🏽 🎉 ❤️ 🚀"},
+            {"id": 81, "body": "✅ 🙏 :+1:"},
+        ])
+        self.tick(queued=False)
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        suggestions = {82: "`>` → `>=`", 83: "!= → =="}
+        for ident, body in suggestions.items():
+            self.inline.append({"id": ident, "body": body, "path": "app.py", "line": 2})
+            self.threads[ident] = []
+        self.solve.return_value = solve("F1", "F2")
+        self.assertEqual(self.tick(), "review")
+        for key, ident in (("F1", 82), ("F2", 83)):
+            self.assertEqual(self.state()["findings"][key]["detail"], suggestions[ident])
+            self.assertIn(f"开发回复 {key}", self.threads[ident][0])
+
+    def test_github_known_draft_submitted_during_last_inline_read(self):
+        self.feedback_ready()
+        self.reviews.append({"id": 34, "state": "PENDING"})
+        self.tick(queued=False)
+        self.assertEqual(self.state()["feedback"]["pending_reviews"], [34])
+        self.set_head(SECOND)
+        pages = self.p.pages.side_effect
+
+        def submit(endpoint, **kw):
+            latest = self.request_notes[-1]["body"]
+            if (endpoint.startswith("/pulls/16/comments") and not self.inline
+                    and "待人工合并" in latest and SECOND in latest):
+                self.reviews[0]["state"] = "COMMENTED"
+                self.inline.append({"id": 81, "body": "漏掉边界", "pull_request_review_id": 34})
+            return pages(endpoint, **kw)
+
+        self.p.pages.side_effect = submit
+        self.assertEqual(self.tick(), "repair")
+        self.assertEqual(self.state()["feedback"]["pending_reviews"], [])
+        self.assertEqual(self.state()["threads"], {"F1": 81})
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+        self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in self.issue_notes))
+
+    def test_github_inline_edit_during_review_backfill_defers_merge(self):
+        self.feedback_ready()
+        self.set_head(SECOND)
+        pages = self.p.pages.side_effect
+
+        def submit(*args, **kw):
+            self.reviews.append({"id": 35, "state": "COMMENTED"})
+            self.inline.append({"id": 82, "body": "LGTM", "pull_request_review_id": 35})
+            return verdict(decision="approve")
+
+        def edit(endpoint, **kw):
+            if endpoint == "/pulls/16/reviews/35/comments":
+                self.inline[0] = dict(self.inline[0], body="空输入会崩溃")
+            return pages(endpoint, **kw)
+
+        self.review.side_effect = submit
+        self.p.pages.side_effect = edit
+        self.tick()
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+            self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in notes))
+        versions = self.state()["feedback"]["versions"]
+        self.assertNotIn("inline-82", versions)
+        self.assertNotIn("review-35", versions)
+        self.threads[82] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["findings"]["F1"]["detail"], "空输入会崩溃")
+        self.assertEqual(len(self.threads[82]), 1)
+        self.assertIn("开发回复 F1", self.threads[82][0])
 
     def test_github_late_inline_review_checked_before_issue_notice(self):
         self.feedback_ready()
