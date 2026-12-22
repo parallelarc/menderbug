@@ -119,6 +119,42 @@ class Report:
     review_mode: str = "static"
     discussion_notice: str = ""
     open_discussions: str = ""
+    legacy_tests: str | None = None
+
+
+def _test_summaries(status, docker) -> tuple[str, str | None]:
+    """Return the current summary and the pre-unittest summary if it differed."""
+    if status == "环境不可用":
+        return "Docker 测试环境不可用，未执行测试", None
+    if status != "通过":
+        return "Docker 检查" + status, None
+
+    current = docker.partition("**比较基线")[0]
+    result = re.search(
+        r"(?m)^    (\d+) passed(?:, (\d+) skipped)? in [0-9.]+s$", current
+    )
+    if result:
+        tests = f"Docker 测试通过 · {result[1]} 项通过" + (
+            f" · {result[2]} 项跳过" if result[2] else ""
+        )
+        return tests, None
+
+    # checks.section indents all three unittest lines, including the blank one.
+    # Bound untrusted counts before integer conversion.
+    if len(re.findall(r"(?m)^    Ran [0-9]+ tests?\b", current)) == 1:
+        run = re.search(
+            r"(?m)^    Ran ([0-9]{1,19}) tests? in [0-9]+(?:\.[0-9]+)?s\n *\n"
+            r"    OK(?: \(skipped=([0-9]{1,19})\))?$",
+            current,
+        )
+        if run:
+            total, skipped = int(run[1]), int(run[2] or 0)
+            if skipped <= total:
+                tests = f"Docker 测试通过 · {total - skipped} 项通过" + (
+                    f" · {skipped} 项跳过" if skipped else ""
+                )
+                return tests, "Docker 检查通过"
+    return "Docker 检查通过", None
 
 
 def parse(project, iid, sha, body):
@@ -155,17 +191,7 @@ def parse(project, iid, sha, body):
     )
     if not status:
         raise Failure("missing_review_evidence")
-    tests = "Docker 检查" + status[1]
-    if status[1] == "环境不可用":
-        tests = "Docker 测试环境不可用，未执行测试"
-    result = re.search(
-        r"(?m)^    (\d+) passed(?:, (\d+) skipped)? in [0-9.]+s$",
-        docker.split("**比较基线")[0],
-    )
-    if status[1] == "通过" and result:
-        tests = f"Docker 测试通过 · {result[1]} 项通过" + (
-            f" · {result[2]} 项跳过" if result[2] else ""
-        )
+    tests, legacy_tests = _test_summaries(status[1], docker)
     entries = []
     for m in ENTRY.finditer(findings):
         pr, key, title, kind, name, line, deleted, detail = m.groups()
@@ -214,6 +240,7 @@ def parse(project, iid, sha, body):
         "agent" if " · mode=agent\n" in header else "static",
         notice[1] if notice else "",
         open_refs[1] if open_refs else "",
+        legacy_tests,
     )
 
 
@@ -353,7 +380,7 @@ class Plan:
         ref, line = self.locations[f.key]
         return f"{self.root}/blob/{ref}/{quote(f.file)}#L{line}"
 
-    def summary(self, threads=None, fallback=(), unresolved=()):
+    def summary(self, threads=None, fallback=(), unresolved=(), *, legacy_tests=False):
         threads = threads or {}
         r = self.report
         _, _, headline, delta, mode = summarize_findings(self.items, r, self.sha)
@@ -401,11 +428,12 @@ class Plan:
             lines += ["", "待核实讨论 " + plain(r.open_discussions)]
         if r.discussion_notice:
             lines += ["", "讨论范围 " + plain(r.discussion_notice)]
-        lines += ["", r.tests, "", self.marker]
+        tests = r.legacy_tests if legacy_tests and r.legacy_tests else r.tests
+        lines += ["", tests, "", self.marker]
         return checked("\n".join(lines), self.project.policy.host)
 
     def preview(self):
-        return self._preview(Finding.message)
+        return self._preview(self.summary(), Finding.message)
 
     def original_message(self, key, original):
         """Migrate an old rendered root only if the local finding proves its exact text."""
@@ -419,11 +447,20 @@ class Plan:
     def matches_legacy_preview(self, saved):
         # Old formatting is for byte-for-byte comparison only. The current
         # checked preview is the only text ever staged for publication.
-        legacy = self._preview(lambda finding: finding._render(_inline_prose))
-        return saved == (legacy + "\n").encode("utf-8")
+        def legacy_message(finding):
+            return finding._render(_inline_prose)
 
-    def _preview(self, render):
-        sections = [self.summary()]
+        def matches(summary, render):
+            return saved == (self._preview(summary, render) + "\n").encode("utf-8")
+
+        if self.report.legacy_tests is not None:
+            summary = self.summary(legacy_tests=True)
+            if matches(summary, Finding.message) or matches(summary, legacy_message):
+                return True
+        return matches(self.summary(), legacy_message)
+
+    def _preview(self, summary, render):
+        sections = [summary]
         for f in self.items:
             if not f.fixed:
                 sections.append(f"[行内讨论]({self.link(f)})\n\n" + render(f))
