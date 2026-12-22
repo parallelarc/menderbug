@@ -614,6 +614,28 @@ class IssueCycle(unittest.TestCase):
         for suggestion in ("+", "-", "*", "++", "!=", "::", ">>", "`ok`", "LGTM\n```suggestion\n>=\n```"):
             self.assertFalse(feedback.acknowledgement(suggestion))
 
+    def test_reactions_between_words_cannot_turn_operands_into_votes(self):
+        self.feedback_ready()
+        for words in ("Thanks for the fixes!", "Thank you very much!", "Looks good to me"):
+            parts = words.split()
+            for mark in ("🙏", "🎉", ":pray:", "🙇🏽‍♀️"):
+                for i in range(len(parts) + 1):
+                    decorated = " ".join([*parts[:i], mark, *parts[i:]])
+                    self.assertTrue(feedback.acknowledgement(decorated), decorated)
+                    self.assertFalse(feedback.acknowledgement(decorated + " Missing a test."))
+        for body in ("+1", "-1", "👍 +1", "LGTM, +1", "Thanks 🙏 for the fixes!"):
+            self.post(self.request_notes, body)
+        self.tick(queued=False)
+        for separator in ("➜", "→", "->", "➡️", "↦", "🔥", ":arrow_right:"):
+            for left, right in (("-1", "+1"), ("+1", "-1"), ("1", "2"), ("0", "+1")):
+                self.assertFalse(feedback.acknowledgement(f"{left} {separator} {right}"))
+        self.inline.append({"id": 81, "body": "-1 ➜ +1", "path": "app.py", "line": 2})
+        self.threads[81] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["findings"]["F1"]["detail"], "-1 ➜ +1")
+        self.assertIn("开发回复 F1", self.threads[81][0])
+
     def test_inline_operator_suggestions_wake_but_emoji_do_not(self):
         self.feedback_ready()
         self.inline.extend([

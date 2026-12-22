@@ -9,7 +9,8 @@ import unicodedata
 _BLOCK = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d{1,9}[.)]|#{1,6})[ \t]+(?:\[[xX]\][ \t]+)?(?=\S)")
 _EMPHASIS = re.compile(r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)([^*_\n]{1,256}?)(?<!\s)\1(?!\w)")
 _SHORTCODE = re.compile(r"(?<!\w):(?:[+-]1|[a-z][a-z0-9_+-]{0,63}):(?!\w)", re.I)
-_EMOJI = re.compile(r"[\U0001F1E6-\U0001FAFF\u2600-\u27BF\u2B50\uFE0F\u200D]+")
+_EMOJI = re.compile(r"[\U0001F1E6-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793\u2B50\uFE0F\u200D]+")
+_VOTE = re.compile(r"(?<!\S)[+-]1(?!\S)")
 _SEPARATORS = str.maketrans({c: " " for c in ".,:;!?…–—，。！？、：；"})
 
 _ENGLISH = re.compile(
@@ -24,28 +25,38 @@ _CHINESE = re.compile(
 )
 
 
-def acknowledgement(body):
-    """Ignore a comment only if all of its content is a reaction or acknowledgement."""
-    text = unicodedata.normalize("NFKC", body).casefold()
-    text = _EMPHASIS.sub(r"\2", _BLOCK.sub("", text))
-    # Preserve the fact that a reaction was present even next to punctuation.
-    text = _EMOJI.sub(" +1 ", _SHORTCODE.sub(" +1 ", text))
-    if not text.strip():
-        return True
-    # Do not discard standalone punctuation suggestions or arithmetic changes.
-    text = " ".join(text.translate(_SEPARATORS).split())
-    if not text:
-        return False
-    text = text.replace(" - ", " ")
+def _only_phrases(text):
+    """Require every word to belong to a complete acknowledgement."""
     pos = 0
     while pos < len(text):
-        if text.startswith(("+1", "-1"), pos):
-            pos += 2
-        else:
-            match = _ENGLISH.match(text, pos) or _CHINESE.match(text, pos)
-            if match is None:
-                return False
-            pos = match.end()
+        match = _ENGLISH.match(text, pos) or _CHINESE.match(text, pos)
+        if match is None:
+            return False
+        pos = match.end()
         if text.startswith(" ", pos):
             pos += 1
     return True
+
+
+def acknowledgement(body):
+    """Classify the entire comment. Unknown words and code always need a look."""
+    if not body.strip():
+        return True
+    if "`" in body:
+        return False
+    text = unicodedata.normalize("NFKC", body).casefold()
+    text = _EMPHASIS.sub(r"\2", _BLOCK.sub("", text))
+    # Pictographs can decorate a phrase. Keep their presence separately so
+    # they never turn into words, numbers or operands in that phrase.
+    text, shortcodes = _SHORTCODE.subn(" ", text)
+    text, emoji = _EMOJI.subn(" ", text)
+    text = text.translate(_SEPARATORS)
+    text, votes = _VOTE.subn(" ", text)
+    # A single +1 or -1 can be a vote. Two values may be a replacement,
+    # regardless of how the author drew the separator between them.
+    if votes > 1 or any(c.isnumeric() for c in text):
+        return False
+    text = " ".join(text.split()).replace(" - ", " ")
+    if not text:
+        return bool(emoji or shortcodes or votes)
+    return _only_phrases(text)
