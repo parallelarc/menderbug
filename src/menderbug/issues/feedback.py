@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 from itertools import islice
 import re
+import unicodedata
 
 from menderbug.projects import Failure
 from menderbug.review.discussions import Evidence, visible
@@ -21,6 +22,18 @@ REACTION = re.compile(
     r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|"
     r"[ .,:;!?…–—，。！？、：；❤♥❣☺✅✔☑✊✋✌✨⭐♂♀⚧\ufe0f\u200d\U0001F300-\U0001FAFF])*+", re.I,
 )
+EMPHASIS = re.compile(r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)([^*_\n]{1,256}?)(?<!\s)\1(?!\w)")
+
+
+def acknowledgement(body):
+    """Recognize whole acknowledgements without removing code or standalone operators."""
+    plain = " ".join(unicodedata.normalize("NFKC", body).split())
+    if not plain:
+        return True
+    plain = EMPHASIS.sub(r"\2", plain)
+    # A hyphen between two phrases or a Markdown bullet is not a minus suggestion.
+    plain = re.sub(r"(?<!\S)-(?=\s)", " ", plain)
+    return bool(REACTION.fullmatch(plain))
 
 
 def version(body, state=""):
@@ -90,7 +103,7 @@ class Inbox:
         self.versions[ref] = digest
         if self.baseline:
             return False
-        actionable = state == "CHANGES_REQUESTED" or not REACTION.fullmatch(" ".join(body.split()))
+        actionable = state == "CHANGES_REQUESTED" or not acknowledgement(body)
         self.observed |= actionable
         return actionable
 

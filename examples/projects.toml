@@ -20,7 +20,7 @@ features = ["review"] # Combine any of: "review", "issues", "feishu"
 # Common acknowledgements leave the session idle. Inline suggestions like > → >= trigger follow-up.
 # New findings reset the consecutive stall count, but the total repair limit still applies.
 # Pending developer replies keep their original commit if the branch moves.
-# A partial sync with new feedback puts any earlier merge notice on hold.
+# A partial sync holds the merge notice. Reactions alone need no new model call.
 # issue_repair_rounds = 4  # Max repair/dispute turns per Issue before human intervention
 # issue_retry_limit = 2    # Additional attempts per failed follow-up step
 # fork_approvals = { "42" = "0123456789abcdef0123456789abcdef01234567" }

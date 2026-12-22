@@ -355,7 +355,7 @@ class IssueCycle(unittest.TestCase):
         self.feedback_ready("gitlab")
         reply = {"id": 50, "body": "空输入仍有问题", "type": "DiscussionNote"}
         self.inline.append(reply)
-        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.tick(), "sync")
         for notes in self.issue_notes, self.request_notes:
             self.assertIn("暂缓合并", notes[-1]["body"])
         self.assertNotIn("note-50", self.state()["feedback"]["versions"])
@@ -371,7 +371,7 @@ class IssueCycle(unittest.TestCase):
         note = {"id": 51, "type": "DiffNote", "body": "负数越界", "updated_at": "2026-05-01T01:02:03Z"}
         self.post(self.request_notes, "缺少空输入检查")
         self.inline.append(note)
-        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.tick(), "sync")
         self.assertFalse(self.state()["findings"])
         self.assertNotIn("notes", self.state()["feedback"])
         self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
@@ -535,7 +535,7 @@ class IssueCycle(unittest.TestCase):
         for notes, thread in (("旧意见", "新意见"), ("新意见", "旧意见")):
             note["body"] = notes
             self.discussions[0]["notes"][0]["body"] = thread
-            self.assertEqual(self.tick(), "review")
+            self.assertEqual(self.tick(), "sync")
             self.assertEqual(self.state()["feedback"].get("notes"), before["feedback"].get("notes"))
             self.assertNotIn("note-51", self.state()["feedback"]["versions"])
             self.assertFalse(self.state()["findings"])
@@ -555,6 +555,7 @@ class IssueCycle(unittest.TestCase):
             "LGTM, thanks for the fix!", "LGTM, thanks for the fixes!", "Thank you very much!",
             "Thank you  very much!", "thanks\nfor the fixes", "非常感谢！",
             "LGTM — thanks for the fix!", "LGTM: thanks for the fix!", "🙇‍♂️", "🙇🏽‍♀️",
+            "LGTM - thanks for the fix!", "**LGTM**", "*LGTM* – __thanks__!", "- **感谢修复**",
         )
         for body in (*thanks, "Thank you for fixing this.", "感谢修复！", "Thanks so much for the updates."):
             self.post(self.request_notes, body)
@@ -693,6 +694,52 @@ class IssueCycle(unittest.TestCase):
         for notes in self.request_notes, self.issue_notes:
             self.assertIn("暂缓合并", notes[-1]["body"])
         self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in self.issue_notes))
+
+    def test_github_unavailable_review_lookup_revokes_previous_pass_and_recovers(self):
+        self.feedback_ready()
+        self.inline.append({"id": 87, "body": "边界条件不正确", "pull_request_review_id": 91})
+        self.assertEqual(self.tick(), "sync")
+        self.assertNotIn("inline-87", self.state()["feedback"]["versions"])
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        self.reviews.append({"id": 91, "state": "COMMENTED"})
+        self.threads[87] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["threads"], {"F1": 87})
+        self.assertEqual(len(self.threads[87]), 1)
+
+    def test_repeated_page_shift_then_only_reactions_restores_without_model(self):
+        self.feedback_ready()
+        self.inline.extend({"id": i, "body": "👍"} for i in range(100, 215))
+        pages = self.p.pages.side_effect
+
+        def moving(endpoint, **kw):
+            if endpoint.startswith("/pulls/16/comments"):
+                self.inline.pop(0)
+                return self.inline[:]
+            return pages(endpoint, **kw)
+
+        self.p.pages.side_effect = moving
+        self.assertEqual(self.tick(), "sync")
+        self.p.pages.side_effect = pages
+        self.assertEqual(self.tick(), "ready")
+        self.tick(queued=False)
+        self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-2]["body"])
+            self.assertIn("待人工合并", notes[-1]["body"])
+
+    def test_sync_hold_cannot_restore_approval_for_a_different_revision(self):
+        self.feedback_ready()
+        self.inline.append({"id": 87, "body": "边界条件", "pull_request_review_id": 91})
+        self.assertEqual(self.tick(), "sync")
+        self.inline.clear()
+        self.set_head(SECOND)
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.review.call_count, 2)
+        self.assertEqual(self.review.call_args.kwargs["revision"], SECOND)
 
     def test_github_unconfirmed_inline_review_holds_both_notices(self):
         self.feedback_ready()
@@ -859,6 +906,48 @@ class IssueCycle(unittest.TestCase):
         self.assertIn(THIRD, self.threads[71][2])
         self.assertNotIn("replies", self.state())
         self.assertEqual(self.solve.call_count, 2)
+
+    def test_mixed_review_delivery_retains_acknowledgement_but_not_stale_new_root(self):
+        self.feedback_ready()
+        self.inline.append({"id": 71, "body": "核对负数"})
+        self.threads[71] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.review.return_value = verdict(finding("负数", "F1", "fixed"), finding("新发现"))
+        self.p.discuss.side_effect = TimeoutError()
+        self.assertEqual(self.tick(), "repair")
+        self.assertEqual([n[0] for n in self.state()["outbox"]], ["F1", "F2"])
+        self.set_head(THIRD)
+        self.p.discuss.side_effect = self.discuss
+        self.review.return_value = verdict(finding("新发现", "F2", "fixed"), decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(len(self.threads[71]), 2)
+        self.assertIn("独立审查 F1 · 已核实解决", self.threads[71][-1])
+        self.assertIn(SECOND, self.threads[71][-1])
+        other = self.threads[self.state()["threads"]["F2"]]
+        self.assertEqual(len(other), 1)
+        self.assertIn(THIRD, other[0])
+        self.assertNotIn("replies", self.state())
+
+    def test_superseded_pass_keeps_thread_reply_but_discards_old_merge_notice(self):
+        self.feedback_ready()
+        self.inline.append({"id": 71, "body": "核对负数"})
+        self.threads[71] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.review.return_value = verdict(finding("负数", "F1", "fixed"), decision="approve")
+        self.p.discuss.side_effect = TimeoutError()
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual([n[0] for n in self.state()["outbox"]], ["F1", "request", "issue"])
+        self.set_head(THIRD)
+        self.p.discuss.side_effect = self.discuss
+        self.review.return_value = verdict(decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(len(self.threads[71]), 2)
+        self.assertIn(SECOND, self.threads[71][-1])
+        for notes in self.issue_notes, self.request_notes:
+            self.assertIn(THIRD, notes[-1]["body"])
+            self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in notes))
 
     def test_gitlab_pending_replies_keep_original_revision(self):
         self.resume_partial_replies("gitlab")

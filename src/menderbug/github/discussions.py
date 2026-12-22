@@ -184,11 +184,12 @@ def changes(project, iid, inbox):
             pending.add(ident)
             return
         if state not in ("CHANGES_REQUESTED", "COMMENTED", "APPROVED", "DISMISSED"):
-            raise ValueError("unconfirmed review state")
+            raise IncompleteFeedback("unconfirmed review state")
         pending.discard(ident)
         submitted.add(ident)
         ref = f"review-{ident}"
         if not inbox.baseline and ref not in inbox.versions and visible(row):
+            inbox.observed = True  # Inline backfill may be the only copy of a hidden draft.
             newly_submitted.add(ident)
         if inbox.take(ref, row, state) and state != "DISMISSED":
             inbox.add(ref, row)
@@ -255,6 +256,9 @@ def changes(project, iid, inbox):
         if ident is not None:
             ident = number(ident)
             if ident in pending or (ident not in submitted and f"review-{ident}" not in inbox.versions):
+                # A failed lookup must not leave a previous pass in effect.
+                # Do not advance the cursor or treat a draft as published.
+                inbox.observed = True
                 deferred.setdefault(ident, []).append(note)
                 continue
         inline(note)

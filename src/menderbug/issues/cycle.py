@@ -96,6 +96,7 @@ def poll(project, iid, rec, bot, assigned, issue=None):
         def revoke(state):
             current = state["issues"].get(iid, {}).get("cycle")
             if current == cycle:
+                _defer_replies(current)
                 current.update(phase="superseded", outbox=[])
 
         worker.update_state(project, revoke)
@@ -134,6 +135,20 @@ def poll(project, iid, rec, bot, assigned, issue=None):
 
 def _open(findings):
     return {key: row for key, row in findings.items() if row["status"] != "fixed"}
+
+
+def _defer_replies(c):
+    """Preserve developer evidence and replies to existing review threads only."""
+    if not c.get("outbox") or "replies" in c or c["phase"] not in ("review", "repair", "ready"):
+        return
+    # A batch may contain an acknowledgement, a new review root and an
+    # approval notice. Only the acknowledgement can follow its old thread.
+    keep = [row for row in c["outbox"] if row[0] in c["findings"]
+            and (c["phase"] == "review" or row[0] in c["threads"])]
+    if keep:
+        c["replies"] = {key: c[key] for key in ("head", "round", "sequence")}
+        c["replies"]["outbox"] = keep
+    c["outbox"] = []
 
 
 def _verified(proof, sha):
@@ -205,7 +220,7 @@ class Turn:
                 raise Stale
         if p.remote_branch_sha(self.rec["branch"]) != head:
             raise Stale
-        if not initial and p.conflicted(row) and self.c["phase"] in ("review", "repair", "ready", "pushing"):
+        if not initial and p.conflicted(row) and self.c["phase"] in ("sync", "review", "repair", "ready", "pushing"):
             raise Stale
         return row, head
 
@@ -245,7 +260,7 @@ class Turn:
             # Keep the last complete cursor. Revoke approval durably before
             # retrying, and never send a partial batch to the developer.
             body = "审查意见尚未同步完整，旧版通过结论已失效。请暂缓合并，等待重新核实。"
-            self.transition("review", [("request", body), ("issue", body)])
+            self.transition("sync", [("request", body), ("issue", body)])
             return True
         if not added:
             if before != c["feedback"]:
@@ -256,26 +271,11 @@ class Turn:
         if c["phase"] == "ready":
             body = "收到新的审查意见，旧版通过结论已失效。正在逐项核实，请暂缓合并。"
             self.transition("repair", [("request", body), ("issue", body)])
-        elif c["phase"] == "review":
+        elif c["phase"] in ("sync", "review"):
             self.transition("repair")
         else:
             self.save()
         return True
-
-    def defer_replies(self):
-        """Keep completed evidence when a revision change or pause replaces the outbox."""
-        c = self.c
-        if not c.get("outbox") or "replies" in c:
-            return
-        # A human fix can also arrive while the reviewer is acknowledging
-        # earlier fixes. Only resume those replies in already verified threads.
-        review_replies = c["phase"] == "repair" and all(key in c["threads"] for key, _ in c["outbox"])
-        if c["phase"] != "review" and not review_replies:
-            return
-        # Only finding replies survive. Request and Issue notices expire with the revision.
-        if all(target in c["findings"] for target, _ in c["outbox"]):
-            c["replies"] = {key: c[key] for key in ("head", "round", "sequence", "outbox")}
-            c["outbox"] = []
 
     @github_read_batch()
     def flush(self):
@@ -353,7 +353,7 @@ class Turn:
 
     def pause(self, reason, *, assignment=False, discussions=()):
         c = self.c
-        self.defer_replies()
+        _defer_replies(c)
         try:
             notes = self.project.issue_comments(self.iid)
             c["watermark"] = max((int(note["id"]) for note in notes), default=0)
@@ -569,15 +569,15 @@ class Turn:
         if c["phase"] == "pushing" and head == c["proposal"]["sha"]:
             self.complete_repair(c["proposal"])
         elif (head != c["head"] or c["phase"] == "superseded"
-              or (c["phase"] in ("ready", "review", "repair") and c.get("target")
+              or (c["phase"] in ("ready", "sync", "review", "repair") and c.get("target")
                   and _target(row) != c["target"])):
-            self.defer_replies()
+            _defer_replies(c)
             if c["phase"] == "pushing" and c.pop("count_on_confirmation", False):
                 # The parent moved again before read-back. Count the attempt
                 # conservatively but never claim that our candidate landed.
                 c["round"] += 1
             c.pop("target", None)
-            was_ready = c["phase"] in ("ready", "superseded")
+            was_ready = c["phase"] in ("ready", "sync", "superseded")
             if head != c["head"]:
                 c["stalled"] = False
                 c["after_repair"] = False
@@ -624,9 +624,17 @@ class Turn:
                 notices = [("request", "旧版通过结论已失效，分支冲突导致复审暂停。请先解决冲突。")]
             self.pause("源分支与目标分支冲突，请先解决冲突。", discussions=notices)
         self.flush()
-        if c["phase"] in ("review", "repair"):
+        if c["phase"] in ("sync", "review", "repair"):
             self.live()
             self.discover()
+            if c["phase"] == "sync":
+                # We only enter sync from a verified pass. A changed head, base
+                # or requirement took the normal review/pause path above.
+                self.live()
+                body = "### 独立审查通过，待人工合并\n\n讨论同步已恢复，未发现新问题。原提交和基准未改变，原审查结论仍有效。"
+                self.transition("ready", [("request", body), ("issue", body)])
+                self.flush()
+                return
             if c["phase"] == "review" and c.get("feedback_pending"):
                 self.transition("repair")
             if c["phase"] == "review":
