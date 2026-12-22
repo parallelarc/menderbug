@@ -18,7 +18,7 @@ from unittest.mock import patch
 from menderbug.codex_rpc import CodexRpcError, CodexThreadBusyError, TurnOutcome
 from menderbug.config import ProjectConfig, RuntimePaths
 from menderbug.coordinator import MB_SCRIPT_PATH, ProjectCoordinator
-from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue
+from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, GitLabProvider, Issue
 from menderbug.worktrees import prepare_dev_workspace, push_dev_commit, run_git, sync_bare_repo
 from tests.test_providers import _FakeHttpResponse
 
@@ -450,6 +450,53 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(run_git(["branch", "--format=%(refname:short)"], cwd=self.remote).splitlines(), ["main"])
         for iid in ("36", "37"):
             self.assertEqual(self.coord._get_task("issues", iid)["status"], "closed")
+
+    def test_locked_gitlab_mr_defers_cleanup_until_merged_or_closed(self) -> None:
+        cfg = replace(self.cfg, provider="gitlab")
+        provider = GitLabProvider(cfg)
+        provider._bot = self.owner
+        provider._default_branch = "main"
+        coord = ProjectCoordinator(cfg, provider, self.codex, self.paths)
+        self.addCleanup(coord.close)
+        bot = {"id": self.owner.id, "username": self.owner.login}
+        issue = {"iid": 36, "state": "opened", "assignees": [bot]}
+        mr = {
+            "iid": 37, "source_project_id": cfg.project_id, "target_project_id": cfg.project_id,
+            "source_branch": "menderbug/issue-36", "assignees": [bot],
+            "state": "locked", "merged_at": None, "closed_at": None,
+        }
+
+        workspace = self.paths.worktrees_dir / f"{cfg.key}-pr-37-review"
+        for terminal in ("merged", "closed"):
+            with self.subTest(terminal=terminal), patch("urllib.request.urlopen") as http:
+                initial = coord._update_task(
+                    "issues", "36", lambda rec: rec.update(
+                        status="active", next_actor="review", pr_number=37,
+                        dev_thread_id="dev", review_thread_id="review",
+                    ),
+                )
+                workspace.mkdir(exist_ok=True)
+                self.codex.archived.clear()
+                http.side_effect = [_FakeHttpResponse(200, issue), _FakeHttpResponse(200, mr)]
+                self.assertFalse(coord._step_issue(36))
+                self.assertEqual(coord._get_task("issues", "36"), initial)
+                self.assertEqual(self.codex.archived, [])
+                self.assertTrue(workspace.is_dir())
+                self.assertEqual([c.args[0].get_method() for c in http.call_args_list], ["GET", "GET"])
+
+                finished = dict(mr, state=terminal)
+                http.side_effect = [
+                    _FakeHttpResponse(200, issue), _FakeHttpResponse(200, finished), _FakeHttpResponse(204, None),
+                    _FakeHttpResponse(200, issue), _FakeHttpResponse(200, finished),
+                ]
+                coord._step_issue(36)
+                coord._step_issue(36)
+                self.assertEqual(coord._get_task("issues", "36")["status"], terminal)
+                self.assertEqual(self.codex.archived, ["dev", "review"])
+                self.assertFalse(workspace.exists())
+                deletes = [c.args[0].full_url for c in http.call_args_list if c.args[0].get_method() == "DELETE"]
+                project = f"{provider.base_api}/projects/{cfg.project_id}"
+                self.assertEqual(deletes, [f"{project}/repository/branches/menderbug%2Fissue-36"])
 
     def test_branch_delete_failure_preserves_archive_and_persisted_status(self) -> None:
         self.provider.issues[36] = Issue(36, "Task", "", "closed", "", self.owner, (self.owner,))

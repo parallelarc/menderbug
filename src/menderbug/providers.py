@@ -52,7 +52,7 @@ class ChangeRequest:
     number: int
     title: str
     body: str
-    state: str  # "open" | "closed" | "merged"
+    state: str  # Only "open" is actionable. "closed" and "merged" are terminal.
     merged: bool
     draft: bool
     head_sha: str
@@ -521,9 +521,10 @@ class GitLabProvider(BaseProvider):
         )
 
     def _parse_mr(self, row: dict) -> ChangeRequest:
-        raw_state = str(row.get("state") or "closed")
-        merged = raw_state == "merged" or bool(row.get("merged_at"))
-        state = "merged" if merged else ("open" if raw_state == "opened" else "closed")
+        # Preserve transient states such as "locked" so polling waits instead of deleting the branch.
+        state = str(row.get("state") or ("merged" if row.get("merged_at") else "unknown"))
+        if state == "opened":
+            state = "open"
         diff_refs = row.get("diff_refs") or {}
         head_sha = str(row.get("sha") or diff_refs.get("head_sha") or "")
         same_repo = (
@@ -535,7 +536,7 @@ class GitLabProvider(BaseProvider):
             title=str(row.get("title") or ""),
             body=str(row.get("description") or ""),
             state=state,
-            merged=merged,
+            merged=state == "merged",
             draft=bool(row.get("draft") or row.get("work_in_progress")),
             head_sha=head_sha,
             head_ref=str(row.get("source_branch") or ""),
