@@ -68,6 +68,8 @@
 
 <br clear="right">
 
+GitHub 首次连接或读取 GET 请求超时时，服务会等待 1 秒再重试一次。写入可能已经送达时，服务会先核对远端状态再决定是否补发。
+
 每个仓库在 `projects.toml` 中独立组合能力（加入 `"feishu"` 可按项目推送[飞书 / Lark 卡片](docs/configuration.md#飞书通知)）：
 
 ```toml

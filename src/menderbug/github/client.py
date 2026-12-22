@@ -49,6 +49,28 @@ class Page(list):
 
 
 def request(token, path, payload=None, method=None, cache=None):
+    read_only = payload is None and method in (None, "GET")
+    for attempt in range(1, 4):
+        try:
+            return _request_once(token, path, payload, method, cache)
+        except (TimeoutError, ssl.SSLEOFError) as exc:
+            # After request() starts only a read is safe to replay. Ambiguous
+            # writes go back to the caller for reconciliation by receipt.
+            before_send = getattr(exc, "before_send", False)
+            if not before_send and not read_only:
+                raise
+            if isinstance(exc, TimeoutError):
+                if attempt > 1:
+                    raise
+                log.warning("GITHUB_TIMEOUT_RETRY delay_seconds=%d", attempt)
+            else:
+                if not before_send or attempt == 3:
+                    raise
+                log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
+            time.sleep(attempt)
+
+
+def _request_once(token, path, payload, method, cache):
     quota = hashlib.sha256(token.encode()).digest()
     if BACKOFF.get(quota, 0) > time.time():
         error = RateLimited(BACKOFF[quota])
@@ -63,21 +85,13 @@ def request(token, path, payload=None, method=None, cache=None):
         headers["Authorization"] = "Bearer " + token
     if cache is not None and path in cache:
         headers["If-None-Match"] = cache[path][0]
-    # A TLS EOF during setup cannot have submitted a comment. After request()
-    # starts, leave ambiguous writes to the existing read-back and queue logic.
-    for attempt in range(1, 4):
-        conn = http.client.HTTPSConnection("api.github.com", timeout=30)
+    conn = http.client.HTTPSConnection("api.github.com", timeout=30)
+    try:
         try:
             conn.connect()
-            break
         except OSError as exc:
-            conn.close()
-            if not isinstance(exc, ssl.SSLEOFError) or attempt == 3:
-                exc.before_send = True
-                raise
-            log.warning("GITHUB_TLS_RETRY delay_seconds=%d", attempt)
-            time.sleep(attempt)
-    try:
+            exc.before_send = True
+            raise
         conn.request(
             method or ("GET" if payload is None else "POST"),
             path,

@@ -68,6 +68,8 @@ Keep the Issue assigned. Menderbug assigns its new same-repository PR/MR to the 
 
 <br clear="right">
 
+On GitHub, a first connection or GET timeout triggers a retry after one second. If a write may have reached GitHub, Menderbug checks the remote state before resending.
+
 Each repository combines capabilities per entry in `projects.toml` (add `"feishu"` for per-project [Feishu / Lark cards](docs/configuration.md#飞书通知)):
 
 ```toml
