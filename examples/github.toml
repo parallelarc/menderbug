@@ -1,5 +1,6 @@
 # Minimal GitHub repository configuration for Menderbug.
 # Only PRs and Issues explicitly assigned (Assign) to bot_login trigger work.
+# Reserve menderbug/issue-<number> for Issue tasks. Menderbug cleans up these branches on merge or closure.
 [[projects]]
 provider = "github"
 path = "owner/repo"

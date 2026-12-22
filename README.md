@@ -46,6 +46,8 @@ Work triggers only when an open Issue or non-draft same-repo PR/MR is **Assigned
   1. **Developer Veto / Hold Right**: `Dev` can refuse speculative nitpicks or out-of-scope requests (optionally pushing real bugfixes first with `--push`) and pause via `ask-human` for human judgment instead of piling on brittle patches;
   2. **Hard Round Circuit Breaker**: Automatic `Dev <-> Review` ping-pong stops after `max_rounds` (default `3`) and waits for the maintainer. Merging is always performed by a human.
 
+Menderbug reserves `menderbug/issue-<number>` for Issue work. It tries to delete that remote branch when the linked PR/MR merges or closes, or when the Issue closes before a PR/MR exists. New GitLab MRs also request source branch removal on merge. Cleanup skips the default branch and leaves standalone review branches alone.
+
 ## Quick Start
 
 Requires **Python 3.11+**, **Git**, and an authenticated local **Codex CLI**. Hand [INSTALL.md](INSTALL.md) to your local coding agent, or run directly:
