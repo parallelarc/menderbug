@@ -11,13 +11,13 @@ _EMPHASIS = re.compile(
     r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)(.{1,256}?)(?<!\s)\1(?!\w)", re.ASCII | re.DOTALL
 )
 _SHORTCODE = re.compile(r"(?<!\w):(?:[+-]1|[a-z][a-z0-9_+-]{0,63}):(?!\w)", re.ASCII)
-_EMOJI = re.compile(r"[\U0001F1E6-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793\u2B50\uFE0F\u200D]+")
+_EMOJI = re.compile(r"[\U0001F1E6-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793➡\u2B50\uFE0F\u200D]+")
 _VOTE = re.compile(r"(?<!\S)[+-]1(?!\S)")
 _SEPARATORS = str.maketrans({c: " " for c in ".,:;!?…–—，。！？、：；"})
-# Protect standalone operands before either punctuation or emoji are erased.
-_REPLACEMENT = re.compile(
-    rf"(?<!\S)[.,:;!?]+\s*(?:{_SHORTCODE.pattern}|{_EMOJI.pattern})\s*[.,:;!?]+(?!\S)", re.ASCII
-)
+# Normalize directional shortcodes before checking adjacent operands. Colons
+# belonging to other shortcodes are decoration, not punctuation operands.
+_ARROW = re.compile(r":(?:arrows?_\w+|(?:left|right|up|down|heavy|twisted)\w*_arrows?):")
+_REPLACEMENT = re.compile(r"[.,:;!?]\s*[➡🔀🔁🔂🔃🔄🔙🔚🔛🔜🔝]\ufe0f?\s*[.,:;!?]")
 _HAN_GAP = re.compile(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])")
 
 _ENGLISH = re.compile(
@@ -61,9 +61,9 @@ def acknowledgement(body):
     text = _EMPHASIS.sub(_unwrap, _BLOCK.sub("", text))
     # Pictographs can decorate a phrase. Keep their presence separately so
     # they never turn into words, numbers or operands in that phrase.
+    text, shortcodes = _SHORTCODE.subn(lambda m: "➡" if _ARROW.fullmatch(m[0]) else " ", text)
     if _REPLACEMENT.search(text):
         return False
-    text, shortcodes = _SHORTCODE.subn(" ", text)
     text, emoji = _EMOJI.subn(" ", text)
     text = text.translate(_SEPARATORS)
     text, votes = _VOTE.subn(" ", text)

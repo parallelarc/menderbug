@@ -87,11 +87,11 @@ class Inbox:
         self.versions = self.cursor.setdefault("versions", {})
         self.project = project
         self.clean = None
-        # Discovery and execution can contribute to the same developer turn.
-        self.remaining = MAX_FEEDBACK_BYTES - sum(
-            len(cycle["findings"][key]["detail"].encode("utf-8"))
-            for key in cycle.get("feedback_pending", ())
-        )
+        # An edit can arrive after other new notes in the same scan. Charge
+        # unchanged queued bodies only once we know which ones were replaced.
+        self.unchanged = {key: cycle["sources"][key] for key in cycle.get("feedback_pending", ())}
+        self.queued = {ref: key for key, ref in self.unchanged.items()}
+        self.remaining = MAX_FEEDBACK_BYTES
         self.added = False
         self.observed = False
 
@@ -125,28 +125,41 @@ class Inbox:
         _confirm(self.cursor, ref, digest)
         return True
 
+    def _charge(self, ref, detail):
+        self.remaining -= len(detail.encode("utf-8"))
+        if self.remaining < 0:
+            raise FeedbackTooLarge(ref)
+
+    def finish(self):
+        # Account by finding ID: older queues may contain several versions
+        # of one source, all of which would be sent to the developer.
+        for key, ref in self.unchanged.items():
+            self._charge(ref, self.cycle["findings"][key]["detail"])
+
     def add(self, ref, note, *, root=None, parent=None, path="", line=None, side="new"):
         if self.recovered(ref, note, root):
             return
         c = self.cycle
         if self.clean is None:
             self.clean = Evidence(self.project).clean
-        key = f"F{len(c['findings']) + 1}"
         detail = self.clean(note.get("body")) or "审查者请求修改，未附说明。"
         if parent and visible(parent):
             detail += "\n讨论原文：" + self.clean(parent.get("body"))
         # A digest covers the full body. Never mark a partial copy as read.
-        self.remaining -= len(detail.encode("utf-8"))
-        if self.remaining < 0:
-            raise FeedbackTooLarge(ref)
+        self._charge(ref, detail)
+        key = self.queued.pop(ref, None)
+        if key is None:
+            key = f"F{len(c['findings']) + 1}"
+            c.setdefault("sources", {})[key] = ref
+            c.setdefault("feedback_pending", []).append(key)
+        else:
+            del self.unchanged[key]
         c["findings"][key] = {
             "id": key, "status": "new", "sha": c["head"],
             "criterion": f"核实外部审查意见 {ref}", "detail": detail,
             "file": self.clean(path)[:300] or "请求讨论",
             "line": line if type(line) is int and line > 0 else 1, "side": side,
         }
-        c.setdefault("sources", {})[key] = ref
-        c.setdefault("feedback_pending", []).append(key)
         if root is not None:
             c["threads"][key] = root
         self.added = True
@@ -166,6 +179,7 @@ def sync(project, number, cycle):
         inbox = Inbox(project, staged)
         try:
             changes(project, int(number), inbox)
+            inbox.finish()
             break
         except PageShift:
             if attempt:

@@ -275,6 +275,15 @@ class Turn:
             body = "审查意见尚未同步完整，旧版通过结论已失效。请暂缓合并，等待重新核实。"
             self.transition("sync", [("request", body), ("issue", body)])
             return True
+        if (c["phase"] == "review" and c.get("feedback_pending")
+                and self.project.policy.issue_repair_rounds == 0
+                and c["history"] and c["history"][-1]["role"] == "maintainer"):
+            # An authorized member took the developer's turn. Sync edits
+            # first, then let acceptance verify every still-open finding.
+            del c["feedback_pending"]
+            c["after_repair"] = False
+            self.save()
+            return False
         if not added:
             if before != c["feedback"]:
                 self.save()
@@ -632,8 +641,8 @@ class Turn:
             c["issue_fp"] = worker.issue_fingerprint(p.issue(self.iid))
             c.pop("target", None)
             c.pop("dispute", None)
-            # Only complete_repair consumes pending feedback. Earlier answers
-            # awaiting review must not be sent to development a second time.
+            # Earlier answers awaiting review must not be sent to development
+            # a second time when another batch was queued before the pause.
             if not c.get("feedback_pending"):
                 c["after_repair"] = False
             c.update(round=0, stalled=False, watermark=int(note["id"]))
