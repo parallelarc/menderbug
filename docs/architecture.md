@@ -19,10 +19,22 @@ flowchart LR
 | `src/menderbug/config.py` | 解析 `projects.toml` 与私有 `.env`（强制 `0600`），管理 `state/` 与 `logs/` 路径及密钥脱敏。 |
 | `src/menderbug/providers.py` | GitHub 与 GitLab 统一 REST 接口适配，支持 `ETag` `304` 缓存、分页及可选的 GitHub HMAC Webhook 即时唤醒。 |
 | `src/menderbug/worktrees.py` | 维护无磁盘令牌的本地裸仓库缓存（`state/repos/`），为每个 `Dev` 与 `Review` 会话分配物理隔离的本地克隆工作区（`state/worktrees/`）。 |
-| `src/menderbug/codex_rpc.py` | 连接本机 `codex app-server`（优先复用 `proxy` 控制套接字，自动回退 `--stdio`），管理持久线程的 `thread/start`、`thread/name/set`、`thread/resume`、`turn/start`、`turn/interrupt` 与 `thread/archive`。 |
+| `src/menderbug/codex_rpc.py` | 连接本机 `codex app-server`（优先复用 `proxy` 控制套接字，自动回退 `--stdio`），管理持久线程的 `thread/start`、`thread/name/set`、`thread/resume`、`turn/start`、`turn/interrupt`、`thread/unsubscribe` 与 `thread/archive`。 |
 | `src/menderbug/mb.py` | 免安装纯标准库脚本（兼容 Python 3.9+），供 Agent 在沙箱工作区内通过 `.git/menderbug-mailbox` 指向的专属 `state/mailboxes/` 原子文件信箱调用 `context`、`deliver`、`review` 和 `ask-human`。 |
 | `src/menderbug/coordinator.py` | 核心单飞调度与状态机：按 `trusted_users` 提取唯一主控串、执行 `Single-Flight + Dirty` 事件合并、兑现 `Dev` 拒修挂起权（`ask-human`）以及 `max_rounds` 硬上限熔断。 |
 | `src/menderbug/__main__.py` | 命令行入口：常驻服务、只读预检 `--check` 与标准输入导密 `secret`。 |
+
+## 会话写锁与恢复
+
+Issue 开发、关联 PR/MR 审查和独立审查共用同一套回合逻辑。协调器取得线程 ID 后，在进入回合前保存 ID 并清除等锁状态。回合完成、被打断或抛出异常时，`finally` 都会调用 `thread/unsubscribe` 释放写锁。退订时线程已卸载、已退订或连接中断，均保留原回合结果。归档仍由任务终态触发。
+
+恢复已有会话时，`thread/resume` 的错误决定后续动作。
+
+| 错误 | 处理 |
+| :--- | :--- |
+| `already has an active writer` | 客户端抛出携带原线程 ID 的 `CodexThreadBusyError`。协调器记录[等锁状态](operations.md#会话等待写锁)，保留待办任务，结束本次调度并等待下次轮询。 |
+| 会话记录缺失（`no rollout found` 或 `not found`） | 调用 `thread/start` 创建替代会话并保存新 ID。 |
+| 超时、断连等其他 RPC 错误 | 保留原 ID，交给已有的失败计数与重试逻辑。 |
 
 ## 项目回归测试
 

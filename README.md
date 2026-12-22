@@ -29,7 +29,7 @@
 
 Menderbug replaces brittle container-in-container JSON harnesses with a **thin deterministic coordinator + full native Codex threads** (~1,800 lines of zero-dependency Python):
 
-1. **Live `Codex.app` Visibility**: Every `Dev Agent` and `Review Agent` is a persistent native thread on your local `codex app-server`—preserving all your local Skills, `AGENTS.md` conventions, and subagent capabilities. Open `Codex.app` anytime to watch live reasoning, searches, test runs, and diffs; threads auto-archive once merged or closed.
+1. **Live `Codex.app` Visibility**: Every `Dev Agent` and `Review Agent` is a persistent native thread on your local `codex app-server`—preserving all your local Skills, `AGENTS.md` conventions, and subagent capabilities. Watch searches, tests, and diffs in `Codex.app`. Menderbug releases the writer lock after each turn so you can continue in the desktop app. While the app holds the lock, Menderbug retries the same thread on each poll and preserves its history. Threads auto-archive on merge or closure.
 2. **Whitelisted Control Thread (Physical Prompt-Injection Defense)**: Stranger comments never enter model context. Agents run in `workspace-write` sandboxes without platform tokens in `.git/config` or env, reading purified context from `trusted_users` and submitting actions exclusively through the zero-install stdlib script `mb.py`.
 3. **Isolated Workspaces & Single-Flight Coalescing**: `Dev` and `Review` operate in separate local Git clones backed by a token-free bare cache, serialized per task via `Single-Flight + Dirty` event coalescing.
 

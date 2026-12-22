@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import time
 from typing import Callable
 import unittest
 
-from menderbug.codex_rpc import TurnOutcome
+from menderbug.codex_rpc import CodexRpcError, CodexThreadBusyError, TurnOutcome
 from menderbug.config import ProjectConfig, RuntimePaths
 from menderbug.coordinator import MB_SCRIPT_PATH, ProjectCoordinator
 from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue
@@ -155,6 +157,8 @@ class ScriptedCodex:
 
     def __init__(self) -> None:
         self.threads: dict[str, dict] = {}
+        self.busy: set[str] = set()
+        self.unsubscribed: list[str] = []
         self.archived: list[str] = []
         self.turns: list[tuple[str, str, Path, str]] = []  # (thread_id, title, cwd, prompt)
         self.handlers: list[Callable[[str, Path, Callable[[list[str]], subprocess.CompletedProcess[str]]], None]] = []
@@ -169,6 +173,8 @@ class ScriptedCodex:
         writable_roots: list[Path] | None = None,
         network_access: bool = False,
     ) -> str:
+        if thread_id and thread_id in self.busy:
+            raise CodexThreadBusyError(thread_id)
         if thread_id and thread_id in self.threads:
             self.threads[thread_id]["cwd"] = cwd
             return thread_id
@@ -227,6 +233,9 @@ class ScriptedCodex:
         if isinstance(handler_ret, TurnOutcome):
             return handler_ret
         return TurnOutcome(thread_id=thread_id, turn_id=f"turn-{len(self.turns)}", status="completed")
+
+    def unsubscribe_thread(self, thread_id: str) -> None:
+        self.unsubscribed.append(thread_id)
 
     def archive_thread(self, thread_id: str | None) -> None:
         if thread_id:
@@ -354,6 +363,7 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.codex.handlers.extend([dev_turn_1, review_turn_1, dev_turn_2, review_turn_2])
         self.coord.poll_once(sync=True)
         self.assertEqual(len(self.codex.turns), 4)
+        self.assertEqual(self.codex.unsubscribed, [turn[0] for turn in self.codex.turns])
         # Dev thread (1) and Review thread (2) were reused across rounds!
         self.assertEqual(self.codex.turns[0][0], self.codex.turns[2][0])
         self.assertEqual(self.codex.turns[1][0], self.codex.turns[3][0])
@@ -711,6 +721,76 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(len(pr30_reviews), 1)
         self.assertEqual(len(pr31_reviews), 0)
 
+    def test_busy_issue_and_standalone_review_wait_for_original_threads(self) -> None:
+        issue = self.provider.issues[32] = Issue(
+            iid=32, title="Busy", body="Spec", state="open", url="", author=self.owner, assignees=(self.owner,)
+        )
+        pr = self.provider.find_or_create_request("main", "main", "Standalone", "")
+        tasks = [("issues", "32", "dev_thread_id"), ("reviews", str(pr.number), "review_thread_id")]
+        busy_keys = {"busy_thread_id", "busy_since", "busy_count"}
+
+        # Both turns are interrupted, leaving work pending on saved threads.
+        def interrupt(_title: str, _cwd: Path, _call_mb: Callable) -> TurnOutcome:
+            return TurnOutcome(self.codex.turns[-1][0], "turn", "interrupted", interrupted=True)
+
+        self.codex.handlers.extend([interrupt, interrupt])
+        self.coord.poll_once(sync=True)
+        ids = [self.coord._get_task(bucket, key)[field] for bucket, key, field in tasks]
+        self.assertEqual(self.codex.unsubscribed, ids)
+        self.codex.busy.update(ids)
+        first_seen = {}
+        for count in range(1, 6):
+            self.coord.poll_once(sync=True)
+            for (bucket, key, field), tid in zip(tasks, ids):
+                rec = self.coord._get_task(bucket, key)
+                self.assertEqual(rec[field], tid)
+                self.assertEqual(rec["busy_thread_id"], tid)
+                self.assertEqual(rec["busy_count"], count)
+                self.assertEqual(datetime.fromisoformat(rec["busy_since"]).utcoffset(), timedelta(0))
+                self.assertEqual(rec["busy_since"], first_seen.setdefault(tid, rec["busy_since"]))
+                self.assertEqual(rec["status"], "active")
+                self.assertEqual(rec.get("errors", 0), 0)
+                self.assertNotIn("failed_signature", rec)
+            self.assertEqual(self.coord._get_task("issues", "32")["next_actor"], "dev")
+            self.assertNotIn("last_reviewed_sha", self.coord._get_task("reviews", str(pr.number)))
+        self.assertFalse(self.provider.list_issue_comments(32))
+        self.assertFalse(self.provider.list_request_comments(pr.number))
+        self.assertEqual(len(self.codex.turns), 2)
+        self.assertEqual(self.codex.unsubscribed, ids)
+
+        resumed = []
+
+        def resume(title: str, _cwd: Path, call_mb: Callable) -> None:
+            bucket, key, _ = tasks[len(resumed)]
+            resumed.append(self.coord._get_task(bucket, key))
+            if "[Review]" in title:
+                call_mb(["review", "--approve", "-m", "LGTM"])
+
+        self.codex.busy.clear()
+        self.codex.handlers.extend([resume, resume])
+        self.coord.poll_once(sync=True)
+        self.assertEqual([turn[0] for turn in self.codex.turns], ids * 2)
+        self.assertEqual(self.codex.unsubscribed, ids * 2)
+        self.assertEqual(len(resumed), 2)
+        for rec in resumed:
+            self.assertTrue(busy_keys.isdisjoint(rec))
+        self.assertEqual(self.coord._get_task("issues", "32")["next_actor"], "human")
+        self.assertEqual(self.coord._get_task("reviews", str(pr.number))["last_reviewed_sha"], pr.head_sha)
+
+        # Closing a task while the desktop still owns its thread also clears the wait.
+        self.provider.add_comment(issue_iid=32, author=self.owner, body="Follow up")
+        self.provider.add_comment(pr_number=pr.number, author=self.owner, body="Review again")
+        self.codex.busy.update(ids)
+        self.coord.poll_once(sync=True)
+        for bucket, key, _ in tasks:
+            self.assertEqual(self.coord._get_task(bucket, key)["busy_count"], 1)
+        self.provider.issues[32] = replace(issue, state="closed")
+        self.provider.requests[pr.number] = replace(pr, state="merged", merged=True)
+        self.coord.poll_once(sync=True)
+        self.assertEqual(self.codex.archived, ids)
+        for bucket, key, _ in tasks:
+            self.assertTrue(busy_keys.isdisjoint(self.coord._get_task(bucket, key)))
+
     def test_codex_failed_turn_retries_three_times_then_holds_with_notice(self) -> None:
         self.provider.issues[42] = Issue(
             iid=42, title="Transient Codex failure", body="Spec", state="open", url="", author=self.owner, assignees=(self.owner,)
@@ -719,7 +799,10 @@ class WorkflowIntegrationTests(unittest.TestCase):
         def fail_turn(_t: str, _cwd: Path, _call_mb: Callable) -> TurnOutcome:
             return TurnOutcome(thread_id="t", turn_id="turn-fail", status="failed", error="upstream 502")
 
-        self.codex.handlers.extend([fail_turn, fail_turn, fail_turn])
+        def disconnected(_t: str, _cwd: Path, _call_mb: Callable) -> None:
+            raise CodexRpcError("connection closed")
+
+        self.codex.handlers.extend([fail_turn, disconnected, fail_turn])
 
         self.coord.poll_once(sync=True)
         rec1 = self.coord._get_task("issues", "42")
@@ -738,6 +821,7 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(rec3["status"], "hold")
         self.assertEqual(rec3["next_actor"], "human")
         self.assertEqual(len(self.codex.turns), 3)
+        self.assertEqual(self.codex.unsubscribed, [rec1["dev_thread_id"]] * 3)
         issue_bodies = "\n".join(c.body for c in self.provider.list_issue_comments(42))
         self.assertIn("执行异常已挂起", issue_bodies)
 

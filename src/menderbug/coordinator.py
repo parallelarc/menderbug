@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
 import threading
-from typing import Callable
+from typing import Callable, Literal
 
 from menderbug import mb as mb_module
-from menderbug.codex_rpc import CodexAppClient, CodexRpcError
+from menderbug.codex_rpc import CodexAppClient, CodexRpcError, CodexThreadBusyError, TurnOutcome
 from menderbug.config import ProjectConfig, RuntimePaths, redact_secrets
 from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue, ProviderError
 from menderbug.worktrees import (
@@ -49,6 +50,12 @@ class _TaskSlot:
     lock: threading.Lock = field(default_factory=threading.Lock)
     running: bool = False
     dirty: bool = False
+
+
+def _clear_thread_busy(rec: dict) -> None:
+    rec.pop("busy_thread_id", None)
+    rec.pop("busy_since", None)
+    rec.pop("busy_count", None)
 
 
 def _is_bot_author(author: Actor, bot: Actor) -> bool:
@@ -364,6 +371,16 @@ class ProjectCoordinator:
     def _clean(self, text: str) -> str:
         return redact_secrets(text, (self.config.token, self.config.webhook_secret))
 
+    def _record_thread_busy(self, bucket: str, key: str, thread_id: str) -> None:
+        def _busy(r: dict) -> None:
+            if r.get("busy_thread_id") != thread_id:
+                r["busy_thread_id"] = thread_id
+                r["busy_since"] = datetime.now(UTC).isoformat()
+                r["busy_count"] = 0
+            r["busy_count"] += 1
+
+        self._update_task(bucket, key, _busy)
+
     def _archive_and_cleanup_issue(self, iid: int, terminal_status: str) -> None:
         key = str(iid)
         rec = self._get_task("issues", key)
@@ -372,7 +389,12 @@ class ProjectCoordinator:
         remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-issue-{iid}-dev", self.paths)
         if rec.get("pr_number"):
             remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-pr-{rec['pr_number']}-review", self.paths)
-        self._update_task("issues", key, lambda r: r.update(status=terminal_status, next_actor="none"))
+
+        def _finish(r: dict) -> None:
+            _clear_thread_busy(r)
+            r.update(status=terminal_status, next_actor="none")
+
+        self._update_task("issues", key, _finish)
 
     def _decide_issue_actor(
         self,
@@ -518,6 +540,9 @@ class ProjectCoordinator:
                 cont = False
             self._update_task("issues", key, lambda r: r.pop("errors", None))
             return cont
+        except CodexThreadBusyError as exc:
+            self._record_thread_busy("issues", key, exc.thread_id)
+            return False
         except (CodexRpcError, GitWorkspaceError, ProviderError) as exc:
             updated = self._update_task(
                 "issues", key, lambda r: r.update(errors=int(r.get("errors", 0)) + 1)
@@ -685,6 +710,51 @@ class ProjectCoordinator:
         body_first = (str(req.get("body") or "").strip().splitlines() or [""])[0].strip(" #*-")
         return body_first[:120] or fallback
 
+    def _run_agent_turn(
+        self,
+        bucket: str,
+        key: str,
+        *,
+        role: Literal["dev", "review"],
+        title: str,
+        workspace: Path,
+        prompt: str,
+        handle_rpc: Callable[[dict], dict],
+        should_interrupt: Callable[[], bool],
+    ) -> TurnOutcome:
+        """Hold the thread subscription only while preparing and running this turn."""
+        rec = self._get_task(bucket, key)
+        mailbox = ensure_mailbox_dirs(self.paths, workspace)
+        thread_field = f"{role}_thread_id"
+        thread_id = self.codex.ensure_thread(
+            rec.get(thread_field),
+            title=title,
+            cwd=workspace,
+            instructions=dev_instructions(self.config) if role == "dev" else review_instructions(self.config),
+            writable_roots=[mailbox],
+            network_access=self.config.network_access,
+        )
+        try:
+            def _ready(r: dict) -> None:
+                r[thread_field] = thread_id
+                _clear_thread_busy(r)
+                if bucket == "reviews":
+                    r["status"] = "active"
+
+            if thread_id != rec.get(thread_field) or "busy_thread_id" in rec or bucket == "reviews":
+                self._update_task(bucket, key, _ready)
+            return self.codex.run_turn(
+                thread_id,
+                cwd=workspace,
+                prompt=prompt,
+                network_access=self.config.network_access,
+                writable_roots=[mailbox],
+                on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
+                should_interrupt=should_interrupt,
+            )
+        finally:
+            self.codex.unsubscribe_thread(thread_id)
+
     def _run_issue_dev_turn(self, iid: int, issue: Issue, pr: ChangeRequest | None, rec: dict) -> bool:
         key = str(iid)
         base_branch = pr.base_ref if pr is not None and pr.base_ref else self.provider.default_branch
@@ -701,18 +771,6 @@ class ProjectCoordinator:
             feature_branch=feature_branch,
             bot_login=bot_login,
         )
-        mailbox = ensure_mailbox_dirs(self.paths, workspace)
-
-        thread_id = self.codex.ensure_thread(
-            rec.get("dev_thread_id"),
-            title=f"[Dev] {self.config.path} #{iid}",
-            cwd=workspace,
-            instructions=dev_instructions(self.config),
-            writable_roots=[mailbox],
-            network_access=self.config.network_access,
-        )
-        if thread_id != rec.get("dev_thread_id"):
-            self._update_task("issues", key, lambda r: r.update(dev_thread_id=thread_id))
 
         # Only `context` reads advance `max_comment_seen`—never our own outbound comment IDs!
         turn_state = {"acted": False, "max_comment_seen": int(rec.get("dev_seen_comment_id", 0))}
@@ -936,13 +994,14 @@ class ProjectCoordinator:
             f"Issue #{iid} 主控串有新动态（当前自动交手轮次 {round_num}/{self.config.max_rounds}）。\n"
             f"请先运行 `python3 {MB_SCRIPT_PATH} context` 获取净化后的最新需求与讨论，完成后通过同一脚本提交结果（若维护者仅致谢或无需改动，直接结束即可）。"
         )
-        outcome = self.codex.run_turn(
-            thread_id,
-            cwd=workspace,
+        outcome = self._run_agent_turn(
+            "issues",
+            key,
+            role="dev",
+            title=f"[Dev] {self.config.path} #{iid}",
+            workspace=workspace,
             prompt=prompt,
-            network_access=self.config.network_access,
-            writable_roots=[mailbox],
-            on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
+            handle_rpc=handle_rpc,
             should_interrupt=check_unassigned,
         )
 
@@ -982,18 +1041,6 @@ class ProjectCoordinator:
             base_branch=base_branch,
             bot_login=bot_login,
         )
-        mailbox = ensure_mailbox_dirs(self.paths, workspace)
-
-        thread_id = self.codex.ensure_thread(
-            rec.get("review_thread_id"),
-            title=f"[Review] {self.config.path} {self.config.mr_kind} #{pr.number}",
-            cwd=workspace,
-            instructions=review_instructions(self.config),
-            writable_roots=[mailbox],
-            network_access=self.config.network_access,
-        )
-        if thread_id != rec.get("review_thread_id"):
-            self._update_task("issues", key, lambda r: r.update(review_thread_id=thread_id))
 
         turn_state = {"acted": False, "max_comment_seen": int(rec.get("review_seen_comment_id", 0))}
 
@@ -1149,13 +1196,14 @@ class ProjectCoordinator:
             f"请审查 {self.config.mr_kind} #{pr.number}（待审提交 `{head_sha[:12]}`，第 {next_round}/{self.config.max_rounds} 轮）。\n"
             f"请先运行 `python3 {MB_SCRIPT_PATH} context` 获取需求与主控串讨论，核查代码与测试后通过该脚本提交审查结论。"
         )
-        outcome = self.codex.run_turn(
-            thread_id,
-            cwd=workspace,
+        outcome = self._run_agent_turn(
+            "issues",
+            key,
+            role="review",
+            title=f"[Review] {self.config.path} {self.config.mr_kind} #{pr.number}",
+            workspace=workspace,
             prompt=prompt,
-            network_access=self.config.network_access,
-            writable_roots=[mailbox],
-            on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
+            handle_rpc=handle_rpc,
             should_interrupt=check_stale,
         )
 
@@ -1184,7 +1232,12 @@ class ProjectCoordinator:
         if pr.state in ("merged", "closed"):
             self.codex.archive_thread(rec.get("review_thread_id"))
             remove_workspace(self.paths.worktrees_dir / f"{self.config.key}-pr-{number}-review", self.paths)
-            self._update_task("reviews", key, lambda r: r.update(status=pr.state))
+
+            def _finish(r: dict) -> None:
+                _clear_thread_busy(r)
+                r.update(status=pr.state)
+
+            self._update_task("reviews", key, _finish)
             return False
 
         if not self._pr_is_eligible(pr) or not self.provider.is_trusted_login(pr.author.login):
@@ -1225,17 +1278,6 @@ class ProjectCoordinator:
                 base_branch=base_branch,
                 bot_login=self.provider.bot_actor().login,
             )
-            mailbox = ensure_mailbox_dirs(self.paths, workspace)
-            thread_id = self.codex.ensure_thread(
-                rec.get("review_thread_id"),
-                title=f"[Review] {self.config.path} {self.config.mr_kind} #{number}",
-                cwd=workspace,
-                instructions=review_instructions(self.config),
-                writable_roots=[mailbox],
-                network_access=self.config.network_access,
-            )
-            self._update_task("reviews", key, lambda r: r.update(review_thread_id=thread_id, status="active"))
-
             turn_state = {
                 "acted": False,
                 "max_comment_seen": int(rec.get("review_seen_comment_id", 0)),
@@ -1318,15 +1360,19 @@ class ProjectCoordinator:
                 f"请审查独立指派的 {self.config.mr_kind} #{number}（提交 `{head_sha[:12]}`）。\n"
                 f"请先运行 `python3 {MB_SCRIPT_PATH} context` 查看上下文，完成后通过该脚本发布审查结论。"
             )
-            outcome = self.codex.run_turn(
-                thread_id,
-                cwd=workspace,
+            outcome = self._run_agent_turn(
+                "reviews",
+                key,
+                role="review",
+                title=f"[Review] {self.config.path} {self.config.mr_kind} #{number}",
+                workspace=workspace,
                 prompt=prompt,
-                network_access=self.config.network_access,
-                writable_roots=[mailbox],
-                on_tick=lambda: self._service_mailbox_once(mailbox, handle_rpc),
+                handle_rpc=handle_rpc,
                 should_interrupt=check_stale,
             )
+        except CodexThreadBusyError as exc:
+            self._record_thread_busy("reviews", key, exc.thread_id)
+            return False
         except (CodexRpcError, GitWorkspaceError, ProviderError) as exc:
             log.warning("Standalone review #%d transient failure (%s)", number, exc)
             self._update_task(
