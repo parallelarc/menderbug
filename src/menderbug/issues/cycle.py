@@ -4,6 +4,7 @@ import logging
 import subprocess
 import time
 
+from menderbug.github.client import read_batch as github_read_batch
 from menderbug.issues import agent, feedback, worker, workspace
 from menderbug.issues.messages import check_outbound_field, safe_outbound_text
 from menderbug.projects import Failure, is_draft, row_assignees
@@ -276,6 +277,7 @@ class Turn:
             c["replies"] = {key: c[key] for key in ("head", "round", "sequence", "outbox")}
             c["outbox"] = []
 
+    @github_read_batch()
     def flush(self):
         """Persist the entire decision before posting. Reconcile lost responses by author and body."""
         c, p = self.c, self.project

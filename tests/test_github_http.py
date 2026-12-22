@@ -37,6 +37,42 @@ class GitHubTransport(unittest.TestCase):
         self.sleep.assert_called_once_with(1)
         self.assertEqual(self.connect.call_count, 2)
 
+    def test_batch_reuses_transport_only_and_keeps_writes_separate(self):
+        response = self.first.getresponse.return_value
+        response.will_close = False
+        response.read.side_effect = [b'{"id": 1}', b'{"id": 2}']
+        with client.read_batch():
+            self.assertEqual(client.request("stub", "/pulls/1"), {"id": 1})
+            self.assertEqual(client.request("stub", "/comments", {}), {"id": 23})
+            self.assertEqual(client.request("stub", "/pulls/1"), {"id": 2})
+            self.first.close.assert_not_called()
+        self.first.connect.assert_called_once()
+        self.assertEqual(self.first.request.call_count, 2)
+        self.assertEqual(self.next.request.call_args.args[0], "POST")
+        self.first.close.assert_called_once()
+        self.next.close.assert_called_once()
+
+    def test_stale_batch_connection_reopens_only_for_a_read(self):
+        self.first.getresponse.return_value.will_close = False
+        with client.read_batch():
+            client.request("stub", "/comments")
+            self.first.getresponse.side_effect = client.http.client.RemoteDisconnected()
+            self.assertEqual(client.request("stub", "/pulls/1"), {"id": 23})
+        self.assertEqual(self.first.request.call_count, 2)
+        self.first.close.assert_called_once()
+        self.next.request.assert_called_once()
+
+    def test_batch_never_shares_connections_between_tokens_or_after_exit(self):
+        self.first.getresponse.return_value.will_close = False
+        self.next.getresponse.return_value.will_close = False
+        with self.assertRaises(ValueError), client.read_batch():
+            client.request("first", "/user")
+            client.request("second", "/user")
+            raise ValueError("interrupt delivery")
+        self.first.close.assert_called_once()
+        self.next.close.assert_called_once()
+        self.assertEqual(self.connect.call_count, 2)
+
     def test_write_connection_timeout_is_safe_before_request(self):
         self.first.connect.side_effect = TimeoutError
         self.assertEqual(client.request("stub", "/comments", {"body": "test"}), {"id": 23})
