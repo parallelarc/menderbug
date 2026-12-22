@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -25,8 +26,13 @@ from tests.test_workflow import InMemoryProvider, ScriptedCodex, _init_seed_remo
 
 class CliAndEdgeWorkflowTests(unittest.TestCase):
     def test_secret_init_token_import_and_preflight_check(self) -> None:
+        feishu_calls = []
+
         def fake_urlopen(req: urllib.request.Request, timeout: float = 20.0) -> _FakeHttpResponse:
             path = urllib.parse.urlsplit(req.full_url).path
+            if req.host == "chat.example.test":
+                feishu_calls.append(path)
+                return _FakeHttpResponse(200, {"code": 0, "tenant_access_token": "fake-tenant-token"})
             if path == "/user":
                 return _FakeHttpResponse(200, {"id": 1, "login": "parallelarc"})
             if path == "/repos/parallelarc/menderbug":
@@ -43,6 +49,16 @@ class CliAndEdgeWorkflowTests(unittest.TestCase):
                 fake_stdin.isatty = lambda: False  # type: ignore[attr-defined]
                 with patch("sys.stdin", fake_stdin):
                     self.assertEqual(main(["secret", "token", "github", "42"]), 0)
+                for kind, value in (("app-id", "app"), ("app-secret", "fake-app-secret"),
+                                    ("receive-id", "oc_example"), ("host", "chat.example.test")):
+                    with patch("sys.stdin", io.StringIO(value)):
+                        self.assertEqual(main(["secret", "feishu", kind]), 0)
+                with patch("sys.stdin", io.StringIO("updated")):
+                    self.assertEqual(main(["secret", "feishu", "app-id"]), 1)
+                with patch("sys.stdin", io.StringIO("updated")):
+                    self.assertEqual(main(["secret", "feishu", "app-id", "--replace"]), 0)
+                with patch("sys.stdin.isatty", return_value=True):
+                    self.assertEqual(main(["secret", "feishu", "app-secret", "--replace"]), 2)
 
             (root / "projects.toml").write_text(
                 """
@@ -58,8 +74,11 @@ api_base_url = "http://api.test"
             )
             mock_codex = CodexAppClient(command=[sys.executable, "-u", "-c", MOCK_SERVER_CODE])
             try:
-                with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen), patch.dict(os.environ, {"NO_PROXY": "old.test"}):
                     results = run_preflight(root, codex_client=mock_codex)
+                    self.assertIn("chat.example.test", os.environ["NO_PROXY"].split(","))
+                    self.assertIn("old.test", os.environ["NO_PROXY"].split(","))
+                self.assertEqual(feishu_calls, ["/open-apis/auth/v3/tenant_access_token/internal"])
                 self.assertEqual(len(results), 1)
                 self.assertEqual(results[0]["key"], "github-42")
                 self.assertEqual(results[0]["bot"], "parallelarc")

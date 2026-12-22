@@ -6,6 +6,7 @@ Menderbug 采用 **「极薄协调外壳（Thin Harness）+ 宿主机原生持�
 flowchart LR
     GH["GitHub / GitLab API"] <-->|"白名单拉取 & 代发评论/Push"| Coord["ProjectCoordinator<br/>(单飞锁 + 3 轮硬熔断)"]
     Coord <-->|"JSON-RPC 2.0"| AppSrv["本机 codex app-server<br/>(Codex.app 实时同步)"]
+    Coord -->|"可选：异步通知维护者"| Feishu["飞书 / Lark 自建应用"]
     AppSrv --> Dev["[Dev] 持久会话<br/>独立克隆工作区"]
     AppSrv --> Rev["[Review] 持久会话<br/>独立检出工作区"]
     Dev <-->|"mb.py (文件信箱)"| Coord
@@ -17,6 +18,7 @@ flowchart LR
 | 文件 | 职责 |
 | :--- | :--- |
 | `src/menderbug/config.py` | 解析 `projects.toml` 与私有 `.env`（强制 `0600`），管理 `state/` 与 `logs/` 路径及密钥脱敏。 |
+| `src/menderbug/feishu.py` | 宿主机飞书客户端：线程安全缓存并提前刷新租户令牌，令牌失效时重试一次。协调器为每个项目串行异步发送，Codex 子进程不继承 `FEISHU_*`。 |
 | `src/menderbug/providers.py` | GitHub 与 GitLab 统一 REST 接口适配，支持 `ETag` `304` 缓存、分页及可选的 GitHub HMAC Webhook 即时唤醒。 |
 | `src/menderbug/worktrees.py` | 维护无磁盘令牌的本地裸仓库缓存（`state/repos/`），为每个 `Dev` 与 `Review` 会话分配物理隔离的本地克隆工作区（`state/worktrees/`）。 |
 | `src/menderbug/codex_rpc.py` | 连接本机 `codex app-server`（优先复用 `proxy` 控制套接字，自动回退 `--stdio`），管理持久线程的 `thread/start`、`thread/name/set`、`thread/resume`、`turn/start`、`turn/interrupt`、`thread/unsubscribe` 与 `thread/archive`。 |
@@ -40,6 +42,7 @@ Issue 开发、关联 PR/MR 审查和独立审查共用同一套回合逻辑。�
 
 运行 `./tests/run` 执行 `tests/` 下的全部离线测试：
 - `tests/test_config.py`：配置校验、`.env` 权限检查与凭证脱敏；
+- `tests/test_feishu.py`：内存 HTTP 桩验证租户令牌缓存、失效重试、消息格式及错误脱敏；
 - `tests/test_providers.py`：GitHub `ETag`/分页/Webhook 与 GitLab 保密过滤/系统备注过滤；
 - `tests/test_codex_rpc.py`：`codex app-server` JSON-RPC 握手、交错通知、审批自动拒绝与中途打断；
 - `tests/test_workflow.py`：基于真实本地 Git 仓库与 `mb.py` 子进程的端到端双 Agent 交付、路人提示词注入拦截、开发拒修挂起（`ask-human --push`）、致谢静默休眠、轮次熔断与并发单飞合并；

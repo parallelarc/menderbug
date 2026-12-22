@@ -60,3 +60,16 @@ PYTHONPATH=src python3 -m menderbug
 ```
 
 Run offline regression tests anytime with `./tests/run`.
+
+## Optional Feishu / Lark alerts
+
+Use a self-built app with permission to message the intended recipient. Import its settings once for all repositories:
+
+```sh
+PYTHONPATH=src python3 -m menderbug secret feishu app-id < /private/path/app-id
+PYTHONPATH=src python3 -m menderbug secret feishu app-secret < /private/path/app-secret
+PYTHONPATH=src python3 -m menderbug secret feishu receive-id < /private/path/receive-id
+PYTHONPATH=src python3 -m menderbug --check
+```
+
+`--check` verifies app authentication without sending a message. The host only notifies you when an agent asks for a decision, a review awaits manual merge, a Codex.app write lock persists for `busy_notify_seconds` (default `120`), or the round limit or three consecutive failures pause a task. Routine handoffs and retries stay silent. Set `feishu_notify = false` to opt a repository out. See [configuration](docs/configuration.md#飞书应用通知) for recipient types, Lark hosts and per-project overrides.

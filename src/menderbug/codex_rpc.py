@@ -19,7 +19,7 @@ from menderbug import __version__
 log = logging.getLogger("menderbug.codex")
 
 PROFILE_ID = "menderbug"
-_SCRUB_ENV_PREFIXES = ("GITHUB_", "GITLAB_", "GH_", "GLAB_", "MENDERBUG_")
+_SCRUB_ENV_PREFIXES = ("GITHUB_", "GITLAB_", "GH_", "GLAB_", "MENDERBUG_", "FEISHU_")
 _SCRUB_ENV_SUFFIXES = ("_TOKEN", "_SECRET", "_PASSWORD")
 _PRESERVED_ENV_KEYS = frozenset({"OPENAI_API_KEY"})
 

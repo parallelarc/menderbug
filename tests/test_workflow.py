@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -12,12 +13,14 @@ import threading
 import time
 from typing import Callable
 import unittest
+from unittest.mock import patch
 
 from menderbug.codex_rpc import CodexRpcError, CodexThreadBusyError, TurnOutcome
 from menderbug.config import ProjectConfig, RuntimePaths
 from menderbug.coordinator import MB_SCRIPT_PATH, ProjectCoordinator
 from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue
 from menderbug.worktrees import prepare_dev_workspace, push_dev_commit, run_git, sync_bare_repo
+from tests.test_providers import _FakeHttpResponse
 
 
 class InMemoryProvider(BaseProvider):
@@ -286,7 +289,27 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.coord.close()
         self._tmp.cleanup()
 
+    def _enable_feishu(self, **settings) -> None:
+        self.messages = []
+        self.feishu_code = 0
+
+        def transport(request, timeout):
+            if request.full_url.endswith("/tenant_access_token/internal"):
+                return _FakeHttpResponse(200, {"code": 0, "tenant_access_token": "fake-tenant-token"})
+            self.messages.append(json.loads(json.loads(request.data)["content"])["text"])
+            return _FakeHttpResponse(200, {"code": self.feishu_code, "msg": "fake-tenant-token"})
+
+        self.enterContext(patch("urllib.request.urlopen", side_effect=transport))
+        self.coord.close()
+        self.cfg = replace(self.cfg, feishu_notify=True, feishu_app_id="app", feishu_app_secret="fake-secret",
+                           feishu_receive_id="ou_example", feishu_receive_id_type="open_id", **settings)
+        self.coord = ProjectCoordinator(self.cfg, self.provider, self.codex, self.paths)
+
+    def _drain_notifications(self) -> None:
+        self.coord._notifications.submit(lambda: None).result(timeout=5)
+
     def test_full_dual_agent_delivery_prompt_injection_filter_and_quiet_thanks(self) -> None:
+        self._enable_feishu()
         self.provider.issues[28] = Issue(
             iid=28,
             title="Fix add() subtraction bug",
@@ -362,6 +385,10 @@ class WorkflowIntegrationTests(unittest.TestCase):
 
         self.codex.handlers.extend([dev_turn_1, review_turn_1, dev_turn_2, review_turn_2])
         self.coord.poll_once(sync=True)
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 1)
+        for expected in ("待人工合并", "PR #30", self.provider.requests[30].head_sha[:12], "Verified fix"):
+            self.assertIn(expected, self.messages[0])
         self.assertEqual(len(self.codex.turns), 4)
         self.assertEqual(self.codex.unsubscribed, [turn[0] for turn in self.codex.turns])
         # Dev thread (1) and Review thread (2) were reused across rounds!
@@ -398,8 +425,11 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.codex.archived), 2)
         self.assertFalse((self.paths.worktrees_dir / "github-42-issue-28-dev").exists())
         self.assertFalse((self.paths.worktrees_dir / "github-42-pr-30-review").exists())
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 1)
 
     def test_dev_veto_hold_with_partial_push_stops_loop_until_human_decides(self) -> None:
+        self._enable_feishu()
         self.provider.issues[29] = Issue(
             iid=29,
             title="Add greeting helper",
@@ -437,6 +467,10 @@ class WorkflowIntegrationTests(unittest.TestCase):
 
         self.codex.handlers.extend([dev_initial, review_nitpick, dev_partial_fix_and_veto])
         self.coord.poll_once(sync=True)
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn(self.provider.requests[30].url, self.messages[0])
+        self.assertIn("Unicode 表情解析器", self.messages[0])
         # Exactly 3 turns ran; Review was NOT woken after Dev called ask-human --push!
         self.assertEqual(len(self.codex.turns), 3)
         state = self.coord._get_task("issues", "29")
@@ -448,9 +482,8 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.codex.turns), 3)
 
     def test_three_round_circuit_breaker_halts_ping_pong(self) -> None:
-        # Configure max_rounds = 2 to verify hard circuit breaker.
-        short_cfg = ProjectConfig(**{**self.cfg.__dict__, "max_rounds": 2})
-        coord = ProjectCoordinator(short_cfg, self.provider, self.codex, self.paths)  # type: ignore[arg-type]
+        self._enable_feishu(max_rounds=2)
+        coord = self.coord
         try:
             self.provider.issues[31] = Issue(
                 iid=31,
@@ -482,6 +515,9 @@ class WorkflowIntegrationTests(unittest.TestCase):
             self.assertEqual(rec["next_actor"], "human")
             bodies = "\n".join(c.body for c in self.provider.list_request_comments(30))
             self.assertIn("已达轮次上限", bodies)
+            self._drain_notifications()
+            self.assertEqual(len(self.messages), 1)
+            self.assertIn("已达轮次上限", self.messages[0])
         finally:
             coord.close()
 
@@ -722,12 +758,20 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertEqual(len(pr31_reviews), 0)
 
     def test_busy_issue_and_standalone_review_wait_for_original_threads(self) -> None:
+        self._enable_feishu()
         issue = self.provider.issues[32] = Issue(
             iid=32, title="Busy", body="Spec", state="open", url="", author=self.owner, assignees=(self.owner,)
         )
         pr = self.provider.find_or_create_request("main", "main", "Standalone", "")
         tasks = [("issues", "32", "dev_thread_id"), ("reviews", str(pr.number), "review_thread_id")]
-        busy_keys = {"busy_thread_id", "busy_since", "busy_count"}
+        busy_keys = {"busy_thread_id", "busy_since", "busy_count", "busy_notified"}
+
+        def wait_past_threshold() -> None:
+            since = (datetime.now(UTC) - timedelta(seconds=121)).isoformat()
+            for bucket, key, _ in tasks:
+                self.coord._update_task(bucket, key, lambda rec: rec.update(busy_since=since))
+            self.coord.poll_once(sync=True)
+            self._drain_notifications()
 
         # Both turns are interrupted, leaving work pending on saved threads.
         def interrupt(_title: str, _cwd: Path, _call_mb: Callable) -> TurnOutcome:
@@ -757,6 +801,22 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertFalse(self.provider.list_request_comments(pr.number))
         self.assertEqual(len(self.codex.turns), 2)
         self.assertEqual(self.codex.unsubscribed, ids)
+        self._drain_notifications()
+        self.assertEqual(self.messages, [])
+        self.feishu_code = 230001
+        with self.assertLogs("menderbug.feishu", "WARNING"):
+            wait_past_threshold()
+        for bucket, key, _ in tasks:
+            self.assertFalse(self.coord._get_task(bucket, key).get("busy_notified"))
+        self.messages.clear()
+        self.feishu_code = 0
+        for _ in range(3):
+            self.coord.poll_once(sync=True)
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 2)
+        for (bucket, key, _), tid in zip(tasks, ids):
+            self.assertTrue(self.coord._get_task(bucket, key)["busy_notified"])
+            self.assertEqual(sum(tid in message for message in self.messages), 1)
 
         resumed = []
 
@@ -776,6 +836,10 @@ class WorkflowIntegrationTests(unittest.TestCase):
             self.assertTrue(busy_keys.isdisjoint(rec))
         self.assertEqual(self.coord._get_task("issues", "32")["next_actor"], "human")
         self.assertEqual(self.coord._get_task("reviews", str(pr.number))["last_reviewed_sha"], pr.head_sha)
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 3)
+        self.assertIn("待人工合并", self.messages[-1])
+        self.assertIn(pr.head_sha[:12], self.messages[-1])
 
         # Closing a task while the desktop still owns its thread also clears the wait.
         self.provider.add_comment(issue_iid=32, author=self.owner, body="Follow up")
@@ -784,6 +848,8 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.coord.poll_once(sync=True)
         for bucket, key, _ in tasks:
             self.assertEqual(self.coord._get_task(bucket, key)["busy_count"], 1)
+        wait_past_threshold()
+        self.assertEqual(len(self.messages), 5)
         self.provider.issues[32] = replace(issue, state="closed")
         self.provider.requests[pr.number] = replace(pr, state="merged", merged=True)
         self.coord.poll_once(sync=True)
@@ -791,7 +857,38 @@ class WorkflowIntegrationTests(unittest.TestCase):
         for bucket, key, _ in tasks:
             self.assertTrue(busy_keys.isdisjoint(self.coord._get_task(bucket, key)))
 
+    def test_slow_feishu_send_does_not_block_archive_or_restore_busy_state(self) -> None:
+        self._enable_feishu(busy_notify_seconds=0)
+        issue = self.provider.issues[34] = Issue(34, "Busy", "Spec", "open", "", self.owner, (self.owner,))
+        self.coord._update_task("issues", "34", lambda rec: rec.update(dev_thread_id="locked"))
+        self.codex.busy.add("locked")
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_transport(request, timeout):
+            if request.full_url.endswith("/tenant_access_token/internal"):
+                return _FakeHttpResponse(200, {"code": 0, "tenant_access_token": "fake-tenant-token"})
+            started.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError
+            return _FakeHttpResponse(200, {"code": 0})
+
+        with patch("urllib.request.urlopen", side_effect=slow_transport) as http:
+            try:
+                self.coord.poll_once(sync=True)
+                self.assertTrue(started.wait(timeout=2))
+                self.coord.poll_once(sync=True)
+                self.provider.issues[34] = replace(issue, state="closed")
+                self.coord.poll_once(sync=True)
+                self.assertEqual(self.coord._get_task("issues", "34")["status"], "closed")
+            finally:
+                release.set()
+                self._drain_notifications()
+            self.assertEqual(http.call_count, 2)
+        self.assertNotIn("busy_notified", self.coord._get_task("issues", "34"))
+
     def test_codex_failed_turn_retries_three_times_then_holds_with_notice(self) -> None:
+        self._enable_feishu()
         self.provider.issues[42] = Issue(
             iid=42, title="Transient Codex failure", body="Spec", state="open", url="", author=self.owner, assignees=(self.owner,)
         )
@@ -814,6 +911,8 @@ class WorkflowIntegrationTests(unittest.TestCase):
         rec2 = self.coord._get_task("issues", "42")
         self.assertEqual(rec2["errors"], 2)
         self.assertEqual(rec2["status"], "active")
+        self._drain_notifications()
+        self.assertEqual(self.messages, [])
 
         self.coord.poll_once(sync=True)
         rec3 = self.coord._get_task("issues", "42")
@@ -828,6 +927,75 @@ class WorkflowIntegrationTests(unittest.TestCase):
         # Fourth poll stays paused without invoking Codex!
         self.coord.poll_once(sync=True)
         self.assertEqual(len(self.codex.turns), 3)
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("执行异常已挂起", self.messages[0])
+
+    def test_feishu_standalone_failure_signature_and_ask_human(self) -> None:
+        self._enable_feishu()
+        pr = self.provider.find_or_create_request("main", "main", "Standalone", "")
+
+        def disconnect(*args):
+            raise CodexRpcError("disconnected")
+
+        def ask(_title, _cwd, call_mb):
+            result = call_mb(["ask-human", "-m", "请确认 fake-secret fake-tenant-token"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for _ in range(2):
+            self.messages.clear()
+            self.codex.handlers.extend([disconnect, lambda *args: None, disconnect])
+            for count in range(1, 5):
+                self.coord.poll_once(sync=True)
+                self._drain_notifications()
+                self.assertEqual(len(self.messages), int(count >= 3))
+            self.assertIn("独立审查异常已挂起", self.messages[0])
+            self.provider.add_comment(pr_number=pr.number, author=self.owner, body="重试")
+        self.codex.handlers.append(ask)
+        self.coord.poll_once(sync=True)
+        self._drain_notifications()
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("Review 请求人工裁决", self.messages[-1])
+        self.assertNotIn("fake-", self.messages[-1])
+        self.assertNotIn("fake-", self.provider.list_request_comments(pr.number)[-1].body)
+
+    def test_feishu_failure_does_not_affect_issue_delivery_review_or_hold(self) -> None:
+        self._enable_feishu()
+        self.feishu_code = 230001
+        self.provider.issues[34] = Issue(34, "Test", "Spec", "open", "https://example.test/34", self.owner, (self.owner,))
+
+        def ask(_title, _cwd, call_mb):
+            result = call_mb(["ask-human", "-m", "请确认范围"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def deliver(_title, cwd, call_mb):
+            (cwd / "test.txt").write_text("test")
+            result = call_mb(["deliver", "-c", "test: change", "-m", "Ready"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def approve(_title, _cwd, call_mb):
+            result = call_mb(["review", "--approve", "-m", "OK"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.codex.handlers.extend([ask, deliver, ask, approve])
+        with self.assertLogs("menderbug.feishu", "WARNING") as logs:
+            for expected in ("hold", "hold", "approved"):
+                self.coord.poll_once(sync=True)
+                self._drain_notifications()
+                rec = self.coord._get_task("issues", "34")
+                self.assertEqual(rec["status"], expected)
+                self.assertEqual(rec.get("errors", 0), 0)
+                if not rec.get("pr_number"):
+                    self.provider.add_comment(issue_iid=34, author=self.owner, body="继续")
+                elif expected == "hold":
+                    self.provider.add_comment(pr_number=30, author=self.owner, body="@review 继续")
+        self.assertEqual(len(logs.output), 3)
+        self.assertNotIn("fake-tenant-token", str(logs.output))
+        self.assertEqual(len(self.messages), 3)
+        self.assertIn("Issue #34", self.messages[0])
+        self.assertIn("Review 请求人工裁决", self.messages[1])
+        self.assertIn("待人工合并", self.messages[2])
+        self.assertIn("审查通过", self.provider.list_request_comments(30)[-1].body)
 
     def test_post_handoff_old_issue_comment_does_not_unhold_pr_control_thread(self) -> None:
         self.provider.issues[43] = Issue(

@@ -16,6 +16,7 @@ import threading
 from menderbug.codex_rpc import CodexAppClient, CodexRpcError, default_denied_paths, normalize_host_proxy
 from menderbug.config import ConfigError, ProjectConfig, RuntimePaths, load_projects, write_secret_entry
 from menderbug.coordinator import ProjectCoordinator
+from menderbug.feishu import FeishuClient
 from menderbug.providers import ProviderError, make_provider, start_github_webhook_server
 
 log = logging.getLogger("menderbug")
@@ -45,6 +46,10 @@ def _cmd_secret(root: Path, argv: list[str]) -> int:
     tok.add_argument("target_id", type=int)
     tok.add_argument("--replace", action="store_true")
 
+    feishu = sub.add_parser("feishu", help="Import a global Feishu setting from stdin into .env.")
+    feishu.add_argument("kind", choices=("app-id", "app-secret", "receive-id", "receive-id-type", "host"))
+    feishu.add_argument("--replace", action="store_true")
+
     args = parser.parse_args(argv)
     env_path = root / ".env"
     projects_path = root / "projects.toml"
@@ -63,14 +68,17 @@ def _cmd_secret(root: Path, argv: list[str]) -> int:
         sys.stderr.write("Refusing interactive terminal input; pipe token via stdin (< /path/to/token).\n")
         return 2
     raw_token = sys.stdin.read().strip()
-    key_map = {
-        "github": f"GITHUB_TOKEN_{args.target_id}",
-        "gitlab": f"GITLAB_BOT_TOKEN_{args.target_id}",
-        "gitlab-service": f"GITLAB_SERVICE_TOKEN_{args.target_id}",
-        "github-webhook": f"GITHUB_WEBHOOK_SECRET_{args.target_id}",
-    }
-    write_secret_entry(env_path, key_map[args.kind], raw_token, replace=args.replace)
-    print(f"Saved {key_map[args.kind]} into {env_path.name}")
+    if args.subcmd == "feishu":
+        key = "FEISHU_" + args.kind.upper().replace("-", "_")
+    else:
+        key = {
+            "github": f"GITHUB_TOKEN_{args.target_id}",
+            "gitlab": f"GITLAB_BOT_TOKEN_{args.target_id}",
+            "gitlab-service": f"GITLAB_SERVICE_TOKEN_{args.target_id}",
+            "github-webhook": f"GITHUB_WEBHOOK_SECRET_{args.target_id}",
+        }[args.kind]
+    write_secret_entry(env_path, key, raw_token, replace=args.replace)
+    print(f"Saved {key} into {env_path.name}")
     return 0
 
 
@@ -79,8 +87,10 @@ def _apply_proxy_env(env: dict[str, str], configs: list[ProjectConfig]) -> str:
     if proxy:
         os.environ.setdefault("HTTPS_PROXY", proxy)
         os.environ.setdefault("HTTP_PROXY", proxy)
-        no_proxy_hosts = {"127.0.0.1", "localhost"}
-        existing = os.environ.get("NO_PROXY", "") or env.get("NO_PROXY", "")
+    feishu_hosts = {cfg.feishu_host for cfg in configs if cfg.feishu_notify}
+    if proxy or feishu_hosts:
+        no_proxy_hosts = {"127.0.0.1", "localhost", *feishu_hosts}
+        existing = ",".join((os.environ.get("no_proxy", ""), os.environ.get("NO_PROXY", ""), env.get("NO_PROXY", "")))
         for item in existing.split(","):
             if item.strip():
                 no_proxy_hosts.add(item.strip())
@@ -88,6 +98,8 @@ def _apply_proxy_env(env: dict[str, str], configs: list[ProjectConfig]) -> str:
             if cfg.provider == "gitlab" and cfg.gitlab_host:
                 no_proxy_hosts.add(cfg.gitlab_host.split(":", 1)[0])
         os.environ["NO_PROXY"] = ",".join(sorted(no_proxy_hosts))
+        if "no_proxy" in os.environ:
+            os.environ["no_proxy"] = os.environ["NO_PROXY"]
     return proxy
 
 
@@ -112,9 +124,14 @@ def run_preflight(root: Path, *, codex_client: CodexAppClient | None = None) -> 
             client.close()
 
     verified: list[dict] = []
+    checked_apps = set()
     for cfg in configs:
         provider = make_provider(cfg)
         meta = provider.verify_project()
+        app = (cfg.feishu_host, cfg.feishu_app_id, cfg.feishu_app_secret)
+        if cfg.feishu_notify and app not in checked_apps:
+            FeishuClient(cfg).check()
+            checked_apps.add(app)
         verified.append(
             {
                 "key": cfg.key,

@@ -87,6 +87,47 @@ features = ["issues"]
             self.assertFalse(gl.enable_review)
             self.assertTrue(gl.is_trusted_login("ALICE"))
 
+    def test_feishu_settings_and_project_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            projects = Path(tmp) / "projects.toml"
+            base = '[[projects]]\nprovider="github"\npath="owner/demo"\nproject_id=42\nbot_login="owner"\n'
+            projects.write_text(base + 'features=["issues", "feishu"]\n')
+            env = {"GITHUB_TOKEN": "example-token"}
+
+            def load(**settings: str):
+                return load_projects(projects, extra_env={**env, **settings})[0][0]
+
+            self.assertFalse(load().feishu_notify)
+            with self.assertRaisesRegex(ConfigError, "FEISHU_APP_SECRET.*FEISHU_RECEIVE_ID"):
+                load(FEISHU_APP_ID="app")
+            env.update(FEISHU_APP_ID="app", FEISHU_APP_SECRET="app-example-secret", FEISHU_RECEIVE_ID="ou_example")
+            default = load()
+            self.assertTrue(default.feishu_notify)
+            self.assertEqual(default.feishu_host, "open.feishu.cn")
+            self.assertEqual(default.busy_notify_seconds, 120)
+            self.assertNotIn(default.feishu_app_secret, repr(default))
+            for recipient, kind in (("ou_a", "open_id"), ("oc_b", "chat_id"), ("on_c", "union_id"),
+                                    ("me@example.test", "email"), ("staff", "user_id")):
+                self.assertEqual(load(FEISHU_RECEIVE_ID_42=recipient).feishu_receive_id_type, kind)
+            custom = load(FEISHU_APP_ID_42="other", FEISHU_HOST_42="open.larksuite.com",
+                          FEISHU_RECEIVE_ID_TYPE_42="user_id")
+            self.assertEqual(custom.feishu_app_id, "other")
+            self.assertEqual(custom.feishu_app_secret, default.feishu_app_secret)
+            self.assertEqual(custom.feishu_host, "open.larksuite.com")
+            self.assertEqual(custom.feishu_receive_id_type, "user_id")
+            with self.assertRaisesRegex(ConfigError, "FEISHU_RECEIVE_ID_TYPE"):
+                load(FEISHU_RECEIVE_ID_TYPE="unknown")
+            for host in ("https://example.test", "example.test/path", "a..b", "foo@bar"):
+                with self.assertRaisesRegex(ConfigError, "FEISHU_HOST"):
+                    load(FEISHU_HOST=host)
+            projects.write_text(base + 'feishu_notify=false\nbusy_notify_seconds=0\n')
+            self.assertFalse(load().feishu_notify)
+            self.assertEqual(load().busy_notify_seconds, 0)
+            for invalid in ('feishu_notify=1', 'busy_notify_seconds=-1', 'busy_notify_seconds=true'):
+                projects.write_text(base + invalid)
+                with self.assertRaisesRegex(ConfigError, invalid.split("=")[0]):
+                    load()
+
     def test_redact_secrets_scrubs_known_and_pattern_tokens(self) -> None:
         raw = "Error with customSecretToken98765 and ghp_ABCDEF1234567890abcdef and glpat-xyz12345678"
         cleaned = redact_secrets(raw, ("customSecretToken98765",))
