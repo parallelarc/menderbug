@@ -96,11 +96,15 @@ class IssueCycle(unittest.TestCase):
 
     def discuss(self, number, bot_id, body, guard, *, root, finding, with_note_id=False):
         guard()
-        if root is None:
+        new_thread = root is None
+        if new_thread:
             root = len(self.threads) + 1
             self.threads[root] = []
         self.threads[root].append(body)
-        return (root, 1000 + sum(map(len, self.threads.values()))) if with_note_id else root
+        ident = 1000 + sum(map(len, self.threads.values()))
+        if with_note_id:
+            return root, ident
+        return root if new_thread else ident
 
     def create(self, provider="github", *, lost_creation=False, **limits):
         self.github = provider == "github"
@@ -207,8 +211,9 @@ class IssueCycle(unittest.TestCase):
             path = endpoint.partition("?")[0]
             if path == "/pulls/16/reviews":
                 return self.reviews[(page - 1) * 100:]
-            if path == "/pulls/16/reviews/24/comments":
-                return [row for row in self.inline if row.get("pull_request_review_id") == 24]
+            if path.startswith("/pulls/16/reviews/") and path.endswith("/comments"):
+                review_id = int(path.split("/")[-2])
+                return [row for row in self.inline if row.get("pull_request_review_id") == review_id]
             if path == "/16/reviewers":
                 return self.reviews
             if path == "/issues/16/comments":
@@ -451,6 +456,44 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.tick(), "review")
         self.assertIn("开发回复 F1", self.threads[75][0])
 
+    def test_github_unseen_draft_submitted_before_merge_notice(self):
+        self.feedback_ready()
+        self.inline.append({"id": 76, "body": "LGTM", "updated_at": "2026-05-02T01:02:03Z"})
+        self.tick(queued=False)
+        self.set_head(SECOND)
+        pages = self.p.pages.side_effect
+
+        def incremental(endpoint, **kw):
+            if endpoint.startswith("/pulls/16/comments"):
+                self.assertIn("?since=2026-05-02T01:02:02Z", endpoint)
+                return self.inline[:1]
+            return pages(endpoint, **kw)
+
+        def submit(*args, **kw):
+            self.reviews.append({"id": 25, "state": "COMMENTED", "body": "", "user": {"id": 9}})
+            self.inline.append({
+                "id": 75, "body": "缺少空输入检查", "pull_request_review_id": 25,
+                "updated_at": "2026-05-01T01:02:03Z",
+            })
+            return verdict(decision="approve")
+
+        self.p.pages.side_effect = incremental
+        self.review.side_effect = submit
+        self.assertEqual(self.tick(), "repair")
+        for notes in self.request_notes, self.issue_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+            self.assertFalse(any(SECOND in n["body"] and "待人工合并" in n["body"] for n in notes))
+        self.threads[75] = []
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertIn("开发回复 F1", self.threads[75][0])
+        self.review.side_effect = None
+        self.review.return_value = verdict(finding("空输入", "F1", "fixed"), decision="approve")
+        self.assertEqual(self.tick(), "ready")
+        self.tick(queued=False)
+        reads = [call.args[0] for call in self.p.pages.call_args_list]
+        self.assertEqual(reads.count("/pulls/16/reviews/25/comments"), 1)
+
     def test_gitlab_thread_version_must_match_notes_before_advancing(self):
         self.feedback_ready("gitlab")
         before = self.state()
@@ -474,14 +517,18 @@ class IssueCycle(unittest.TestCase):
 
     def test_thanks_alone_does_not_wake_but_followup_problem_does(self):
         self.feedback_ready()
-        for body in ("LGTM, thanks for the fix!", "Thank you for fixing this.", "感谢修复！"):
+        for body in ("LGTM, thanks for the fix!", "Thank you for fixing this.", "感谢修复！",
+                     "LGTM, thanks for the fixes!", "Thank you very much!", "Thanks so much for the updates."):
             self.post(self.request_notes, body)
         self.tick(queued=False)
         self.assertEqual((self.solve.call_count, self.review.call_count), (1, 1))
-        self.post(self.request_notes, "LGTM, thanks for the fix! Empty inputs still crash.")
-        self.solve.return_value = solve("F1")
+        for prefix in ("LGTM, thanks for the fix!", "LGTM, thanks for the fixes!", "Thank you very much!"):
+            self.post(self.request_notes, prefix + " Empty inputs still crash.")
+        self.solve.return_value = solve("F1", "F2", "F3")
         self.assertEqual(self.tick(), "review")
-        self.assertIn("still crash", self.state()["findings"]["F1"]["detail"])
+        self.assertEqual(len(self.state()["findings"]), 3)
+        for item in self.state()["findings"].values():
+            self.assertIn("still crash", item["detail"])
 
     def test_github_late_inline_review_checked_before_issue_notice(self):
         self.feedback_ready()
@@ -534,6 +581,44 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(self.tick(), "review")
         self.assertIn("开发回复 F1", self.threads[81][0])
 
+    def test_github_restart_at_first_thread_receipt_does_not_reply_to_itself(self):
+        self.create()
+        self.review.return_value = verdict(finding("边界"))
+        self.p.discuss.side_effect = GitHubProject.discuss.__get__(self.p)
+        notes = []
+        api = self.p.api.side_effect
+
+        def comments(path, *args):
+            if path == "/pulls/16/comments":
+                data, method = args
+                self.assertEqual(method, "POST")
+                note = dict(data, id=len(notes) + 1, user=BOT)
+                if "in_reply_to" in data:
+                    note["in_reply_to_id"] = data["in_reply_to"]
+                notes.append(note)
+                return note
+            if path.startswith("/pulls/comments/"):
+                return notes[int(path.split("/")[-1]) - 1]
+            return api(path, *args)
+
+        self.p.pages.side_effect = lambda path, **kw: notes if path == "/pulls/16/comments" else []
+        self.p.api.side_effect = comments
+        save = worker._save_issue_record
+
+        def interrupt(project, iid, rec):
+            save(project, iid, rec)
+            if rec["cycle"]["threads"]:
+                raise cycle.Stale
+
+        with patch.object(worker, "_save_issue_record", side_effect=interrupt):
+            self.assertEqual(self.tick(), "repair")
+        self.assertEqual(self.state()["threads"], {"F1": 1})
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(sum("独立审查 F1" in n["body"] for n in notes), 1)
+        self.assertIn("开发回复 F1", notes[-1]["body"])
+        self.assertEqual(notes[-1]["in_reply_to_id"], 1)
+
     def test_lost_reply_survives_head_change_and_shared_account_feedback(self):
         self.feedback_ready()
         self.post(self.request_notes, "边界问题")
@@ -562,6 +647,65 @@ class IssueCycle(unittest.TestCase):
         self.solve.return_value = solve("F2", decision="dispute")
         self.assertEqual(self.tick(), "review")
         self.assertEqual(self.state()["findings"]["F2"]["detail"], "仍需测试负数")
+
+    def resume_partial_replies(self, provider, *, pause=False):
+        self.feedback_ready(provider, issue_retry_limit=0 if pause else 2)
+        self.post(self.request_notes, "检查空输入")
+        note = {"id": 71, "body": "检查负数", "type": "DiffNote"}
+        self.inline.append(note)
+        root = 71 if self.github else "thread71"
+        self.threads[root] = []
+        self.discussions.append({"id": root, "notes": [note]})
+        self.solve.return_value = solve("F1", "F2")
+        post = self.p.post_request_comment.side_effect
+
+        def lost(iid, body, **kwargs):
+            result = post(iid, body, **kwargs)
+            if "开发回复" in body:
+                raise Failure("response_lost")
+            return result
+
+        self.p.post_request_comment.side_effect = lost
+        self.assertEqual(self.tick(), "paused" if pause else "review")
+        self.assertIn("开发回复 F1", self.request_notes[-1]["body"])
+        self.assertFalse(self.threads[root])
+        self.p.post_request_comment.side_effect = post
+        self.set_head(THIRD)
+        with patch.dict(self.row, draft=True):
+            self.tick(queued=False)
+            self.assertFalse(self.threads[root])
+        if pause:
+            self.assertEqual(self.tick(), "paused")
+            self.tick(queued=False)
+            self.assertFalse(self.threads[root])
+            self.p.is_trusted_commenter.return_value = True
+            self.post(self.issue_notes, "继续修复", {"id": 9})
+        self.review.return_value = verdict(
+            finding("空输入", "F1", "fixed"), finding("负数", "F2", "fixed"), decision="approve"
+        )
+        self.assertEqual(self.tick(), "ready")
+        self.tick(queued=False)
+        self.assertEqual(sum("开发回复" in n["body"] for n in self.request_notes), 1)
+        self.assertEqual(len(self.threads[root]), 2)
+        reply, review_note = self.threads[root]
+        self.assertIn("开发回复 F2", reply)
+        self.assertIn("新增边界测试", reply)
+        self.assertIn(SECOND, reply)
+        self.assertIn("第 1 轮", reply)
+        self.assertNotIn(THIRD, reply)
+        self.assertIn(THIRD, review_note)
+        self.assertEqual(self.review.call_args.kwargs["revision"], THIRD)
+        self.assertEqual(self.append.call_count, 1)
+        self.assertEqual(self.solve.call_count, 2)
+
+    def test_github_pending_replies_keep_original_revision(self):
+        self.resume_partial_replies("github")
+
+    def test_gitlab_pending_replies_keep_original_revision(self):
+        self.resume_partial_replies("gitlab")
+
+    def test_pending_replies_wait_for_manual_resume_after_retry_limit(self):
+        self.resume_partial_replies("github", pause=True)
 
     def test_feedback_before_next_repair_changes_the_stalled_set(self):
         self.feedback_ready(issue_repair_rounds=4)

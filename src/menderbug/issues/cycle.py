@@ -251,20 +251,35 @@ class Turn:
             self.save()
         return True
 
+    def defer_replies(self):
+        """Keep completed development evidence when a revision change or pause replaces the outbox."""
+        c = self.c
+        if c["phase"] != "review" or not c.get("outbox"):
+            return
+        # Only finding replies survive. Request and Issue notices expire with the revision.
+        if all(target in c["findings"] for target, _ in c["outbox"]):
+            c["replies"] = {key: c[key] for key in ("head", "round", "sequence", "outbox")}
+            c["outbox"] = []
+
     def flush(self):
         """Persist the entire decision before posting. Reconcile lost responses by author and body."""
         c, p = self.c, self.project
-        while c.get("outbox"):
-            target, message = c["outbox"][0]
+        while True:
+            # Check authorization against the current head, but keep the original
+            # commit and marker for read-back and delivery of earlier evidence.
+            batch = c.get("replies", c) if c["phase"] == "review" else c
+            if not batch.get("outbox"):
+                return
+            target, message = batch["outbox"][0]
             source = c.get("sources", {}).get(target)
             if source:
                 message = f"回应 {source}\n\n{message}"
             if c.get("watermark", 0) is None:
                 c["watermark"] = max((int(n["id"]) for n in p.issue_comments(self.iid)), default=0)
                 self.save()
-            marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{c['sequence']}:{target} -->"
+            marker = f"<!-- menderbug-cycle:{p.id}:{self.iid}:{self.number}:{batch['sequence']}:{target} -->"
             body = check_outbound_field(
-                f"{message}\n\n提交 `{c['head']}` · 第 {c['round']} 轮\n\n{marker}", p.policy.host
+                f"{message}\n\n提交 `{batch['head']}` · 第 {batch['round']} 轮\n\n{marker}", p.policy.host
             )
             self.live()
             github = p.policy.provider == "github"
@@ -308,19 +323,20 @@ class Turn:
                 feedback.published(c, f"{kind}-{note_id}", body)
                 if root is None:
                     c["threads"][target] = thread
-            if target != "issue":
-                # Preserve the verified receipt even if the head moves
-                # before the next live check invalidates this outbox.
-                self.save()
+            # Commit the receipt, any new thread root and dequeue together.
+            # A retry must never turn a confirmed root into a reply to itself.
+            c["failures"] = 0
+            batch["outbox"].pop(0)
+            if batch is not c and not batch["outbox"]:
+                del c["replies"]
+            self.save()
             self.live()
             if target != "issue":
                 self.react("rocket")
-            c["failures"] = 0
-            c["outbox"].pop(0)
-            self.save()
 
     def pause(self, reason, *, assignment=False, discussions=()):
         c = self.c
+        self.defer_replies()
         try:
             notes = self.project.issue_comments(self.iid)
             c["watermark"] = max((int(note["id"]) for note in notes), default=0)
@@ -538,6 +554,7 @@ class Turn:
         elif (head != c["head"] or c["phase"] == "superseded"
               or (c["phase"] in ("ready", "review", "repair") and c.get("target")
                   and _target(row) != c["target"])):
+            self.defer_replies()
             if c["phase"] == "pushing" and c.pop("count_on_confirmation", False):
                 # The parent moved again before read-back. Count the attempt
                 # conservatively but never claim that our candidate landed.

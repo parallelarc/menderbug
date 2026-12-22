@@ -175,6 +175,7 @@ def changes(project, iid, inbox):
     drafts = set(cursor.get("pending_reviews", []))
     pending = set()
     submitted = set()
+    newly_submitted = set()
 
     def review(row):
         ident = number(row["id"])
@@ -186,6 +187,8 @@ def changes(project, iid, inbox):
             raise ValueError("unconfirmed review state")
         submitted.add(ident)
         ref = f"review-{ident}"
+        if not inbox.baseline and ref not in inbox.versions and visible(row):
+            newly_submitted.add(ident)
         if inbox.take(ref, row, state) and state != "DISMISSED":
             inbox.add(ref, row)
 
@@ -256,9 +259,9 @@ def changes(project, iid, inbox):
         seen.add(number(note["id"]))
         inline(note)
 
-    # Submission need not update old draft comment timestamps. Fetch only
-    # the newly submitted review, without holding back the inline cursor.
-    for ident in sorted(drafts & submitted):
+    # Other reviewers' drafts are invisible until submission. Their comments
+    # can predate the inline cursor even on a review we have never seen.
+    for ident in sorted(newly_submitted):
         path = f"/pulls/{iid}/reviews/{ident}/comments"
         for note in comment_rows(lambda: project.pages(path), 100):
             if number(note["id"]) not in seen:

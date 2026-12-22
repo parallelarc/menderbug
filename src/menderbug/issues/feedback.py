@@ -12,7 +12,8 @@ from menderbug.review.discussions import Evidence, visible
 REACTION = re.compile(
     r"(?:[+-]1|:thumbsup:|:tada:|:heart:|:rocket:|:white_check_mark:|"
     r"lgtm|looks good(?: to me)?|approved?|ok(?:ay)?|"
-    r"thanks?(?: you)?(?: for (?:the (?:fix|update|changes?)|fixing (?:this|it)))?|"
+    r"thanks?(?: you)?(?: (?:very|so) much| a lot)?"
+    r"(?: for (?:the (?:fix(?:es)?|updates?|changes?)|fixing (?:this|it)))?|"
     r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed|收到|已阅|同意|赞同?|"
     r"(?:谢谢|感谢)(?:修复|修改|更新)?|辛苦了|"
     r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|[\W_])*+", re.I,
