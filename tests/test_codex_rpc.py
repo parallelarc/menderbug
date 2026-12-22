@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
 
-from menderbug.codex_rpc import CodexAppClient
+from menderbug.codex_rpc import (
+    PROFILE_ID,
+    CodexAppClient,
+    build_permission_config,
+    default_denied_paths,
+    sanitize_subprocess_env,
+)
+from menderbug.config import RuntimePaths
 
 
 MOCK_SERVER_CODE = textwrap.dedent(
@@ -25,6 +35,7 @@ MOCK_SERVER_CODE = textwrap.dedent(
         params = msg.get("params") or {}
 
         if method == "initialize":
+            assert (params.get("capabilities") or {}).get("experimentalApi") is True
             # Emit an interleaved notification before replying, just like real codex app-server.
             sys.stdout.write(json.dumps({"method": "remoteControl/status/changed", "params": {"status": "disabled"}}) + "\\n")
             sys.stdout.flush()
@@ -33,8 +44,16 @@ MOCK_SERVER_CODE = textwrap.dedent(
         elif method == "initialized":
             continue
         elif method == "thread/start":
+            assert params.get("permissions") == "menderbug"
+            assert "sandbox" not in params
+            assert params["config"]["default_permissions"] == "menderbug"
             tid = f"thread-{len(threads) + 1}"
-            threads[tid] = {"cwd": params.get("cwd"), "name": "", "instructions": params.get("developerInstructions")}
+            threads[tid] = {
+                "cwd": params.get("cwd"),
+                "name": "",
+                "instructions": params.get("developerInstructions"),
+                "config": params.get("config"),
+            }
             sys.stdout.write(json.dumps({"id": req_id, "result": {"thread": {"id": tid}}}) + "\\n")
             sys.stdout.flush()
         elif method == "thread/name/set":
@@ -43,6 +62,8 @@ MOCK_SERVER_CODE = textwrap.dedent(
             sys.stdout.write(json.dumps({"id": req_id, "result": {}}) + "\\n")
             sys.stdout.flush()
         elif method == "thread/resume":
+            assert params.get("permissions") == "menderbug"
+            assert "sandbox" not in params
             tid = params["threadId"]
             if tid not in threads:
                 sys.stdout.write(json.dumps({"id": req_id, "error": {"code": -32000, "message": "not found"}}) + "\\n")
@@ -50,6 +71,8 @@ MOCK_SERVER_CODE = textwrap.dedent(
                 sys.stdout.write(json.dumps({"id": req_id, "result": {"thread": {"id": tid}}}) + "\\n")
             sys.stdout.flush()
         elif method == "turn/start":
+            assert params.get("permissions") == "menderbug"
+            assert "sandboxPolicy" not in params
             tid = params["threadId"]
             prompt = params["input"][0]["text"]
             turn_id = "turn-100"
@@ -130,6 +153,106 @@ class CodexRpcTests(unittest.TestCase):
                 client.archive_thread(tid)
             finally:
                 client.close()
+
+    def test_credential_isolation_env_scrubbing_and_seatbelt_deny_for_dev_and_review(self) -> None:
+        raw_env = {
+            "PATH": "/usr/bin:/bin",
+            "OPENAI_API_KEY": "sk-allowedForCodexAuth",
+            "CODEX_HOME": "/tmp/codex",
+            "GITHUB_TOKEN_42": "dummy-github-token",
+            "GITLAB_SERVICE_TOKEN_9": "dummy-gitlab-token",
+            "GITHUB_WEBHOOK_SECRET_42": "fake_webhook_secret_0000",
+            "CUSTOM_API_TOKEN": "fake_custom_token_0000",
+            "MENDERBUG_DATA": "/tmp/mb-data",
+            "SSH_AUTH_SOCK": "/tmp/agent.sock",
+        }
+        scrubbed = sanitize_subprocess_env(raw_env)
+        self.assertEqual(scrubbed["OPENAI_API_KEY"], "sk-allowedForCodexAuth")
+        self.assertEqual(scrubbed["CODEX_HOME"], "/tmp/codex")
+        for forbidden in (
+            "GITHUB_TOKEN_42",
+            "GITLAB_SERVICE_TOKEN_9",
+            "GITHUB_WEBHOOK_SECRET_42",
+            "CUSTOM_API_TOKEN",
+            "MENDERBUG_DATA",
+            "SSH_AUTH_SOCK",
+        ):
+            self.assertNotIn(forbidden, scrubbed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_env = root / ".env"
+            fake_env.write_text("FAKE_TOKEN=fake_secret_for_sandbox_test\n", encoding="utf-8")
+            (root / "projects.toml").write_text("[[projects]]\n", encoding="utf-8")
+            paths = RuntimePaths.resolve(root)
+            paths.ensure_dirs()
+            fake_state = paths.state_dir / "github-1.json"
+            fake_state.write_text('{"secret":"state"}\n', encoding="utf-8")
+
+            denied = default_denied_paths(root=paths.root, data_dir=paths.data_dir, logs_dir=paths.logs_dir)
+            can_run_seatbelt = (
+                sys.platform == "darwin"
+                and shutil.which("codex") is not None
+                and shutil.which("sandbox-exec") is not None
+                and subprocess.run(
+                    ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                    capture_output=True,
+                    check=False,
+                ).returncode
+                == 0
+            )
+
+            for role_name in ("dev", "review"):
+                ws = paths.worktrees_dir / f"proj-{role_name}"
+                mb = paths.mailboxes_dir / f"proj-{role_name}"
+                ws.mkdir(parents=True, exist_ok=True)
+                mb.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["git", "init", str(ws)], check=True, capture_output=True)
+
+                cfg = build_permission_config(
+                    writable_roots=[mb],
+                    denied_paths=denied,
+                    network_access=False,
+                )
+                profile = cfg["permissions"][PROFILE_ID]
+                self.assertEqual(profile["extends"], ":workspace")
+                self.assertEqual(profile["network"]["enabled"], False)
+                fs = profile["filesystem"]
+                self.assertEqual(fs[str(fake_env)], "deny")
+                self.assertEqual(fs[str(paths.data_dir)], "deny")
+                self.assertEqual(fs[str(paths.logs_dir)], "deny")
+                self.assertEqual(fs[str(mb)], "write")
+
+                if can_run_seatbelt:
+                    entries = ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in fs.items())
+                    toml_inline = (
+                        f'{{ extends = ":workspace", network = {{ enabled = false }}, '
+                        f"filesystem = {{ {entries} }} }}"
+                    )
+                    probe = subprocess.run(
+                        [
+                            "codex",
+                            "sandbox",
+                            "-C",
+                            str(ws),
+                            "-c",
+                            f"permissions.{PROFILE_ID}={toml_inline}",
+                            "-P",
+                            PROFILE_ID,
+                            "--",
+                            "/bin/sh",
+                            "-c",
+                            f"echo ok > {mb}/ping && "
+                            f"(! cat {fake_env} >/dev/null 2>&1) && "
+                            f"(! cat {fake_state} >/dev/null 2>&1) && "
+                            f"(! sh -c 'echo x > {ws}/.git/pwn' >/dev/null 2>&1)",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(probe.returncode, 0, f"{role_name} seatbelt failed: {probe.stderr}")
+                    self.assertEqual((mb / "ping").read_text(encoding="utf-8").strip(), "ok")
 
 
 if __name__ == "__main__":

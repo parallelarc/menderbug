@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -16,6 +17,101 @@ from typing import Callable
 from menderbug import __version__
 
 log = logging.getLogger("menderbug.codex")
+
+PROFILE_ID = "menderbug"
+_SCRUB_ENV_PREFIXES = ("GITHUB_", "GITLAB_", "GH_", "GLAB_", "MENDERBUG_")
+_SCRUB_ENV_SUFFIXES = ("_TOKEN", "_SECRET", "_PASSWORD")
+_PRESERVED_ENV_KEYS = frozenset({"OPENAI_API_KEY"})
+
+
+def _normalize_policy_path(path: Path) -> str:
+    """Resolve symlinks on existing parent components (e.g. /var -> /private/var on macOS)."""
+    expanded = path.expanduser()
+    try:
+        if expanded.exists():
+            return str(expanded.resolve())
+    except OSError:
+        pass
+    try:
+        return str(expanded.parent.resolve() / expanded.name)
+    except OSError:
+        return str(expanded.absolute())
+
+
+def default_denied_paths(
+    *,
+    root: Path | None = None,
+    data_dir: Path | None = None,
+    logs_dir: Path | None = None,
+    home: Path | None = None,
+) -> tuple[Path, ...]:
+    """Return host credential and daemon state paths denied inside Codex Seatbelt sandboxes."""
+    user_home = (home or Path.home()).expanduser()
+    paths: list[Path] = []
+    if root is not None:
+        paths.extend((root / ".env", root / ".env.tmp", root / "projects.toml"))
+    if data_dir is not None:
+        paths.append(data_dir)
+    if logs_dir is not None:
+        paths.append(logs_dir)
+    paths.extend(
+        (
+            user_home / ".ssh",
+            user_home / ".aws",
+            user_home / ".gnupg",
+            user_home / ".netrc",
+            user_home / ".git-credentials",
+            user_home / ".config" / "gh",
+            user_home / ".config" / "glab-cli",
+            user_home / ".codex" / "auth.json",
+        )
+    )
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for item in paths:
+        norm = _normalize_policy_path(item)
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(Path(norm))
+    return tuple(deduped)
+
+
+def build_permission_config(
+    *,
+    writable_roots: list[Path] | tuple[Path, ...] | None = None,
+    denied_paths: list[Path] | tuple[Path, ...] = (),
+    network_access: bool = False,
+) -> dict:
+    """Build a Codex `[permissions.menderbug]` profile extending `:workspace` with read-denies."""
+    filesystem: dict[str, str] = {}
+    for denied in denied_paths:
+        filesystem[_normalize_policy_path(denied)] = "deny"
+    for writable in writable_roots or ():
+        filesystem[_normalize_policy_path(writable)] = "write"
+    return {
+        "default_permissions": PROFILE_ID,
+        "permissions": {
+            PROFILE_ID: {
+                "extends": ":workspace",
+                "network": {"enabled": bool(network_access)},
+                "filesystem": filesystem,
+            }
+        },
+    }
+
+
+def sanitize_subprocess_env(env: dict[str, str]) -> dict[str, str]:
+    """Strip repository tokens, webhook secrets, and SSH agent sockets from child environment."""
+    cleaned: dict[str, str] = {}
+    for key, val in env.items():
+        upper = key.upper()
+        if upper == "SSH_AUTH_SOCK":
+            continue
+        if upper not in _PRESERVED_ENV_KEYS and not upper.startswith("CODEX_"):
+            if upper.startswith(_SCRUB_ENV_PREFIXES) or upper.endswith(_SCRUB_ENV_SUFFIXES):
+                continue
+        cleaned[key] = val
+    return cleaned
 
 
 class CodexRpcError(RuntimeError):
@@ -51,11 +147,13 @@ class CodexAppClient:
         command: list[str] | None = None,
         prefer_daemon_proxy: bool = True,
         https_proxy: str = "",
+        denied_paths: list[Path] | tuple[Path, ...] = (),
     ):
         self.codex_bin = codex_bin
         self._explicit_command = list(command) if command is not None else None
         self._prefer_daemon_proxy = prefer_daemon_proxy
         self._https_proxy = normalize_host_proxy(https_proxy)
+        self._denied_paths = tuple(denied_paths)
         self._proc: subprocess.Popen[str] | None = None
         self._conn_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -82,9 +180,7 @@ class CodexAppClient:
                 return
             self._close_locked()
             cmd = self._select_command()
-            import os
-
-            sub_env = dict(os.environ)
+            sub_env = sanitize_subprocess_env(dict(os.environ))
             if self._https_proxy:
                 sub_env.setdefault("HTTPS_PROXY", self._https_proxy)
                 sub_env.setdefault("HTTP_PROXY", self._https_proxy)
@@ -109,7 +205,10 @@ class CodexAppClient:
             ).start()
             info = self._call_unlocked(
                 "initialize",
-                {"clientInfo": {"name": "menderbug", "version": __version__}},
+                {
+                    "clientInfo": {"name": "menderbug", "version": __version__},
+                    "capabilities": {"experimentalApi": True},
+                },
                 timeout=15.0,
             )
             self._server_info = info if isinstance(info, dict) else {}
@@ -239,14 +338,12 @@ class CodexAppClient:
         network_access: bool = False,
     ) -> str:
         """Resume an existing persistent thread or create and title a new one."""
-        cwd_str = str(cwd.resolve())
-        extra_roots = [str(p.resolve()) for p in (writable_roots or ())]
-        sandbox_cfg = {
-            "sandbox_workspace_write": {
-                "writable_roots": extra_roots,
-                "network_access": bool(network_access),
-            }
-        }
+        cwd_str = _normalize_policy_path(cwd)
+        perm_cfg = build_permission_config(
+            writable_roots=writable_roots,
+            denied_paths=self._denied_paths,
+            network_access=network_access,
+        )
         if thread_id:
             try:
                 self.call(
@@ -255,8 +352,8 @@ class CodexAppClient:
                         "threadId": thread_id,
                         "cwd": cwd_str,
                         "approvalPolicy": "never",
-                        "sandbox": "workspace-write",
-                        "config": sandbox_cfg,
+                        "permissions": PROFILE_ID,
+                        "config": perm_cfg,
                         "excludeTurns": True,
                     },
                     timeout=30.0,
@@ -270,8 +367,8 @@ class CodexAppClient:
             {
                 "cwd": cwd_str,
                 "approvalPolicy": "never",
-                "sandbox": "workspace-write",
-                "config": sandbox_cfg,
+                "permissions": PROFILE_ID,
+                "config": perm_cfg,
                 "developerInstructions": instructions,
                 "ephemeral": False,
                 "serviceName": "Menderbug",
@@ -305,20 +402,15 @@ class CodexAppClient:
         with self._state_lock:
             self._turn_events[thread_id] = turn_q
 
-        extra_roots = [str(p.resolve()) for p in (writable_roots or ())]
         interrupted = False
         try:
             started = self.call(
                 "turn/start",
                 {
                     "threadId": thread_id,
-                    "cwd": str(cwd.resolve()),
+                    "cwd": _normalize_policy_path(cwd),
                     "approvalPolicy": "never",
-                    "sandboxPolicy": {
-                        "type": "workspaceWrite",
-                        "networkAccess": bool(network_access),
-                        "writableRoots": extra_roots,
-                    },
+                    "permissions": PROFILE_ID,
                     "input": [{"type": "text", "text": prompt, "text_elements": []}],
                 },
                 timeout=30.0,
@@ -331,7 +423,13 @@ class CodexAppClient:
             if initial_status in ("completed", "failed", "interrupted", "cancelled"):
                 if on_tick is not None:
                     on_tick()
-                return TurnOutcome(thread_id=thread_id, turn_id=turn_id, status=initial_status)
+                init_err_obj = turn_obj.get("error")
+                init_err = (
+                    str(init_err_obj.get("message") or "")
+                    if isinstance(init_err_obj, dict)
+                    else (str(init_err_obj) if init_err_obj else "")
+                )
+                return TurnOutcome(thread_id=thread_id, turn_id=turn_id, status=initial_status, error=init_err)
 
             deadline = time.monotonic() + timeout
             last_interrupt_check = 0.0

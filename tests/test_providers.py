@@ -237,6 +237,122 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(verify_github_webhook(routes, "/github", sig, payload))
         self.assertTrue(wake.is_set())
 
+    def test_gitlab_and_github_find_or_create_skips_colliding_fork_requests(self) -> None:
+        calls: list[tuple[str, str, object]] = []
+
+        def fake_fork_urlopen(req: urllib.request.Request, timeout: float = 20.0) -> _FakeHttpResponse:
+            parsed = urllib.parse.urlsplit(req.full_url)
+            path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), path_q, body))
+
+            if path_q == "/gl/api/v4/user":
+                return _FakeHttpResponse(200, {"id": 88, "username": "glbot"})
+            if req.get_method() == "GET" and path_q.startswith("/gl/api/v4/projects/700/merge_requests?"):
+                # Return a colliding fork MR with source_project_id=9999 != 700!
+                return _FakeHttpResponse(
+                    200,
+                    [
+                        {
+                            "iid": 404,
+                            "title": "External fork MR with colliding branch",
+                            "state": "opened",
+                            "source_branch": "menderbug/issue-5",
+                            "target_branch": "trunk",
+                            "source_project_id": 9999,
+                            "target_project_id": 700,
+                            "sha": "1" * 40,
+                            "author": {"id": 500, "username": "outsider"},
+                            "assignees": [],
+                        }
+                    ],
+                )
+            if req.get_method() == "POST" and path_q == "/gl/api/v4/projects/700/merge_requests":
+                return _FakeHttpResponse(
+                    201,
+                    {
+                        "iid": 405,
+                        "title": body["title"],
+                        "description": body["description"],
+                        "state": "opened",
+                        "source_branch": body["source_branch"],
+                        "target_branch": body["target_branch"],
+                        "source_project_id": 700,
+                        "target_project_id": 700,
+                        "sha": "2" * 40,
+                        "author": {"id": 88, "username": "glbot"},
+                        "assignees": [{"id": 88, "username": "glbot"}],
+                    },
+                )
+            if path_q == "/gh/user":
+                return _FakeHttpResponse(200, {"id": 10, "login": "parallelarc"})
+            if req.get_method() == "GET" and path_q.startswith("/gh/repos/parallelarc/demo/pulls?"):
+                return _FakeHttpResponse(
+                    200,
+                    [
+                        {
+                            "number": 801,
+                            "title": "Fork PR",
+                            "state": "open",
+                            "draft": False,
+                            "merged": False,
+                            "user": {"id": 99, "login": "forker"},
+                            "assignees": [],
+                            "head": {"sha": "3" * 40, "ref": "menderbug/issue-1", "repo": {"id": 9999}},
+                            "base": {"ref": "main"},
+                        }
+                    ],
+                )
+            if req.get_method() == "POST" and path_q == "/gh/repos/parallelarc/demo/pulls":
+                return _FakeHttpResponse(
+                    201,
+                    {
+                        "number": 802,
+                        "title": body["title"],
+                        "body": body["body"],
+                        "state": "open",
+                        "draft": False,
+                        "merged": False,
+                        "user": {"id": 10, "login": "parallelarc"},
+                        "assignees": [{"id": 10, "login": "parallelarc"}],
+                        "head": {"sha": "4" * 40, "ref": body["head"], "repo": {"id": 500}},
+                        "base": {"ref": body["base"]},
+                    },
+                )
+            raise AssertionError(f"Unexpected call: {req.get_method()} {path_q}")
+
+        gl_cfg = ProjectConfig(
+            provider="gitlab",
+            path="group/app",
+            project_id=700,
+            token="glpat-testToken123456",
+            bot_login="glbot",
+            trusted_users=frozenset({"alice"}),
+            features=frozenset({"issues", "review"}),
+            gitlab_service_account_id=88,
+            api_base_url="http://api.test/gl/api/v4",
+        )
+        gh_cfg = ProjectConfig(
+            provider="github",
+            path="parallelarc/demo",
+            project_id=500,
+            token="ghp_testToken12345678",
+            bot_login="parallelarc",
+            trusted_users=frozenset({"parallelarc"}),
+            features=frozenset({"issues", "review"}),
+            api_base_url="http://api.test/gh",
+        )
+        with patch("urllib.request.urlopen", side_effect=fake_fork_urlopen):
+            mr = GitLabProvider(gl_cfg).find_or_create_request("menderbug/issue-5", "trunk", "fix: #5", "Closes #5")
+            self.assertEqual(mr.number, 405)
+            self.assertTrue(mr.same_repo)
+            # Must NEVER PUT assignee changes onto fork MR !404!
+            self.assertFalse(any(m == "PUT" for m, _, _ in calls))
+
+            pr = GitHubProvider(gh_cfg).find_or_create_request("menderbug/issue-1", "main", "fix: #1", "Closes #1")
+            self.assertEqual(pr.number, 802)
+            self.assertTrue(pr.same_repo)
+
 
 if __name__ == "__main__":
     unittest.main()

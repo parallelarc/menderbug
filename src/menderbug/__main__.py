@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 
-from menderbug.codex_rpc import CodexAppClient, CodexRpcError, normalize_host_proxy
+from menderbug.codex_rpc import CodexAppClient, CodexRpcError, default_denied_paths, normalize_host_proxy
 from menderbug.config import ConfigError, ProjectConfig, RuntimePaths, load_projects, write_secret_entry
 from menderbug.coordinator import ProjectCoordinator
 from menderbug.providers import ProviderError, make_provider, start_github_webhook_server
@@ -103,7 +103,8 @@ def run_preflight(root: Path, *, codex_client: CodexAppClient | None = None) -> 
     paths.ensure_dirs()
 
     own_codex = codex_client is None
-    client = codex_client or CodexAppClient(https_proxy=proxy)
+    denied = default_denied_paths(root=paths.root, data_dir=paths.data_dir, logs_dir=paths.logs_dir)
+    client = codex_client or CodexAppClient(https_proxy=proxy, denied_paths=denied)
     try:
         server_info = client.preflight()
     finally:
@@ -172,7 +173,8 @@ def run_daemon(root: Path) -> int:
             sys.stderr.write(f"Another Menderbug daemon already holds {lock_path}\n")
             return 1
 
-        codex = CodexAppClient(https_proxy=proxy)
+        denied = default_denied_paths(root=paths.root, data_dir=paths.data_dir, logs_dir=paths.logs_dir)
+        codex = CodexAppClient(https_proxy=proxy, denied_paths=denied)
         info = codex.preflight()
         log.info("CODEX_CONNECTED codex_home=%s projects=%d", info.get("codexHome", ""), len(configs))
 

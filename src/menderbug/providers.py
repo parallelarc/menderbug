@@ -418,8 +418,13 @@ class GitHubProvider(BaseProvider):
         existing, _ = self._request_json(
             "GET", f"{self.base_api}/repos/{self.config.path}/pulls?state=open&head={head_q}&base={base_q}"
         )
-        if isinstance(existing, list) and existing:
-            pr = self._parse_pr(existing[0])
+        same_repo_prs = [
+            parsed
+            for parsed in (self._parse_pr(r) for r in (existing if isinstance(existing, list) else ()) if isinstance(r, dict))
+            if parsed.same_repo
+        ]
+        if same_repo_prs:
+            pr = same_repo_prs[0]
         else:
             created, _ = self._request_json(
                 "POST",
@@ -429,6 +434,8 @@ class GitHubProvider(BaseProvider):
             if not isinstance(created, dict):
                 raise ProviderError("Failed to create GitHub PR")
             pr = self._parse_pr(created)
+            if not pr.same_repo:
+                raise ProviderError(f"GitHub PR #{pr.number} is not a same-repository pull request")
         if assign_bot and not self.is_assigned_to_bot(pr.assignees):
             bot = self.bot_actor()
             self._request_json(
@@ -437,6 +444,8 @@ class GitHubProvider(BaseProvider):
                 {"assignees": [bot.login]},
             )
             pr = self.get_request(pr.number)
+            if not pr.same_repo:
+                raise ProviderError(f"GitHub PR #{pr.number} is not a same-repository pull request")
         return pr
 
     def react_issue(self, iid: int, emoji: str) -> None:
@@ -650,8 +659,13 @@ class GitLabProvider(BaseProvider):
             f"?state=opened&source_branch={src_q}&target_branch={tgt_q}",
         )
         bot = self.bot_actor()
-        if isinstance(existing, list) and existing:
-            mr = self._parse_mr(existing[0])
+        same_repo_mrs = [
+            parsed
+            for parsed in (self._parse_mr(r) for r in (existing if isinstance(existing, list) else ()) if isinstance(r, dict))
+            if parsed.same_repo
+        ]
+        if same_repo_mrs:
+            mr = same_repo_mrs[0]
             if assign_bot and not self.is_assigned_to_bot(mr.assignees):
                 updated, _ = self._request_json(
                     "PUT",
@@ -660,10 +674,13 @@ class GitLabProvider(BaseProvider):
                 )
                 if isinstance(updated, dict):
                     mr = self._parse_mr(updated)
+                    if not mr.same_repo:
+                        raise ProviderError(f"GitLab MR !{mr.number} is not a same-repository merge request")
             return mr
         payload: dict[str, object] = {
             "source_branch": branch,
             "target_branch": base,
+            "target_project_id": self.config.project_id,
             "title": title,
             "description": body,
         }
@@ -674,7 +691,10 @@ class GitLabProvider(BaseProvider):
         )
         if not isinstance(created, dict):
             raise ProviderError("Failed to create GitLab MR")
-        return self._parse_mr(created)
+        mr = self._parse_mr(created)
+        if not mr.same_repo:
+            raise ProviderError(f"Created GitLab MR !{mr.number} is not a same-repository merge request")
+        return mr
 
     def _award(self, kind: str, iid: int, emoji: str) -> None:
         try:

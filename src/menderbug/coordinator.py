@@ -137,6 +137,8 @@ class ProjectCoordinator:
         self._state_lock = threading.Lock()
         self._slots_lock = threading.Lock()
         self._slots: dict[str, _TaskSlot] = {}
+        self._pr_locks_guard = threading.Lock()
+        self._pr_locks: dict[int, threading.Lock] = {}
         self._own_executor = executor is None
         self._executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"mb-{config.key}")
         self._state = self._load_state()
@@ -185,6 +187,28 @@ class ProjectCoordinator:
             rec = self._state.get(bucket, {}).get(key, {})
             return json.loads(json.dumps(rec))
 
+    def _pr_lock(self, pr_number: int) -> threading.Lock:
+        with self._pr_locks_guard:
+            lock = self._pr_locks.get(pr_number)
+            if lock is None:
+                lock = threading.Lock()
+                self._pr_locks[pr_number] = lock
+            return lock
+
+    def _is_issue_managed_pr(self, pr_number: int, head_ref: str = "") -> bool:
+        """Return True when a PR number or in-flight issue branch belongs to an Issue task."""
+        with self._state_lock:
+            for rec in self._state.get("issues", {}).values():
+                if int(rec.get("pr_number") or 0) == pr_number:
+                    return True
+                if (
+                    head_ref
+                    and rec.get("status") not in ("merged", "closed")
+                    and str(rec.get("branch") or "") == head_ref
+                ):
+                    return True
+        return False
+
     def _slot_for(self, slot_key: str) -> _TaskSlot:
         with self._slots_lock:
             slot = self._slots.get(slot_key)
@@ -211,6 +235,8 @@ class ProjectCoordinator:
             keep_going = False
             try:
                 keep_going = bool(runner())
+            except ProviderError as exc:
+                log.warning("Task %s transient provider error: %s", slot_key, exc)
             except Exception:
                 log.exception("Task %s raised unexpected error", slot_key)
             with slot.lock:
@@ -267,7 +293,10 @@ class ProjectCoordinator:
             open_eligible = {
                 req.number
                 for req in assigned_reqs
-                if req.number not in managed_prs and not req.draft and req.same_repo
+                if req.number not in managed_prs
+                and not self._is_issue_managed_pr(req.number, req.head_ref)
+                and not req.draft
+                and req.same_repo
             }
             with self._state_lock:
                 tracked_open_reviews = {
@@ -275,6 +304,7 @@ class ProjectCoordinator:
                     for num_str, rec in self._state.get("reviews", {}).items()
                     if int(num_str) not in managed_prs and rec.get("status") not in ("merged", "closed")
                 }
+            tracked_open_reviews = {n for n in tracked_open_reviews if not self._is_issue_managed_pr(n)}
 
             for pr_num in sorted(open_eligible | tracked_open_reviews):
                 slot_key = f"{self.config.key}:review:{pr_num}"
@@ -293,11 +323,14 @@ class ProjectCoordinator:
         issue: Issue | None,
         pr: ChangeRequest | None,
         agent_comments: dict[str, str],
+        issue_handoff_comment_id: int | None = None,
     ) -> list[FilteredMessage]:
         bot = self.provider.bot_actor()
         messages: list[FilteredMessage] = []
         if issue is not None and not issue.confidential:
             for c in self.provider.list_issue_comments(issue.iid):
+                if pr is not None and issue_handoff_comment_id is not None and c.id > issue_handoff_comment_id:
+                    continue
                 role = classify_comment(c, bot, self.provider.is_trusted_login, agent_comments)
                 if role is not None:
                     messages.append(
@@ -349,9 +382,17 @@ class ProjectCoordinator:
         messages: list[FilteredMessage],
     ) -> str | None:
         """Determine whether 'dev', 'review', or None should run next."""
+        issue_human_msgs = [m for m in messages if m.role == "human" and m.source.startswith("Issue #")]
+        pr_human_msgs = [m for m in messages if m.role == "human" and not m.source.startswith("Issue #")]
         human_msgs = [m for m in messages if m.role == "human"]
-        latest_human_id = max((m.comment_id for m in human_msgs), default=0)
-        seen_human_id = int(rec.get("seen_human_comment_id", 0))
+
+        latest_issue_human_id = max((m.comment_id for m in issue_human_msgs), default=0)
+        latest_pr_human_id = max((m.comment_id for m in pr_human_msgs), default=0)
+        latest_human_id = max(latest_issue_human_id, latest_pr_human_id)
+
+        legacy_seen = int(rec.get("seen_human_comment_id", 0))
+        seen_issue_id = int(rec.get("seen_issue_human_id", legacy_seen))
+        seen_pr_id = int(rec.get("seen_pr_human_id", legacy_seen if pr is not None else 0))
 
         trusted_issue_author = self.provider.is_trusted_login(issue.author.login)
         if not trusted_issue_author and not human_msgs:
@@ -367,20 +408,30 @@ class ProjectCoordinator:
                 r["round"] = 0
                 r["status"] = "active"
                 r["next_actor"] = "dev"
+                r["seen_issue_human_id"] = latest_issue_human_id
+                r["seen_pr_human_id"] = latest_pr_human_id
                 r["seen_human_comment_id"] = latest_human_id
                 r.setdefault("agent_comments", {})
 
             self._update_task("issues", str(issue.iid), _init)
             return "dev"
 
-        # 2. A new whitelisted human comment takes precedence, resets round budget, and wakes Dev (or @review).
-        if latest_human_id > seen_human_id:
-            newest_human = [m for m in human_msgs if m.comment_id > seen_human_id][-1]
+        # 2. A new whitelisted human comment on the active control thread (or unread pre-handoff Issue comment)
+        #    takes precedence, resets round budget, and wakes Dev (or @review).
+        unread_issue = [m for m in issue_human_msgs if m.comment_id > seen_issue_id]
+        unread_pr = [m for m in pr_human_msgs if m.comment_id > seen_pr_id]
+        if unread_issue or unread_pr:
+            newest_human = unread_pr[-1] if unread_pr else unread_issue[-1]
             wants_review = pr is not None and newest_human.body.lstrip().lower().startswith("@review")
+            new_seen_issue = max(seen_issue_id, latest_issue_human_id)
+            new_seen_pr = max(seen_pr_id, latest_pr_human_id)
 
             def _on_human(r: dict) -> None:
-                r["seen_human_comment_id"] = latest_human_id
+                r["seen_issue_human_id"] = new_seen_issue
+                r["seen_pr_human_id"] = new_seen_pr
+                r["seen_human_comment_id"] = max(new_seen_issue, new_seen_pr)
                 r["round"] = 0
+                r["errors"] = 0
                 r["status"] = "active"
                 r["next_actor"] = "review" if wants_review else "dev"
 
@@ -437,8 +488,21 @@ class ProjectCoordinator:
         if pr is not None and not self._pr_is_eligible(pr):
             return False
 
+        handoff_id: int | None = None
+        if pr is not None:
+            if "issue_handoff_comment_id" in rec:
+                handoff_id = int(rec["issue_handoff_comment_id"])
+            else:
+                handoff_id = int(rec.get("seen_issue_human_id", rec.get("seen_human_comment_id", 0)))
+                rec = self._update_task(
+                    "issues", key, lambda r, h=handoff_id: r.update(issue_handoff_comment_id=h)
+                )
+
         messages = self._collect_control_thread(
-            issue=issue, pr=pr, agent_comments=rec.get("agent_comments", {})
+            issue=issue,
+            pr=pr,
+            agent_comments=rec.get("agent_comments", {}),
+            issue_handoff_comment_id=handoff_id,
         )
         actor = self._decide_issue_actor(rec, issue, pr, messages)
         if actor is None:
@@ -461,8 +525,21 @@ class ProjectCoordinator:
             if int(updated.get("errors", 0)) >= 3:
                 log.error("Task issue #%d failed 3 times (%s); pausing for human", iid, exc)
                 self._update_task(
-                    "issues", key, lambda r: r.update(status="hold", next_actor="human", errors=0)
+                    "issues", key, lambda r: r.update(status="hold", next_actor="human")
                 )
+                cur_pr_num = updated.get("pr_number") or (pr.number if pr is not None else None)
+                try:
+                    self._post_control_comment(
+                        bucket="issues",
+                        task_key=key,
+                        role="system",
+                        header="**[Menderbug · 执行异常已挂起]**",
+                        body="连续 3 次执行未成功完成，已暂停自动重试并等待维护者在主控串回复后继续。",
+                        issue_iid=iid,
+                        pr_number=int(cur_pr_num) if cur_pr_num is not None else None,
+                    )
+                except ProviderError as post_exc:
+                    log.warning("Could not post hold notice for issue #%d: %s", iid, post_exc)
             else:
                 log.warning("Task issue #%d transient error (%s); will retry on next poll", iid, exc)
             return False
@@ -495,17 +572,20 @@ class ProjectCoordinator:
 
         if issue is not None and not issue.confidential:
             lines.append("")
-            lines.append(f"## Issue #{issue.iid}：{self._clean(issue.title)}")
             if self.provider.is_trusted_login(issue.author.login):
+                lines.append(f"## Issue #{issue.iid}：{self._clean(issue.title)}")
                 lines.append(f"作者：`@{issue.author.login}`（白名单信任成员）\n")
                 lines.append(self._clean(issue.body) or "（无正文）")
             else:
-                lines.append("（非白名单作者创建的 Issue 原始正文已隐藏，仅以白名单成员评论指令为准）")
+                lines.append(f"## Issue #{issue.iid}：（非白名单作者标题已隐藏）")
+                lines.append("（非白名单作者创建的 Issue 原始标题与正文已隐藏，仅以白名单成员评论指令为准）")
         elif pr is not None:
             lines.append("")
-            lines.append(f"## {self.config.mr_kind} #{pr.number}：{self._clean(pr.title)}")
             if self.provider.is_trusted_login(pr.author.login):
+                lines.append(f"## {self.config.mr_kind} #{pr.number}：{self._clean(pr.title)}")
                 lines.append(self._clean(pr.body) or "（无描述）")
+            else:
+                lines.append(f"## {self.config.mr_kind} #{pr.number}")
 
         lines.append("")
         if full or seen_cursor <= 0:
@@ -586,6 +666,14 @@ class ProjectCoordinator:
         self._update_task(bucket, task_key, _record)
         return comment
 
+    def _default_pr_title(self, issue: Issue, requested_title: object) -> str:
+        explicit = str(requested_title or "").strip()
+        if explicit:
+            return self._clean(explicit)
+        if self.provider.is_trusted_login(issue.author.login) and issue.title.strip():
+            return self._clean(f"fix: resolve #{issue.iid} {issue.title.strip()[:80]}")
+        return f"fix: resolve #{issue.iid}"
+
     @staticmethod
     def _default_commit_msg(req: dict, fallback: str) -> str:
         explicit = str(req.get("commit_message") or "").strip()
@@ -645,8 +733,16 @@ class ProjectCoordinator:
                 return {"ok": False, "error": f"Linked {self.config.mr_kind} #{live_pr.number} is no longer open/assigned."}
 
             if op == "context":
+                cur_handoff = (
+                    int(cur["issue_handoff_comment_id"])
+                    if live_pr is not None and "issue_handoff_comment_id" in cur
+                    else None
+                )
                 msgs = self._collect_control_thread(
-                    issue=live_issue, pr=live_pr, agent_comments=cur.get("agent_comments", {})
+                    issue=live_issue,
+                    pr=live_pr,
+                    agent_comments=cur.get("agent_comments", {}),
+                    issue_handoff_comment_id=cur_handoff,
                 )
                 if msgs:
                     turn_state["max_comment_seen"] = max(
@@ -665,6 +761,7 @@ class ProjectCoordinator:
                 return {"ok": True, "output": text}
 
             if op == "deliver":
+                self._update_task("issues", key, lambda r: r.update(branch=feature_branch))
                 pushed_sha = push_dev_commit(
                     self.paths,
                     self.config.key,
@@ -676,7 +773,10 @@ class ProjectCoordinator:
                     commit_message=str(req.get("commit_message") or ""),
                 )
                 first_pr = live_pr is None
-                pr_title = str(req.get("title") or "").strip() or f"fix: resolve #{iid} {live_issue.title[:80]}"
+                pre_handoff_max = (
+                    max((c.id for c in self.provider.list_issue_comments(iid)), default=0) if first_pr else None
+                )
+                pr_title = self._default_pr_title(live_issue, req.get("title"))
                 pr_desc = f"Closes #{iid}\n\n{self._clean(str(req.get('body') or ''))}".strip()
                 live_pr = self.provider.find_or_create_request(
                     feature_branch,
@@ -685,9 +785,24 @@ class ProjectCoordinator:
                     pr_desc,
                     assign_bot=self.config.auto_assign,
                 )
+                if not live_pr.same_repo:
+                    raise ProviderError(
+                        f"Refusing non-same-repository {self.config.mr_kind} #{live_pr.number}"
+                    )
                 pr = live_pr
+
+                def _claim_pr_immediately(r: dict) -> None:
+                    r["pr_number"] = live_pr.number
+                    r["branch"] = feature_branch
+                    r["last_bot_pushed_sha"] = pushed_sha
+                    r["last_known_sha"] = pushed_sha
+                    if first_pr and pre_handoff_max is not None:
+                        r.setdefault("issue_handoff_comment_id", pre_handoff_max)
+
+                self._update_task("issues", key, _claim_pr_immediately)
+
                 if first_pr:
-                    self._post_control_comment(
+                    handoff_comment = self._post_control_comment(
                         bucket="issues",
                         task_key=key,
                         role="system",
@@ -695,6 +810,11 @@ class ProjectCoordinator:
                         body=f"已创建 {self.config.mr_kind} #{live_pr.number}（分支 `{feature_branch}`），后续开发与审查讨论集中在该 {self.config.mr_kind} 主控串。",
                         issue_iid=iid,
                         pr_number=None,
+                    )
+                    self._update_task(
+                        "issues",
+                        key,
+                        lambda r, hid=handoff_comment.id: r.update(issue_handoff_comment_id=hid),
                     )
                 self._post_control_comment(
                     bucket="issues",
@@ -724,6 +844,7 @@ class ProjectCoordinator:
             if op == "ask_human":
                 pushed_note = ""
                 if req.get("push"):
+                    self._update_task("issues", key, lambda r: r.update(branch=feature_branch))
                     pushed_sha = push_dev_commit(
                         self.paths,
                         self.config.key,
@@ -734,8 +855,11 @@ class ProjectCoordinator:
                         default_branch=base_branch,
                         commit_message=self._default_commit_msg(req, f"fix: partial update for #{iid}"),
                     )
-                    pr_title = str(req.get("title") or "").strip() or f"fix: resolve #{iid} {live_issue.title[:80]}"
+                    pr_title = self._default_pr_title(live_issue, req.get("title"))
                     first_pr = live_pr is None
+                    pre_handoff_max = (
+                        max((c.id for c in self.provider.list_issue_comments(iid)), default=0) if first_pr else None
+                    )
                     live_pr = self.provider.find_or_create_request(
                         feature_branch,
                         base_branch,
@@ -743,10 +867,24 @@ class ProjectCoordinator:
                         f"Closes #{iid}\n\n{self._clean(str(req.get('body') or ''))}",
                         assign_bot=self.config.auto_assign,
                     )
+                    if not live_pr.same_repo:
+                        raise ProviderError(
+                            f"Refusing non-same-repository {self.config.mr_kind} #{live_pr.number}"
+                        )
                     pr = live_pr
+
+                    def _claim_hold_pr_immediately(r: dict) -> None:
+                        r["pr_number"] = live_pr.number
+                        r["branch"] = feature_branch
+                        r["last_bot_pushed_sha"] = pushed_sha
+                        r["last_known_sha"] = pushed_sha
+                        if first_pr and pre_handoff_max is not None:
+                            r.setdefault("issue_handoff_comment_id", pre_handoff_max)
+
+                    self._update_task("issues", key, _claim_hold_pr_immediately)
                     pushed_note = f"（已推送部分修改 `{pushed_sha[:12]}`）"
                     if first_pr:
-                        self._post_control_comment(
+                        handoff_comment = self._post_control_comment(
                             bucket="issues",
                             task_key=key,
                             role="system",
@@ -755,15 +893,11 @@ class ProjectCoordinator:
                             issue_iid=iid,
                             pr_number=None,
                         )
-                    self._update_task(
-                        "issues",
-                        key,
-                        lambda r: r.update(
-                            pr_number=live_pr.number,
-                            last_bot_pushed_sha=pushed_sha,
-                            last_known_sha=pushed_sha,
-                        ),
-                    )
+                        self._update_task(
+                            "issues",
+                            key,
+                            lambda r, hid=handoff_comment.id: r.update(issue_handoff_comment_id=hid),
+                        )
 
                 self._post_control_comment(
                     bucket="issues",
@@ -813,6 +947,11 @@ class ProjectCoordinator:
         )
 
         if not turn_state["acted"] and not outcome.interrupted:
+            if outcome.status != "completed":
+                raise CodexRpcError(
+                    f"Dev turn {outcome.turn_id} failed with status={outcome.status}: {outcome.error or 'no output'}"
+                )
+
             def _idle(r: dict) -> None:
                 r["dev_seen_comment_id"] = turn_state["max_comment_seen"]
                 r["next_actor"] = "human"
@@ -823,6 +962,10 @@ class ProjectCoordinator:
         return updated.get("next_actor") == "review"
 
     def _run_issue_review_turn(self, iid: int, issue: Issue, pr: ChangeRequest, rec: dict) -> bool:
+        with self._pr_lock(pr.number):
+            return self._run_issue_review_turn_locked(iid, issue, pr, rec)
+
+    def _run_issue_review_turn_locked(self, iid: int, issue: Issue, pr: ChangeRequest, rec: dict) -> bool:
         key = str(iid)
         head_sha = pr.head_sha
         base_branch = pr.base_ref or self.provider.default_branch
@@ -870,8 +1013,14 @@ class ProjectCoordinator:
                 return {"ok": False, "error": f"{self.config.mr_kind} head moved to {live_pr.head_sha[:12]} during review."}
 
             if op == "context":
+                cur_handoff = (
+                    int(cur["issue_handoff_comment_id"]) if "issue_handoff_comment_id" in cur else None
+                )
                 msgs = self._collect_control_thread(
-                    issue=live_issue, pr=live_pr, agent_comments=cur.get("agent_comments", {})
+                    issue=live_issue,
+                    pr=live_pr,
+                    agent_comments=cur.get("agent_comments", {}),
+                    issue_handoff_comment_id=cur_handoff,
                 )
                 if msgs:
                     turn_state["max_comment_seen"] = max(
@@ -1011,14 +1160,8 @@ class ProjectCoordinator:
         )
 
         if not turn_state["acted"] and not outcome.interrupted:
-            self._update_task(
-                "issues",
-                key,
-                lambda r: r.update(
-                    review_seen_comment_id=turn_state["max_comment_seen"],
-                    status="hold",
-                    next_actor="human",
-                ),
+            raise CodexRpcError(
+                f"Review turn {outcome.turn_id} exited ({outcome.status}) without verdict: {outcome.error or 'no output'}"
             )
 
         updated = self._get_task("issues", key)
@@ -1026,9 +1169,17 @@ class ProjectCoordinator:
 
     def _step_standalone_review(self, number: int) -> bool:
         """Review a standalone assigned same-repo PR/MR authored by a trusted user."""
+        with self._pr_lock(number):
+            return self._step_standalone_review_locked(number)
+
+    def _step_standalone_review_locked(self, number: int) -> bool:
+        if self._is_issue_managed_pr(number):
+            return False
         key = str(number)
         rec = self._get_task("reviews", key)
         pr = self.provider.get_request(number)
+        if self._is_issue_managed_pr(number, pr.head_ref):
+            return False
 
         if pr.state in ("merged", "closed"):
             self.codex.archive_thread(rec.get("review_thread_id"))
@@ -1095,6 +1246,8 @@ class ProjectCoordinator:
                 op = req.get("op")
                 cur = self._get_task("reviews", key)
                 live_pr = self.provider.get_request(number)
+                if self._is_issue_managed_pr(number, live_pr.head_ref):
+                    return {"ok": False, "error": f"{self.config.mr_kind} #{number} is managed by an Issue task."}
                 if not self._pr_is_eligible(live_pr) or not self.provider.is_trusted_login(live_pr.author.login):
                     return {"ok": False, "error": f"{self.config.mr_kind} is no longer open/assigned."}
                 if live_pr.head_sha != head_sha:
@@ -1155,7 +1308,8 @@ class ProjectCoordinator:
             def check_stale() -> bool:
                 live_pr = self.provider.get_request(number)
                 return (
-                    not self._pr_is_eligible(live_pr)
+                    self._is_issue_managed_pr(number, live_pr.head_ref)
+                    or not self._pr_is_eligible(live_pr)
                     or not self.provider.is_trusted_login(live_pr.author.login)
                     or live_pr.head_sha != head_sha
                 )

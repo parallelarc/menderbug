@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import uuid
 
 from menderbug.config import RuntimePaths
 
@@ -14,6 +16,18 @@ _SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _FORBIDDEN_BASENAMES = frozenset({".env", "auth.json", "credentials.json", "id_rsa", "id_ed25519"})
 _FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".token")
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _repo_lock(bare_dir: Path) -> threading.Lock:
+    key = str(bare_dir.resolve())
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
 
 
 class GitWorkspaceError(RuntimeError):
@@ -100,16 +114,7 @@ def ensure_mailbox_dirs(paths: RuntimePaths, workspace: Path) -> Path:
     return mailbox
 
 
-def sync_bare_repo(
-    paths: RuntimePaths,
-    project_key: str,
-    remote_url: str,
-    auth_header: str = "",
-    *,
-    extra_ref: str = "",
-) -> Path:
-    """Ensure local bare cache exists and fetch latest branch heads without storing tokens on disk."""
-    bare_dir = paths.repos_dir / f"{project_key}.git"
+def _ensure_bare_origin_locked(bare_dir: Path, remote_url: str) -> None:
     if not (bare_dir / "HEAD").is_file():
         bare_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         run_git(["init", "--bare", str(bare_dir)])
@@ -119,6 +124,15 @@ def sync_bare_repo(
     else:
         run_git(["remote", "add", "origin", remote_url], cwd=bare_dir)
 
+
+def _sync_bare_repo_locked(
+    bare_dir: Path,
+    remote_url: str,
+    auth_header: str = "",
+    *,
+    extra_ref: str = "",
+) -> Path:
+    _ensure_bare_origin_locked(bare_dir, remote_url)
     refspecs = ["+refs/heads/*:refs/heads/*"]
     if extra_ref:
         refspecs.append(extra_ref)
@@ -129,6 +143,20 @@ def sync_bare_repo(
         remote_url=remote_url,
     )
     return bare_dir
+
+
+def sync_bare_repo(
+    paths: RuntimePaths,
+    project_key: str,
+    remote_url: str,
+    auth_header: str = "",
+    *,
+    extra_ref: str = "",
+) -> Path:
+    """Ensure local bare cache exists and fetch latest branch heads without storing tokens on disk."""
+    bare_dir = paths.repos_dir / f"{project_key}.git"
+    with _repo_lock(bare_dir):
+        return _sync_bare_repo_locked(bare_dir, remote_url, auth_header, extra_ref=extra_ref)
 
 
 def _configure_clone_identity(workspace: Path, bot_login: str) -> None:
@@ -160,41 +188,42 @@ def prepare_dev_workspace(
     """Create or refresh the isolated developer workspace for an Issue."""
     _validate_branch(base_branch)
     _validate_branch(feature_branch)
-    bare_dir = sync_bare_repo(paths, project_key, remote_url, auth_header)
+    bare_dir = paths.repos_dir / f"{project_key}.git"
     workspace = paths.worktrees_dir / f"{project_key}-issue-{issue_iid}-dev"
 
-    if not (workspace / ".git").exists():
-        if workspace.exists():
-            shutil.rmtree(workspace)
-        run_git(["clone", "--local", str(bare_dir), str(workspace)])
-        _configure_clone_identity(workspace, bot_login)
-        if _branch_exists_on_origin(workspace, feature_branch):
-            run_git(["checkout", "-B", feature_branch, f"refs/remotes/origin/{feature_branch}"], cwd=workspace)
+    with _repo_lock(bare_dir):
+        _sync_bare_repo_locked(bare_dir, remote_url, auth_header)
+        if not (workspace / ".git").exists():
+            if workspace.exists():
+                shutil.rmtree(workspace)
+            run_git(["clone", "--local", str(bare_dir), str(workspace)])
+            _configure_clone_identity(workspace, bot_login)
+            if _branch_exists_on_origin(workspace, feature_branch):
+                run_git(["checkout", "-B", feature_branch, f"refs/remotes/origin/{feature_branch}"], cwd=workspace)
+            else:
+                run_git(["checkout", "-B", feature_branch, f"refs/remotes/origin/{base_branch}"], cwd=workspace)
         else:
-            run_git(["checkout", "-B", feature_branch, f"refs/remotes/origin/{base_branch}"], cwd=workspace)
-    else:
-        _configure_clone_identity(workspace, bot_login)
-        run_git(["remote", "set-url", "origin", str(bare_dir)], cwd=workspace)
-        run_git(["fetch", "--prune", "origin"], cwd=workspace)
-        current_branch = run_git([" symbolic-ref", "--short", "HEAD"], cwd=workspace).strip() if False else ""
-        try:
-            current_branch = run_git(["symbolic-ref", "--short", "HEAD"], cwd=workspace).strip()
-        except GitWorkspaceError:
-            current_branch = ""
-        dirty = bool(run_git(["status", "--porcelain"], cwd=workspace).strip())
-        if current_branch != feature_branch and not dirty:
-            target = (
-                f"refs/remotes/origin/{feature_branch}"
-                if _branch_exists_on_origin(workspace, feature_branch)
-                else f"refs/remotes/origin/{base_branch}"
-            )
-            run_git(["checkout", "-B", feature_branch, target], cwd=workspace)
-        elif not dirty and _branch_exists_on_origin(workspace, feature_branch):
-            # If a human pushed a commit onto the PR branch, fast-forward cleanly.
+            _configure_clone_identity(workspace, bot_login)
+            run_git(["remote", "set-url", "origin", str(bare_dir)], cwd=workspace)
+            run_git(["fetch", "--prune", "origin"], cwd=workspace)
             try:
-                run_git(["merge", "--ff-only", f"refs/remotes/origin/{feature_branch}"], cwd=workspace)
+                current_branch = run_git(["symbolic-ref", "--short", "HEAD"], cwd=workspace).strip()
             except GitWorkspaceError:
-                pass
+                current_branch = ""
+            dirty = bool(run_git(["status", "--porcelain"], cwd=workspace).strip())
+            if current_branch != feature_branch and not dirty:
+                target = (
+                    f"refs/remotes/origin/{feature_branch}"
+                    if _branch_exists_on_origin(workspace, feature_branch)
+                    else f"refs/remotes/origin/{base_branch}"
+                )
+                run_git(["checkout", "-B", feature_branch, target], cwd=workspace)
+            elif not dirty and _branch_exists_on_origin(workspace, feature_branch):
+                # If a human pushed a commit onto the PR branch, fast-forward cleanly.
+                try:
+                    run_git(["merge", "--ff-only", f"refs/remotes/origin/{feature_branch}"], cwd=workspace)
+                except GitWorkspaceError:
+                    pass
 
     ensure_mailbox_dirs(paths, workspace)
     return workspace
@@ -221,26 +250,29 @@ def prepare_review_workspace(
         if provider_name == "github"
         else f"+refs/merge-requests/{pr_number}/head:refs/remotes/pr/{pr_number}"
     )
-    try:
-        bare_dir = sync_bare_repo(paths, project_key, remote_url, auth_header, extra_ref=extra_ref)
-    except GitWorkspaceError:
-        bare_dir = sync_bare_repo(paths, project_key, remote_url, auth_header)
-
+    bare_dir = paths.repos_dir / f"{project_key}.git"
     workspace = paths.worktrees_dir / f"{project_key}-pr-{pr_number}-review"
-    if not (workspace / ".git").exists():
-        if workspace.exists():
-            shutil.rmtree(workspace)
-        run_git(["clone", "--local", str(bare_dir), str(workspace)])
-        _configure_clone_identity(workspace, bot_login)
-    else:
-        _configure_clone_identity(workspace, bot_login)
-        run_git(["remote", "set-url", "origin", str(bare_dir)], cwd=workspace)
 
-    run_git(["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=workspace)
-    try:
-        run_git(["cat-file", "-e", f"{head_sha}^{{commit}}"], cwd=workspace)
-    except GitWorkspaceError:
-        run_git(["fetch", "origin", head_sha], cwd=workspace)
+    with _repo_lock(bare_dir):
+        try:
+            _sync_bare_repo_locked(bare_dir, remote_url, auth_header, extra_ref=extra_ref)
+        except GitWorkspaceError:
+            _sync_bare_repo_locked(bare_dir, remote_url, auth_header)
+
+        if not (workspace / ".git").exists():
+            if workspace.exists():
+                shutil.rmtree(workspace)
+            run_git(["clone", "--local", str(bare_dir), str(workspace)])
+            _configure_clone_identity(workspace, bot_login)
+        else:
+            _configure_clone_identity(workspace, bot_login)
+            run_git(["remote", "set-url", "origin", str(bare_dir)], cwd=workspace)
+
+        run_git(["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=workspace)
+        try:
+            run_git(["cat-file", "-e", f"{head_sha}^{{commit}}"], cwd=workspace)
+        except GitWorkspaceError:
+            run_git(["fetch", "origin", head_sha], cwd=workspace)
 
     run_git(["checkout", "--force", "--detach", head_sha], cwd=workspace)
     run_git(["clean", "-fd"], cwd=workspace)
@@ -306,15 +338,29 @@ def push_dev_commit(
         )
 
     bare_dir = paths.repos_dir / f"{project_key}.git"
-    run_git(["fetch", str(workspace), f"{head_sha}:refs/heads/{feature_branch}"], cwd=bare_dir)
-    run_git(
-        ["push", "origin", f"refs/heads/{feature_branch}:refs/heads/{feature_branch}"],
-        cwd=bare_dir,
-        auth_header=auth_header,
-        remote_url=remote_url,
-    )
-    # Keep workspace's origin/<feature_branch> tracking ref aligned with what was pushed.
-    run_git(["fetch", "origin", feature_branch], cwd=workspace)
+    push_ref = f"refs/menderbug/push/{uuid.uuid4().hex}"
+    with _repo_lock(bare_dir):
+        _ensure_bare_origin_locked(bare_dir, remote_url)
+        try:
+            run_git(["fetch", str(workspace), f"HEAD:{push_ref}"], cwd=bare_dir)
+            fetched_sha = run_git(["rev-parse", push_ref], cwd=bare_dir).strip()
+            if fetched_sha != head_sha:
+                raise GitWorkspaceError(
+                    f"Workspace HEAD changed during push ({fetched_sha[:12]} != {head_sha[:12]})"
+                )
+            run_git(
+                ["push", "origin", f"{head_sha}:refs/heads/{feature_branch}"],
+                cwd=bare_dir,
+                auth_header=auth_header,
+                remote_url=remote_url,
+            )
+            run_git(["update-ref", f"refs/heads/{feature_branch}", head_sha], cwd=bare_dir)
+        finally:
+            try:
+                run_git(["update-ref", "-d", push_ref], cwd=bare_dir)
+            except GitWorkspaceError:
+                pass
+    run_git(["update-ref", f"refs/remotes/origin/{feature_branch}", head_sha], cwd=workspace)
     return head_sha
 
 

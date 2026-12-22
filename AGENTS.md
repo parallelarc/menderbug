@@ -21,7 +21,7 @@
 
 ## 权限与防注入防扯皮原则
 
-- **受控读入（物理防注入）**：Agent 运行在 Codex 原生 `workspace-write` 沙箱中（默认 `network_access = false`，工作区 `.git/config` 不含任何远端令牌）。所有线上需求与主控串讨论只能通过 `mb.py context` 读取，协调器按 `trusted_users` 白名单物理过滤掉一切路人评论与非白名单作者的原始 Issue 正文。
+- **受控读入（物理防注入）**：Agent 运行在 Codex 原生 `[permissions.menderbug]` Seatbelt 沙箱中（继承 `:workspace`，默认 `network_access = false`，工作区 `.git/config` 与子进程环境变量均不含任何远端令牌，并显式 `deny` 守护进程的 `.env`、`projects.toml`、`state/`、`logs/` 及宿主用户凭证目录）。所有线上需求与主控串讨论只能通过 `mb.py context` 读取，协调器按 `trusted_users` 白名单物理过滤掉一切路人评论与非白名单作者的原始 Issue 标题及正文。
 - **受控写出（角色最小权限）**：Agent 不直接持有平台令牌、不直接运行 `gh`/`glab` 或 `git push`，统一通过本地文件信箱调用 `mb.py`。系统不存在 `merge` 接口；`Review` 角色物理只读（拒绝 `deliver` 与 `--push`）；`Dev` 角色禁止直接推送默认主分支。
 - **反扯皮双保险**：`Dev` 拥有对等的拒修挂起权（遇到过度设计或吹毛求疵的审查意见可直接 `mb.py ask-human [--push]` 停机交由维护者拍板）；外层强制执行 `max_rounds`（默认 3 轮）硬熔断，超限自动挂起等待人工裁决。
 - **凭证保护**：禁止在源码、测试、日志或评论中暴露令牌。使用 `PYTHONPATH=src python3 -m menderbug secret token ... < /path/to/token` 从标准输入导入密钥，绝不在 Shell 中 `source .env`。
