@@ -7,7 +7,9 @@ import unicodedata
 # Presentation is independent of the vocabulary. Only unwrap markup around
 # content. Preserve code, link destinations, operators and unrecognized words.
 _BLOCK = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d{1,9}[.)]|#{1,6})[ \t]+(?:\[[xX]\][ \t]+)?(?=\S)")
-_EMPHASIS = re.compile(r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)([^*_\n]{1,256}?)(?<!\s)\1(?!\w)", re.ASCII)
+_EMPHASIS = re.compile(
+    r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)(.{1,256}?)(?<!\s)\1(?!\w)", re.ASCII | re.DOTALL
+)
 _SHORTCODE = re.compile(r"(?<!\w):(?:[+-]1|[a-z][a-z0-9_+-]{0,63}):(?!\w)", re.ASCII)
 _EMOJI = re.compile(r"[\U0001F1E6-\U0001F7FF\U0001F900-\U0001FAFF\u2600-\u2793\u2B50\uFE0F\u200D]+")
 _VOTE = re.compile(r"(?<!\S)[+-]1(?!\S)")
@@ -24,6 +26,12 @@ _CHINESE = re.compile(
     r"收到|已阅|同意|赞同?|(?:非常|十分)?(?:谢谢|感谢|多谢)(?:你|您)?(?:的?(?:修复|修改|更新))?了?|"
     r"辛苦了?|没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?"
 )
+
+
+def _unwrap(match):
+    # Markdown emphasis can span a soft break and contain another span or
+    # a shortcode. Only enter a matched, bounded span and keep all its words.
+    return _EMPHASIS.sub(_unwrap, match[2])
 
 
 def _only_phrases(text):
@@ -46,7 +54,7 @@ def acknowledgement(body):
     if "`" in body:
         return False
     text = unicodedata.normalize("NFKC", body).casefold()
-    text = _EMPHASIS.sub(r"\2", _BLOCK.sub("", text))
+    text = _EMPHASIS.sub(_unwrap, _BLOCK.sub("", text))
     # Pictographs can decorate a phrase. Keep their presence separately so
     # they never turn into words, numbers or operands in that phrase.
     text, shortcodes = _SHORTCODE.subn(" ", text)

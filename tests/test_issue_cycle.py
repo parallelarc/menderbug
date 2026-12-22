@@ -710,6 +710,16 @@ class IssueCycle(unittest.TestCase):
         for suggestion in ("+", "-", "*", "++", "!=", "::", ">>", "`ok`", "LGTM\n```suggestion\n>=\n```"):
             self.assertFalse(feedback.acknowledgement(suggestion))
 
+    def test_inline_emphasis_composes_with_line_breaks_and_reactions(self):
+        for phrase in ("感谢修复", "谢谢您的修改", "Thank you for the fixes", "Looks good to me"):
+            words = phrase.split() if " " in phrase else list(phrase)
+            for separator in ("\n", " 🙏\n", " :thumbs_up: ", " 🎉 "):
+                for wrapper in ("**{}**", "__{}__", "- **_{}_**", "1. *{}*"):
+                    text = wrapper.format(separator.join(words))
+                    self.assertTrue(feedback.acknowledgement(text), text)
+                    for problem in ("\n但仍然越界", " -1 ➜ +1", " `ok`", " fails on empty arrays"):
+                        self.assertFalse(feedback.acknowledgement(text + problem), text + problem)
+
     def test_reactions_between_words_cannot_turn_operands_into_votes(self):
         self.feedback_ready()
         for words in ("Thanks for the fixes!", "Thank you very much!", "Looks good to me"):
