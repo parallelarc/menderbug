@@ -3,37 +3,10 @@
 from copy import deepcopy
 import hashlib
 from itertools import islice
-import re
-import unicodedata
 
+from menderbug.issues.acknowledgements import acknowledgement
 from menderbug.projects import Failure
 from menderbug.review.discussions import Evidence, visible
-
-
-# Match entire acknowledgements. Keep operators and code delimiters out
-# of the punctuation and emoji set: an inline suggestion can be all symbols.
-REACTION = re.compile(
-    r"(?:[+-]1|:[+-]1:|:thumbsup:|:tada:|:heart:|:rocket:|:white_check_mark:|"
-    r"lgtm|looks good(?: to me)?|approved?|ok(?:ay)?|"
-    r"thanks?(?: you)?(?: (?:very|so) much| a lot)?"
-    r"(?: for (?:the (?:fix(?:es)?|updates?|changes?)|fixing (?:this|it)))?|"
-    r"great(?: job| work)?|nice(?: work)?|ship it|done|resolved|fixed|收到|已阅|同意|赞同?|"
-    r"(?:非常|十分)?(?:谢谢|感谢)(?:修复|修改|更新)?|辛苦了|"
-    r"没问题|没有问题|通过|已解决|已修复|可以合并|支持|好的?|"
-    r"[ .,:;!?…–—，。！？、：；❤♥❣☺✅✔☑✊✋✌✨⭐♂♀⚧\ufe0f\u200d\U0001F300-\U0001FAFF])*+", re.I,
-)
-EMPHASIS = re.compile(r"(?<!\w)(\*{1,3}|_{1,3})(?=\S)([^*_\n]{1,256}?)(?<!\s)\1(?!\w)")
-
-
-def acknowledgement(body):
-    """Recognize whole acknowledgements without removing code or standalone operators."""
-    plain = " ".join(unicodedata.normalize("NFKC", body).split())
-    if not plain:
-        return True
-    plain = EMPHASIS.sub(r"\2", plain)
-    # A hyphen between two phrases or a Markdown bullet is not a minus suggestion.
-    plain = re.sub(r"(?<!\S)-(?=\s)", " ", plain)
-    return bool(REACTION.fullmatch(plain))
 
 
 def version(body, state=""):
@@ -45,13 +18,27 @@ def posting(cycle, kind, target, body):
         cycle["feedback"].setdefault("posting", {})[version(body)] = [kind, target]
 
 
+def _confirm(cursor, ref, digest):
+    cursor.setdefault("versions", {})[ref] = digest
+    intent = cursor.get("posting", {}).pop(digest, None)
+    if intent and intent[1] == "request":
+        # The final scan can save a receipt before the corresponding outbox
+        # entry is removed. Keep that proof across a crash or stale read.
+        cursor.setdefault("receipts", {})[digest] = ref
+
+
+def confirmed(cycle, body):
+    return version(body) in cycle.get("feedback", {}).get("receipts", {})
+
+
+def delivered(cycle, body):
+    cycle.get("feedback", {}).get("receipts", {}).pop(version(body), None)
+
+
 def published(cycle, ref, body):
     # Only called after platform read-back, including recovery of a lost POST.
     if "feedback" in cycle:
-        cursor = cycle["feedback"]
-        digest = version(body)
-        cursor.setdefault("versions", {})[ref] = digest
-        cursor.get("posting", {}).pop(digest, None)
+        _confirm(cycle["feedback"], ref, version(body))
 
 
 class IncompleteFeedback(ValueError):
@@ -78,8 +65,11 @@ def comment_rows(read, size, cutoff=""):
     if crossed:
         # Check even when the next page was empty: its only row may have
         # shifted onto the preceding page. Never re-read beyond the delta.
-        if [snapshot(row) for row in islice(read(), crossed)] != records[:crossed]:
-            raise PageShift("comment page shifted")
+        reread = iter(read())
+        for expected in islice(records, crossed):
+            row = next(reread, None)
+            if row is None or snapshot(row) != expected:
+                raise PageShift("comment page shifted")
 
 
 class Inbox:
@@ -120,7 +110,7 @@ class Inbox:
             if self.cycle["threads"].get(target, root) != root:
                 return False
             self.cycle["threads"][target] = root
-        del posting[digest]
+        _confirm(self.cursor, ref, digest)
         return True
 
     def add(self, ref, note, *, root=None, parent=None, path="", line=None, side="new"):

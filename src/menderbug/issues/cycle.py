@@ -323,7 +323,7 @@ class Turn:
                 # retries where the previous POST may already have succeeded.
                 if c["phase"] == "ready" and target in ("issue", "request") and self.discover():
                     continue
-                if not found:
+                if not found and not (target == "request" and feedback.confirmed(c, body)):
                     before_post()
                     ident, _ = post(number, body, bot_id=c["bot_id"])
                     if not issue:
@@ -344,6 +344,8 @@ class Turn:
             # A retry must never turn a confirmed root into a reply to itself.
             c["failures"] = 0
             batch["outbox"].pop(0)
+            if target == "request":
+                feedback.delivered(c, body)
             if batch is not c and not batch["outbox"]:
                 del c["replies"]
             self.save()

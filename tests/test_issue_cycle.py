@@ -366,6 +366,39 @@ class IssueCycle(unittest.TestCase):
         self.assertIn("检查边界", str(self.solve.call_args.args[3]["repair"]["findings"]))
         self.assertIn("开发回复 F1", self.threads["abc"][0])
 
+    def test_read_failure_after_changed_page_cannot_hide_new_feedback(self):
+        self.feedback_ready("gitlab")
+        self.inline.extend({"id": i, "body": "LGTM", "updated_at": "2026-01-01T02:00:00Z"}
+                           for i in range(110, 130))
+        self.tick(queued=False)
+        pages = self.p.pages.side_effect
+        reads = 0
+
+        def reread():
+            yield dict(self.inline[-1], body="请检查长度")
+            self.fail("must stop as soon as the first row changed")
+
+        def broken(endpoint, **kwargs):
+            nonlocal reads
+            if endpoint.startswith("/16/notes"):
+                reads += 1
+                if reads == 2:
+                    return reread()
+                if reads >= 3:
+                    raise TimeoutError
+            return pages(endpoint, **kwargs)
+
+        self.p.pages.side_effect = broken
+        self.assertEqual(self.tick(), "sync")
+        self.assertFalse(self.state()["findings"])
+        for notes in self.issue_notes, self.request_notes:
+            self.assertIn("暂缓合并", notes[-1]["body"])
+        self.p.pages.side_effect = pages
+        self.inline[-1]["body"] = "请检查长度"
+        self.solve.return_value = solve("F1")
+        self.assertEqual(self.tick(), "review")
+        self.assertEqual(self.state()["findings"]["F1"]["detail"], "请检查长度")
+
     def test_gitlab_partial_feedback_revokes_both_notices_before_retry(self):
         self.feedback_ready("gitlab")
         note = {"id": 51, "type": "DiffNote", "body": "负数越界", "updated_at": "2026-05-01T01:02:03Z"}
@@ -556,6 +589,7 @@ class IssueCycle(unittest.TestCase):
             "Thank you  very much!", "thanks\nfor the fixes", "非常感谢！",
             "LGTM — thanks for the fix!", "LGTM: thanks for the fix!", "🙇‍♂️", "🙇🏽‍♀️",
             "LGTM - thanks for the fix!", "**LGTM**", "*LGTM* – __thanks__!", "- **感谢修复**",
+            "* LGTM", "+ LGTM", ":clap:", ":pray:",
         )
         for body in (*thanks, "Thank you for fixing this.", "感谢修复！", "Thanks so much for the updates."):
             self.post(self.request_notes, body)
@@ -568,6 +602,17 @@ class IssueCycle(unittest.TestCase):
         self.assertEqual(len(self.state()["findings"]), len(thanks))
         for item in self.state()["findings"].values():
             self.assertIn("still crash", item["detail"])
+
+    def test_formatting_does_not_change_the_meaning_of_feedback(self):
+        for text in ("LGTM", "Thanks for the fixes", "辛苦了", "🙇‍♂️", ":clap:", ":pray:", "👍！"):
+            for decoration in ("{}", "* {}", "+ {}", "- {}", "1. {}", "**{}**", "__{}__", "- [x] **{}**"):
+                with self.subTest(text=text, decoration=decoration):
+                    body = decoration.format(text)
+                    self.assertTrue(feedback.acknowledgement(body))
+                    for extra in ("输入为空时崩溃", "`>` → `>=`", "!= → ==", "check index 0"):
+                        self.assertFalse(feedback.acknowledgement(body + "\n" + extra))
+        for suggestion in ("+", "-", "*", "++", "!=", "::", ">>", "`ok`", "LGTM\n```suggestion\n>=\n```"):
+            self.assertFalse(feedback.acknowledgement(suggestion))
 
     def test_inline_operator_suggestions_wake_but_emoji_do_not(self):
         self.feedback_ready()
@@ -1068,6 +1113,36 @@ class IssueCycle(unittest.TestCase):
         self.tick(queued=False)
         self.assertEqual(sum("开发回复" in n["body"] for n in self.request_notes), 1)
         self.assertEqual(self.solve.call_count, 2)
+
+    def recovered_notice(self, provider):
+        self.feedback_ready(provider)
+        self.set_head(SECOND)
+        post = self.p.post_request_comment.side_effect
+
+        def timeout(iid, body, **kw):
+            result = post(iid, body, **kw)
+            if "待人工合并" in body:
+                raise TimeoutError
+            return result
+
+        self.p.post_request_comment.side_effect = timeout
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(self.state()["outbox"][0][0], "request")
+        self.p.post_request_comment.side_effect = post
+        # The explicit read is stale. Only the later feedback sync can see the POST.
+        self.p.request_comments.return_value = self.request_notes[:-1]
+        self.assertEqual(self.tick(), "ready")
+        self.assertFalse(self.state()["outbox"])
+        self.assertFalse(self.state()["feedback"]["posting"])
+        self.assertFalse(self.state()["feedback"]["receipts"])
+        for notes in self.issue_notes, self.request_notes:
+            self.assertEqual(sum(SECOND in n["body"] and "待人工合并" in n["body"] for n in notes), 1)
+
+    def test_github_receipt_from_final_sync_suppresses_second_post(self):
+        self.recovered_notice("github")
+
+    def test_gitlab_receipt_from_final_sync_suppresses_second_post(self):
+        self.recovered_notice("gitlab")
 
     def test_feedback_waits_for_both_assignments_and_trusted_source(self):
         self.feedback_ready()
