@@ -9,6 +9,7 @@ import unittest
 
 from menderbug.config import (
     ConfigError,
+    FeishuTarget,
     RuntimePaths,
     load_projects,
     parse_dotenv,
@@ -126,6 +127,76 @@ features = ["issues"]
             for invalid in ('feishu_notify=1', 'busy_notify_seconds=-1', 'busy_notify_seconds=true'):
                 projects.write_text(base + invalid)
                 with self.assertRaisesRegex(ConfigError, invalid.split("=")[0]):
+                    load()
+
+    def test_feishu_multi_targets_and_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            projects = Path(tmp) / "projects.toml"
+            base = '[[projects]]\nprovider="github"\npath="owner/demo"\nproject_id=42\nbot_login="owner"\n'
+            env = {
+                "GITHUB_TOKEN": "example-token",
+                "FEISHU_APP_ID": "app",
+                "FEISHU_APP_SECRET": "app-example-secret",
+            }
+
+            def load(**settings: str):
+                return load_projects(projects, extra_env={**env, **settings})[0][0]
+
+            # Per-project list in projects.toml supports IDs, links, explicit types, and deduplicates in order.
+            projects.write_text(
+                base
+                + 'feishu_receive_ids = [\n'
+                + '  "https://applink.feishu.cn/client/chat/open?openChatId=oc_group1",\n'
+                + '  "ou_alice",\n'
+                + '  "https://applink.larksuite.com/client/chat/open?openId=ou_bob",\n'
+                + '  "dev@example.test",\n'
+                + '  "user_id:staff_001",\n'
+                + '  "oc_group1",\n'
+                + ']\n'
+            )
+            cfg = load()
+            self.assertTrue(cfg.feishu_notify)
+            self.assertEqual(
+                cfg.feishu_targets,
+                (
+                    FeishuTarget("oc_group1", "chat_id"),
+                    FeishuTarget("ou_alice", "open_id"),
+                    FeishuTarget("ou_bob", "open_id"),
+                    FeishuTarget("dev@example.test", "email"),
+                    FeishuTarget("staff_001", "user_id"),
+                ),
+            )
+            self.assertEqual(cfg.feishu_receive_id, "oc_group1")
+            self.assertEqual(cfg.feishu_receive_id_type, "chat_id")
+
+            # Comma-separated targets in .env work when projects.toml does not set feishu_receive_ids.
+            projects.write_text(base)
+            env_multi = load(
+                FEISHU_RECEIVE_ID="oc_g1, https://applink.feishu.cn/client/chat/open?openChatId=oc_g2, ou_u1"
+            )
+            self.assertEqual(
+                env_multi.feishu_targets,
+                (
+                    FeishuTarget("oc_g1", "chat_id"),
+                    FeishuTarget("oc_g2", "chat_id"),
+                    FeishuTarget("ou_u1", "open_id"),
+                ),
+            )
+
+            # Explicitly disabling via feishu_notify=false or empty feishu_receive_ids does not require FEISHU_RECEIVE_ID.
+            projects.write_text(base + "feishu_notify = false\n")
+            self.assertFalse(load().feishu_notify)
+            projects.write_text(base + "feishu_receive_ids = []\n")
+            self.assertFalse(load().feishu_notify)
+
+            # Invalid feishu_receive_ids or unsupported Feishu link fails fast.
+            for invalid in (
+                'feishu_receive_ids = "oc_not_a_list"\n',
+                'feishu_receive_ids = [""]\n',
+                'feishu_receive_ids = ["https://applink.feishu.cn/T/invite_only"]\n',
+            ):
+                projects.write_text(base + invalid)
+                with self.assertRaises(ConfigError):
                     load()
 
     def test_redact_secrets_scrubs_known_and_pattern_tokens(self) -> None:

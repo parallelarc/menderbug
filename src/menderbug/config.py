@@ -8,12 +8,27 @@ from pathlib import Path
 import re
 import stat
 import tomllib
+from urllib.parse import parse_qs, urlsplit
 
 _REPO_PATH_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
 _HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _FEISHU_PREFIXES = {"ou_": "open_id", "oc_": "chat_id", "on_": "union_id"}
+_FEISHU_RECEIVE_ID_TYPES = frozenset((*_FEISHU_PREFIXES.values(), "email", "user_id"))
+_FEISHU_LINK_PARAM_TYPES = {
+    "openchatid": "chat_id",
+    "chat_id": "chat_id",
+    "chatid": "chat_id",
+    "openid": "open_id",
+    "open_id": "open_id",
+    "unionid": "union_id",
+    "union_id": "union_id",
+    "userid": "user_id",
+    "user_id": "user_id",
+    "email": "email",
+}
+_FEISHU_LINK_SCHEMES = ("http://", "https://", "feishu://", "lark://")
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SECRET_TOKEN_PATTERNS = (
     re.compile(r"(?i)glpat-[A-Za-z0-9_-]{8,}"),
@@ -70,6 +85,12 @@ class RuntimePaths:
 
 
 @dataclass(frozen=True)
+class FeishuTarget:
+    receive_id: str
+    receive_id_type: str
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     provider: str  # "github" | "gitlab"
     path: str
@@ -94,6 +115,7 @@ class ProjectConfig:
     feishu_app_secret: str = field(default="", repr=False)
     feishu_receive_id: str = ""
     feishu_receive_id_type: str = ""
+    feishu_targets: tuple[FeishuTarget, ...] = ()
     feishu_host: str = "open.feishu.cn"
     feishu_notify: bool = False
     busy_notify_seconds: int = 120
@@ -206,16 +228,57 @@ def _resolve_token(provider: str, project_id: int, service_uid: int | None, env:
     raise ConfigError(f"Missing credential {expected} in .env for {provider} project {project_id}")
 
 
+def _infer_feishu_receive_id_type(recipient: str) -> str:
+    return _FEISHU_PREFIXES.get(recipient[:3], "email" if "@" in recipient else "user_id")
+
+
+def _parse_feishu_target(raw: str, default_type: str, idx: int) -> FeishuTarget:
+    item = raw.strip()
+    if not item:
+        raise ConfigError(f"projects[{idx}]: empty Feishu receive target")
+
+    if item.lower().startswith(_FEISHU_LINK_SCHEMES):
+        parsed = urlsplit(item)
+        query = {k.lower(): [v.strip() for v in vals if v.strip()] for k, vals in parse_qs(parsed.query).items()}
+        for param, kind in _FEISHU_LINK_PARAM_TYPES.items():
+            values = query.get(param)
+            if values:
+                return FeishuTarget(values[0], kind)
+        for segment in (seg.strip() for seg in parsed.path.split("/") if seg.strip()):
+            if segment[:3] in _FEISHU_PREFIXES:
+                return FeishuTarget(segment, _FEISHU_PREFIXES[segment[:3]])
+        raise ConfigError(
+            f"projects[{idx}]: unsupported Feishu link (expected openChatId/openId/unionId/userId/email parameter or oc_/ou_/on_ ID)"
+        )
+
+    if ":" in item:
+        prefix, value = item.split(":", 1)
+        explicit_type = prefix.strip().lower()
+        explicit_id = value.strip()
+        if explicit_type in _FEISHU_RECEIVE_ID_TYPES:
+            if not explicit_id:
+                raise ConfigError(f"projects[{idx}]: empty Feishu receive target after '{explicit_type}:'")
+            return FeishuTarget(explicit_id, explicit_type)
+
+    kind = default_type or _infer_feishu_receive_id_type(item)
+    return FeishuTarget(item, kind)
+
+
 def _feishu_settings(env: dict[str, str], project_id: int, row: dict, idx: int) -> dict:
     def setting(name: str) -> str:
         key = f"FEISHU_{name}"
         return env.get(f"{key}_{project_id}", "").strip() or env.get(key, "").strip()
 
-    core = {name: setting(name) for name in ("APP_ID", "APP_SECRET", "RECEIVE_ID")}
-    enabled = any(core.values())
-    if enabled and not all(core.values()):
-        missing = ", ".join(f"FEISHU_{name}" for name, value in core.items() if not value)
-        raise ConfigError(f"projects[{idx}]: missing {missing} for Feishu notifications")
+    raw_targets: list[str]
+    has_toml_targets = "feishu_receive_ids" in row
+    if has_toml_targets:
+        configured = row.get("feishu_receive_ids")
+        if not isinstance(configured, list) or not all(isinstance(v, str) and v.strip() for v in configured):
+            raise ConfigError(f"projects[{idx}]: feishu_receive_ids must be a list of non-empty strings")
+        raw_targets = [v.strip() for v in configured]
+    else:
+        raw_env = setting("RECEIVE_ID")
+        raw_targets = [part.strip() for part in re.split(r"[,;\n]+", raw_env) if part.strip()] if raw_env else []
 
     notify = row.get("feishu_notify", True)
     if type(notify) is not bool:
@@ -224,20 +287,43 @@ def _feishu_settings(env: dict[str, str], project_id: int, row: dict, idx: int) 
     if type(seconds) is not int or seconds < 0:
         raise ConfigError(f"projects[{idx}]: busy_notify_seconds must be an integer >= 0")
 
+    explicitly_disabled = (not notify) or (has_toml_targets and not raw_targets)
+    core = {
+        "APP_ID": setting("APP_ID"),
+        "APP_SECRET": setting("APP_SECRET"),
+        "RECEIVE_ID": raw_targets[0] if raw_targets else "",
+    }
+    enabled = any(core.values())
+    if not explicitly_disabled and enabled and not all(core.values()):
+        missing = ", ".join(f"FEISHU_{name}" for name, value in core.items() if not value)
+        raise ConfigError(f"projects[{idx}]: missing {missing} for Feishu notifications")
+
     host = setting("HOST") or "open.feishu.cn"
     if len(host) > 253 or not all(_HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
         raise ConfigError(f"projects[{idx}]: invalid FEISHU_HOST (expected hostname only)")
-    recipient = core["RECEIVE_ID"]
-    kind = setting("RECEIVE_ID_TYPE") or _FEISHU_PREFIXES.get(recipient[:3], "email" if "@" in recipient else "user_id")
-    if kind not in (*_FEISHU_PREFIXES.values(), "email", "user_id"):
+
+    default_type = setting("RECEIVE_ID_TYPE")
+    if default_type and default_type not in _FEISHU_RECEIVE_ID_TYPES:
         raise ConfigError(f"projects[{idx}]: invalid FEISHU_RECEIVE_ID_TYPE")
+
+    targets: list[FeishuTarget] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in raw_targets:
+        parsed_target = _parse_feishu_target(raw, default_type, idx)
+        dedup_key = (parsed_target.receive_id, parsed_target.receive_id_type)
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            targets.append(parsed_target)
+
+    first = targets[0] if targets else FeishuTarget("", default_type or "user_id")
     return {
         "feishu_app_id": core["APP_ID"],
         "feishu_app_secret": core["APP_SECRET"],
-        "feishu_receive_id": recipient,
-        "feishu_receive_id_type": kind,
+        "feishu_receive_id": first.receive_id,
+        "feishu_receive_id_type": first.receive_id_type,
+        "feishu_targets": tuple(targets),
         "feishu_host": host,
-        "feishu_notify": enabled and notify,
+        "feishu_notify": enabled and notify and bool(targets),
         "busy_notify_seconds": seconds,
     }
 
