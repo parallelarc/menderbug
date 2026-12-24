@@ -8,8 +8,19 @@ from unittest.mock import patch
 import urllib.error
 
 from menderbug.config import ConfigError, FeishuTarget, ProjectConfig
-from menderbug.feishu import FeishuClient
+from menderbug.feishu import FeishuClient, FeishuMention
 from tests.test_providers import _FakeHttpResponse
+
+
+def _card_markdown(raw_request_data: bytes) -> str:
+    card = json.loads(json.loads(raw_request_data)["content"])
+    parts = [card["header"]["title"]["content"]]
+    for el in card["elements"]:
+        if el.get("tag") == "markdown":
+            parts.append(el["content"])
+        elif el.get("tag") == "note":
+            parts.extend(n.get("content", "") for n in el.get("elements", ()))
+    return "\n".join(parts)
 
 
 class FeishuTests(unittest.TestCase):
@@ -44,12 +55,16 @@ class FeishuTests(unittest.TestCase):
         self.assertEqual(message.get_header("Authorization"), "Bearer example-tenant")
         data = json.loads(message.data)
         self.assertEqual(data["receive_id"], "oc_sample")
-        self.assertEqual(data["msg_type"], "text")
-        text = json.loads(data["content"])["text"]
-        self.assertIn("owner/repo · PR #30\nhttps://example.test/30", text)
-        self.assertNotIn("example-", text)
-        self.assertTrue(text.endswith("…"))
-        self.assertEqual(len(text.splitlines()[-1]), 500)
+        self.assertEqual(data["msg_type"], "interactive")
+        card = json.loads(data["content"])
+        self.assertEqual(card["header"]["title"]["content"], "待合并 · PR #30")
+        card_dump = json.dumps(card, ensure_ascii=False)
+        self.assertIn("owner/repo", card_dump)
+        self.assertIn("https://example.test/30", card_dump)
+        self.assertNotIn("example-", card_dump)
+        md_blocks = [el["content"] for el in card["elements"] if el.get("tag") == "markdown"]
+        self.assertTrue(md_blocks[-1].endswith("…"))
+        self.assertEqual(len(md_blocks[-1]), 500)
 
     def test_invalid_token_refreshes_once_even_on_http_error(self) -> None:
         renewed = _FakeHttpResponse(200, {"code": 0, "tenant_access_token": "renewed-token"})
@@ -123,3 +138,148 @@ class FeishuTests(unittest.TestCase):
         ):
             with self.assertLogs("menderbug.feishu", "WARNING"):
                 self.assertFalse(failing_client.send("待合并", "PR #30", "https://example.test/30", "审查通过"))
+
+    def test_group_mentions_auto_match_homonym_fallback_and_at_injection_defense(self) -> None:
+        cfg = ProjectConfig(
+            provider="gitlab", project_id=669, path="team/repo", token="example-pat",
+            bot_login="bot", trusted_users=frozenset({"zhangsan", "lisi", "wangwu", "parallelarc", "notinchat"}),
+            features=frozenset({"review"}),
+            feishu_notify=True, feishu_app_id="app", feishu_app_secret="example-secret",
+            feishu_receive_id="oc_topic", feishu_receive_id_type="chat_id",
+            feishu_targets=(
+                FeishuTarget("oc_topic", "chat_id"),
+                FeishuTarget("ou_dm_target", "open_id"),
+            ),
+            feishu_mentions=(("parallelarc", "open_id:ou_explicit"),),
+            feishu_host="chat.example.test",
+        )
+        client = FeishuClient(cfg)
+        members_page_1 = _FakeHttpResponse(
+            200,
+            {
+                "code": 0,
+                "data": {
+                    "items": [
+                        {"member_id": "ou_zhang1", "name": "张三", "is_agent": False},
+                        {"member_id": "ou_bot", "name": "机器人", "is_agent": True},
+                        {"member_id": "ou_dup_1", "name": "重名同学", "is_agent": False},
+                    ],
+                    "has_more": True,
+                    "page_token": "p2",
+                },
+            },
+        )
+        members_page_2 = _FakeHttpResponse(
+            200,
+            {
+                "code": 0,
+                "data": {
+                    "items": [
+                        {"member_id": "ou_dup_2", "name": "重名同学", "is_agent": False},
+                    ],
+                    "has_more": False,
+                },
+            },
+        )
+        mentions = (
+            FeishuMention(login="parallelarc", name=""),
+            FeishuMention(login="zhangsan", name="张三"),
+            FeishuMention(login="lisi", name="重名同学"),
+            FeishuMention(login="notinchat", name="未入群"),
+        )
+        malicious_summary = '请检查 <at user_id="all">所有人</at> 与 List<int> 边界'
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[
+                self.auth,
+                members_page_1,
+                members_page_2,
+                self.success,
+                self.success,
+                self.success,
+                self.success,
+            ],
+        ) as http:
+            with patch("menderbug.feishu.time.monotonic", return_value=200.0):
+                self.assertTrue(
+                    client.send("审查需修改", "MR !215", "https://gitlab.test/215", malicious_summary, mentions=mentions)
+                )
+                # Second send within TTL uses cached member list (no extra GET /members calls!).
+                self.assertTrue(
+                    client.send(
+                        "审查通过，待人工合并",
+                        "MR !215",
+                        "https://gitlab.test/215",
+                        "LGTM",
+                        mentions=(FeishuMention(login="zhangsan", name="张三"),),
+                    )
+                )
+        # 1 auth + 2 paginated member GETs + 2 sends + 2 sends = 7 HTTP requests total.
+        self.assertEqual(http.call_count, 7)
+        reqs = [call.args[0] for call in http.call_args_list]
+        self.assertEqual(reqs[1].get_method(), "GET")
+        self.assertIn("/im/v1/chats/oc_topic/members?member_id_type=open_id&page_size=100", reqs[1].full_url)
+        self.assertIn("page_token=p2", reqs[2].full_url)
+
+        group_msg = _card_markdown(reqs[3].data)
+        dm_msg = _card_markdown(reqs[4].data)
+
+        # Group message resolves explicit open_id, auto-matched unique name, homonym fallback, and missing member fallback.
+        self.assertIn('<at id="ou_explicit"></at>', group_msg)
+        self.assertIn('<at id="ou_zhang1"></at>', group_msg)
+        self.assertIn("@重名同学 (lisi)", group_msg)
+        self.assertNotIn("ou_dup_", group_msg)
+        self.assertIn("@未入群 (notinchat)", group_msg)
+        # Untrusted <at user_id="all"> / <at id="all"> in summary is neutralized, while List<int> remains readable.
+        self.assertNotIn('<at user_id="all">', group_msg)
+        self.assertNotIn('<at id="all">', group_msg)
+        self.assertIn("List<int>", group_msg)
+
+        # Direct 1-on-1 open_id message does NOT contain group <at> tags.
+        self.assertNotIn("<at ", dm_msg)
+
+    def test_in_thread_reply_and_deleted_topic_fallback(self) -> None:
+        root_ok = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_root_1"}})
+        reply_ok = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_reply_1"}})
+        deleted_err = _FakeHttpResponse(200, {"code": 230011, "msg": "message withdrawn"})
+        new_root_ok = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_root_2"}})
+
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[self.auth, root_ok, reply_ok, deleted_err, new_root_ok],
+        ) as http:
+            ok1, roots1 = self.client.send_with_threads(
+                "审查需修改", "MR !10", "https://example.test/10", "### 问题\n1. 修复边界",
+                subject="策略优化", commit_sha="1234567890ab",
+            )
+            self.assertTrue(ok1)
+            self.assertEqual(roots1, {"chat_id:oc_sample": "om_root_1"})
+
+            ok2, roots2 = self.client.send_with_threads(
+                "审查通过，待人工合并", "MR !10", "https://example.test/10", "已修复",
+                commit_sha="abcdef123456", thread_roots=roots1,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(roots2, {"chat_id:oc_sample": "om_root_1"})
+
+            # If root message was deleted in Feishu, automatically falls back to a new root topic card!
+            ok3, roots3 = self.client.send_with_threads(
+                "Review 请求人工裁决", "MR !10", "", "需要确认", thread_roots=roots2,
+            )
+            self.assertTrue(ok3)
+            self.assertEqual(roots3, {"chat_id:oc_sample": "om_root_2"})
+
+        reqs = [call.args[0] for call in http.call_args_list]
+        self.assertIn("/im/v1/messages?receive_id_type=chat_id", reqs[1].full_url)
+        root_card = json.loads(json.loads(reqs[1].data)["content"])
+        self.assertEqual(root_card["header"]["template"], "orange")
+        self.assertIn("**问题**\n1. 修复边界", _card_markdown(reqs[1].data))
+
+        self.assertIn("/im/v1/messages/om_root_1/reply", reqs[2].full_url)
+        reply_body = json.loads(reqs[2].data)
+        self.assertTrue(reply_body["reply_in_thread"])
+        self.assertEqual(json.loads(reply_body["content"])["header"]["template"], "green")
+
+        # Empty URL omits button action element so Feishu Card schema stays valid.
+        fallback_card = json.loads(json.loads(reqs[4].data)["content"])
+        self.assertFalse(any(el.get("tag") == "action" for el in fallback_card["elements"]))

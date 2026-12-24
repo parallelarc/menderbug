@@ -72,6 +72,6 @@ PYTHONPATH=src python3 -m menderbug secret feishu receive-id < /private/path/rec
 PYTHONPATH=src python3 -m menderbug --check
 ```
 
-`--check` 仅验证应用鉴权，不发测试消息。宿主机只在请求人工裁决、审查通过待合并、会话写锁持续占用（默认 120 秒）、达到轮次上限或连续失败 3 次挂起时通知。正常交接与重试保持静默。单仓库可设置 `feishu_notify = false` 关闭，或通过 `feishu_receive_ids = [...]`（及 `.env` 中逗号分隔的 ID / 飞书链接）同时通知多个群与联系人；接收人类型、Lark 主机与项目级覆盖见[飞书应用通知](docs/configuration.md#飞书应用通知)。
+`--check` 仅验证应用鉴权，不发测试消息。宿主机只在请求人工裁决、审查通过待合并、人类原生 PR/MR 审查需修改、会话写锁持续占用（默认 120 秒）、达到轮次上限或连续失败 3 次挂起时通知（发往群聊时自动 `@` 对应作者）。Issue 内部交接与重试保持静默。单仓库可设置 `feishu_notify = false` 关闭，或通过 `feishu_receive_ids = [...]`（及 `.env` 中逗号分隔的 ID / 飞书链接）同时通知多个群与联系人；接收人类型、`@` 映射覆盖、Lark 主机与项目级覆盖见[飞书应用通知](docs/configuration.md#飞书应用通知)。
 
 更多细节请参阅 [安装指南](INSTALL.md)、[配置指南](docs/configuration.md)、[运维指南](docs/operations.md)、[架构导览](docs/architecture.md) 与 [安全说明](SECURITY.md)。

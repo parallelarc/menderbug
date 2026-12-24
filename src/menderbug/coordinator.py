@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -16,7 +17,7 @@ from typing import Callable, Literal
 from menderbug import mb as mb_module
 from menderbug.codex_rpc import CodexAppClient, CodexRpcError, CodexThreadBusyError, TurnOutcome
 from menderbug.config import ProjectConfig, RuntimePaths
-from menderbug.feishu import FeishuClient
+from menderbug.feishu import FeishuClient, FeishuMention
 from menderbug.providers import Actor, BaseProvider, ChangeRequest, Comment, Issue, ProviderError
 from menderbug.worktrees import (
     GitWorkspaceError,
@@ -44,6 +45,7 @@ class FilteredMessage:
     author: str
     created_at: str
     body: str
+    author_name: str = ""
 
 
 @dataclass
@@ -353,6 +355,7 @@ class ProjectCoordinator:
                             author=c.author.login,
                             created_at=c.created_at,
                             body=self._clean(c.body),
+                            author_name=c.author.name,
                         )
                     )
         if pr is not None:
@@ -368,6 +371,7 @@ class ProjectCoordinator:
                             author=c.author.login,
                             created_at=c.created_at,
                             body=self._clean(c.body),
+                            author_name=c.author.name,
                         )
                     )
         messages.sort(key=lambda m: (m.created_at, m.comment_id))
@@ -376,26 +380,76 @@ class ProjectCoordinator:
     def _clean(self, text: str) -> str:
         return self._feishu.redact(text)
 
-    def _notify(self, title: str, target: Issue | ChangeRequest, summary: str, *, busy_since: str = "") -> None:
+    def _eligible_mentions(self, *actors: Actor) -> tuple[FeishuMention, ...]:
+        seen: set[str] = set()
+        result: list[FeishuMention] = []
+        for actor in actors:
+            login = actor.login.strip()
+            if not login:
+                continue
+            if login.startswith("project_") and "_bot_" in login:
+                continue
+            if not self.provider.is_trusted_login(login):
+                continue
+            key = login.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(FeishuMention(login=login, name=actor.name.strip()))
+        return tuple(result)
+
+    def _notify(
+        self,
+        title: str,
+        target: Issue | ChangeRequest,
+        summary: str,
+        *,
+        busy_since: str = "",
+        mentions: Sequence[Actor] | None = None,
+        task_ref: tuple[str, str] | None = None,
+        commit_sha: str = "",
+    ) -> None:
         if not self.config.feishu_notify:
             return
         summary = self._clean(summary)
         if isinstance(target, Issue):
-            bucket, key, label = "issues", str(target.iid), f"Issue #{target.iid}"
+            default_ref = ("issues", str(target.iid))
+            label = f"Issue #{target.iid}"
         else:
-            bucket, key, label = "reviews", str(target.number), f"{self.config.mr_kind} #{target.number}"
-
-        def mark_notified(record: dict) -> None:
-            if record.get("busy_since") == busy_since:
-                record["busy_notified"] = True
+            default_ref = ("reviews", str(target.number))
+            label = f"{self.config.mr_kind} #{target.number}"
+        bucket, key = task_ref if task_ref is not None else default_ref
+        sha = commit_sha or (target.head_sha[:12] if isinstance(target, ChangeRequest) and target.head_sha else "")
+        subject = target.title
+        resolved_mentions = self._eligible_mentions(*(mentions if mentions is not None else (target.author,)))
 
         def send() -> None:
-            if busy_since:
-                current = self._get_task(bucket, key)
-                if current.get("busy_since") != busy_since or current.get("busy_notified"):
-                    return
-            if self._feishu.send(title, label, target.url, summary) and busy_since:
-                self._update_task(bucket, key, mark_notified)
+            current = self._get_task(bucket, key)
+            if busy_since and (current.get("busy_since") != busy_since or current.get("busy_notified")):
+                return
+            existing_threads = dict(current.get("feishu_threads") or {})
+            ok, updated_threads = self._feishu.send_with_threads(
+                title,
+                label,
+                target.url,
+                summary,
+                subject=subject,
+                commit_sha=sha,
+                mentions=resolved_mentions,
+                thread_roots=existing_threads,
+            )
+            if (ok and busy_since) or updated_threads != existing_threads:
+                def save_notify(record: dict) -> None:
+                    if record.get("status") in ("closed", "merged"):
+                        return
+                    if ok and busy_since and record.get("busy_since") == busy_since:
+                        record["busy_notified"] = True
+                    if updated_threads:
+                        record["feishu_threads"] = updated_threads
+                    else:
+                        record.pop("feishu_threads", None)
+
+                self._update_task(bucket, key, save_notify)
 
         self._notifications.submit(send)
 
@@ -416,9 +470,11 @@ class ProjectCoordinator:
         elapsed = (now - datetime.fromisoformat(rec["busy_since"])).total_seconds()
         if elapsed >= self.config.busy_notify_seconds:
             self._notify(
-                "Codex.app 写锁等待超时", target,
+                "Codex.app 写锁等待超时",
+                target,
                 f"会话 {thread_id} 已连续占用 {int(elapsed)} 秒，请释放写锁以恢复任务。",
                 busy_since=rec["busy_since"],
+                task_ref=(bucket, key),
             )
 
     def _archive_and_cleanup_issue(self, iid: int, terminal_status: str) -> None:
@@ -435,6 +491,7 @@ class ProjectCoordinator:
 
         def _finish(r: dict) -> None:
             _clear_thread_busy(r)
+            r.pop("feishu_threads", None)
             r.update(status=terminal_status, next_actor="none")
 
         self._update_task("issues", key, _finish)
@@ -597,7 +654,13 @@ class ProjectCoordinator:
                     "issues", key, lambda r: r.update(status="hold", next_actor="human")
                 )
                 cur_pr_num = updated.get("pr_number") or (pr.number if pr is not None else None)
-                self._notify("执行异常已挂起", pr or issue, f"Issue #{iid} 连续 3 次执行失败，请在主控串回复后继续。")
+                self._notify(
+                    "执行异常已挂起",
+                    pr or issue,
+                    f"Issue #{iid} 连续 3 次执行失败，请在主控串回复后继续。",
+                    mentions=(issue.author,),
+                    task_ref=("issues", key),
+                )
                 try:
                     self._post_control_comment(
                         bucket="issues",
@@ -1018,7 +1081,13 @@ class ProjectCoordinator:
                     r["next_actor"] = "human"
 
                 self._update_task("issues", key, _after_hold)
-                self._notify("Dev 请求人工裁决", live_pr or live_issue, str(req.get("body") or ""))
+                self._notify(
+                    "Dev 请求人工裁决",
+                    live_pr or live_issue,
+                    str(req.get("body") or ""),
+                    mentions=(live_issue.author,),
+                    task_ref=("issues", key),
+                )
                 return {"ok": True, "output": "Paused automatic handoff and requested maintainer decision."}
 
             return {"ok": False, "error": f"Action {op!r} is not permitted for Dev Agent."}
@@ -1158,7 +1227,14 @@ class ProjectCoordinator:
                         r["next_actor"] = "human"
 
                     self._update_task("issues", key, _on_approve)
-                    self._notify("审查通过，待人工合并", live_pr, f"{head_sha[:12]} · {req.get('body') or ''}")
+                    self._notify(
+                        "审查通过，待人工合并",
+                        live_pr,
+                        str(req.get("body") or ""),
+                        mentions=(issue.author,),
+                        task_ref=("issues", key),
+                        commit_sha=head_sha[:12],
+                    )
                     return {"ok": True, "output": f"Approved {self.config.mr_kind} #{pr.number}; waiting for human merge."}
 
                 new_round = int(cur.get("round", 0)) + 1
@@ -1198,7 +1274,14 @@ class ProjectCoordinator:
 
                 self._update_task("issues", key, _on_changes)
                 if hit_limit:
-                    self._notify("已达轮次上限", live_pr, f"第 {new_round} 轮后已挂起，请裁决：{req.get('body') or ''}")
+                    self._notify(
+                        "已达轮次上限",
+                        live_pr,
+                        f"第 {new_round} 轮后已挂起，请裁决：\n{req.get('body') or ''}".strip(),
+                        mentions=(issue.author,),
+                        task_ref=("issues", key),
+                        commit_sha=head_sha[:12],
+                    )
                     return {"ok": True, "output": f"Max rounds ({new_round}) reached; paused for maintainer decision."}
                 return {"ok": True, "output": f"Requested changes on {self.config.mr_kind} #{pr.number}; handed back to Dev Agent."}
 
@@ -1223,7 +1306,14 @@ class ProjectCoordinator:
                     r["next_actor"] = "human"
 
                 self._update_task("issues", key, _on_hold)
-                self._notify("Review 请求人工裁决", live_pr, str(req.get("body") or ""))
+                self._notify(
+                    "Review 请求人工裁决",
+                    live_pr,
+                    str(req.get("body") or ""),
+                    mentions=(issue.author,),
+                    task_ref=("issues", key),
+                    commit_sha=head_sha[:12],
+                )
                 return {"ok": True, "output": "Paused and requested human maintainer input."}
 
             return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent (read-only)."}
@@ -1283,6 +1373,7 @@ class ProjectCoordinator:
 
             def _finish(r: dict) -> None:
                 _clear_thread_busy(r)
+                r.pop("feishu_threads", None)
                 r.update(status=pr.state)
 
             self._update_task("reviews", key, _finish)
@@ -1325,7 +1416,12 @@ class ProjectCoordinator:
                 ),
             )
             if updated["errors"] == 3:
-                self._notify("独立审查异常已挂起", pr, f"{head_sha[:12]} 连续 3 次审查失败，等待新提交或主控串回复。")
+                self._notify(
+                    "独立审查异常已挂起",
+                    pr,
+                    "连续 3 次审查失败，等待新提交或主控串回复。",
+                    commit_sha=head_sha[:12],
+                )
 
         try:
             workspace = prepare_review_workspace(
@@ -1405,10 +1501,41 @@ class ProjectCoordinator:
                         pr_number=number,
                     )
                     turn_state["acted"] = True
+                    latest_humans = (
+                        (Actor(0, human_msgs[-1].author, human_msgs[-1].author_name),) if human_msgs else ()
+                    )
                     if op == "ask_human":
-                        self._notify("Review 请求人工裁决", live_pr, str(req.get("body") or ""))
+                        self._notify(
+                            "Review 请求人工裁决",
+                            live_pr,
+                            str(req.get("body") or ""),
+                            mentions=(live_pr.author, *latest_humans),
+                            commit_sha=head_sha[:12],
+                        )
                     elif verdict == "approve":
-                        self._notify("审查通过，待人工合并", live_pr, f"{head_sha[:12]} · {req.get('body') or ''}")
+                        self._notify(
+                            "审查通过，待人工合并",
+                            live_pr,
+                            str(req.get("body") or ""),
+                            mentions=(live_pr.author,),
+                            commit_sha=head_sha[:12],
+                        )
+                    elif verdict == "changes":
+                        self._notify(
+                            "审查需修改",
+                            live_pr,
+                            str(req.get("body") or ""),
+                            mentions=(live_pr.author,),
+                            commit_sha=head_sha[:12],
+                        )
+                    else:
+                        self._notify(
+                            "Review 请求人工裁决",
+                            live_pr,
+                            str(req.get("body") or ""),
+                            mentions=(live_pr.author, *latest_humans),
+                            commit_sha=head_sha[:12],
+                        )
                     return {"ok": True, "output": f"Published {label} on {self.config.mr_kind} #{number}."}
                 return {"ok": False, "error": f"Action {op!r} is not permitted for Review Agent."}
 

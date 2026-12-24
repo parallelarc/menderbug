@@ -194,10 +194,34 @@ features = ["issues"]
                 'feishu_receive_ids = "oc_not_a_list"\n',
                 'feishu_receive_ids = [""]\n',
                 'feishu_receive_ids = ["https://applink.feishu.cn/T/invite_only"]\n',
+                'feishu_mentions = ["not-a-table"]\n',
+                'feishu_mentions = { "alice" = "oc_group_is_not_user" }\n',
+                'feishu_mentions = { "alice" = "user_id:all" }\n',
+                'feishu_mentions = { "alice" = "https://applink.feishu.cn/client/chat/open?openChatId=oc_g1" }\n',
             ):
                 projects.write_text(base + invalid)
                 with self.assertRaises(ConfigError):
                     load()
+
+            projects.write_text(
+                base
+                + 'feishu_receive_ids = ["oc_group1"]\n'
+                + '[projects.feishu_mentions]\n'
+                + '"Alice" = "ou_alice123"\n'
+                + '"bob" = "https://applink.feishu.cn/client/chat/open?openId=ou_bob456"\n'
+                + '"charlie" = "查理"\n'
+                + '"dave" = "user_id:staff_789"\n'
+            )
+            mapped_cfg = load()
+            self.assertEqual(
+                dict(mapped_cfg.feishu_mentions),
+                {
+                    "alice": "open_id:ou_alice123",
+                    "bob": "open_id:ou_bob456",
+                    "charlie": "name:查理",
+                    "dave": "user_id:staff_789",
+                },
+            )
 
     def test_redact_secrets_scrubs_known_and_pattern_tokens(self) -> None:
         raw = "Error with customSecretToken98765 and ghp_ABCDEF1234567890abcdef and glpat-xyz12345678"

@@ -299,7 +299,9 @@ class WorkflowIntegrationTests(unittest.TestCase):
         def transport(request, timeout):
             if request.full_url.endswith("/tenant_access_token/internal"):
                 return _FakeHttpResponse(200, {"code": 0, "tenant_access_token": "fake-tenant-token"})
-            self.messages.append(json.loads(json.loads(request.data)["content"])["text"])
+            payload = json.loads(request.data)
+            self.assertEqual(payload["msg_type"], "interactive")
+            self.messages.append(payload["content"])
             return _FakeHttpResponse(200, {"code": self.feishu_code, "msg": "fake-tenant-token"})
 
         self.enterContext(patch("urllib.request.urlopen", side_effect=transport))
@@ -1055,6 +1057,105 @@ class WorkflowIntegrationTests(unittest.TestCase):
         self.assertIn("Review 请求人工裁决", self.messages[-1])
         self.assertNotIn("fake-", self.messages[-1])
         self.assertNotIn("fake-", self.provider.list_request_comments(pr.number)[-1].body)
+
+    def test_standalone_review_changes_notifies_group_and_mentions_author(self) -> None:
+        from menderbug.config import FeishuTarget
+
+        sent_calls: list[tuple[str, dict]] = []
+
+        def group_transport(request, timeout):
+            if request.full_url.endswith("/tenant_access_token/internal"):
+                return _FakeHttpResponse(200, {"code": 0, "tenant_access_token": "fake-tenant-token"})
+            if "/im/v1/chats/oc_team/members" in request.full_url:
+                return _FakeHttpResponse(
+                    200,
+                    {
+                        "code": 0,
+                        "data": {
+                            "items": [{"member_id": "ou_author_99", "name": "张国祯", "is_agent": False}],
+                            "has_more": False,
+                        },
+                    },
+                )
+            body = json.loads(request.data)
+            sent_calls.append((request.full_url, body))
+            msg_id = "om_topic_root" if len(sent_calls) == 1 else f"om_reply_{len(sent_calls)}"
+            return _FakeHttpResponse(200, {"code": 0, "data": {"message_id": msg_id}})
+
+        self.enterContext(patch("urllib.request.urlopen", side_effect=group_transport))
+        self.coord.close()
+        self.cfg = replace(
+            self.cfg,
+            feishu_notify=True,
+            feishu_app_id="app",
+            feishu_app_secret="fake-secret",
+            feishu_receive_id="oc_team",
+            feishu_receive_id_type="chat_id",
+            feishu_targets=(FeishuTarget("oc_team", "chat_id"),),
+        )
+        self.coord = ProjectCoordinator(self.cfg, self.provider, self.codex, self.paths)
+
+        pr = self.provider.find_or_create_request("main", "main", "Human feature PR", "")
+        named_owner = replace(self.owner, name="张国祯")
+        self.provider.requests[pr.number] = replace(pr, author=named_owner)
+
+        def request_changes(_title, _cwd, call_mb):
+            res = call_mb(["review", "--request-changes", "-m", '边界条件需补充测试 <at id="all"></at>'])
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        self.codex.handlers.append(request_changes)
+        self.coord.poll_once(sync=True)
+        self._drain_notifications()
+
+        self.assertEqual(len(sent_calls), 1)
+        first_url, first_body = sent_calls[0]
+        self.assertIn("/im/v1/messages?receive_id_type=chat_id", first_url)
+        self.assertEqual(first_body["receive_id"], "oc_team")
+        first_card = json.loads(first_body["content"])
+        self.assertEqual(first_card["header"]["template"], "orange")
+        self.assertIn("审查需修改", first_card["header"]["title"]["content"])
+        first_md = "\n".join(
+            [first_card["header"]["title"]["content"]]
+            + [el["content"] for el in first_card["elements"] if el.get("tag") == "markdown"]
+        )
+        self.assertIn(f"PR #{pr.number}", first_md)
+        self.assertIn('<at id="ou_author_99"></at>', first_md)
+        self.assertNotIn('<at id="all">', first_md)
+        self.assertIn(pr.head_sha[:12], first_md)
+        self.assertEqual(
+            self.coord._get_task("reviews", str(pr.number)).get("feishu_threads"),
+            {"chat_id:oc_team": "om_topic_root"},
+        )
+
+        # Polling again with no new commit or human comment must NOT re-notify.
+        self.coord.poll_once(sync=True)
+        self._drain_notifications()
+        self.assertEqual(len(sent_calls), 1)
+
+        # Author replies / triggers re-review and gets approved -> replies in-thread under om_topic_root and @mentions author!
+        self.provider.add_comment(pr_number=pr.number, author=named_owner, body="已按意见补充边界测试，请复审")
+
+        def approve_after_fix(_title, _cwd, call_mb):
+            res = call_mb(["review", "--approve", "-m", "边界测试已补齐，可合并。"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        self.codex.handlers.append(approve_after_fix)
+        self.coord.poll_once(sync=True)
+        self._drain_notifications()
+
+        self.assertEqual(len(sent_calls), 2)
+        second_url, second_body = sent_calls[1]
+        self.assertIn("/im/v1/messages/om_topic_root/reply", second_url)
+        self.assertTrue(second_body["reply_in_thread"])
+        second_card = json.loads(second_body["content"])
+        self.assertEqual(second_card["header"]["template"], "green")
+        second_md = "\n".join(el["content"] for el in second_card["elements"] if el.get("tag") == "markdown")
+        self.assertIn('<at id="ou_author_99"></at>', second_md)
+
+        # Merging the PR archives the task and cleans up saved feishu_threads.
+        self.provider.requests[pr.number] = replace(self.provider.requests[pr.number], state="merged", merged=True)
+        self.coord.poll_once(sync=True)
+        self.assertNotIn("feishu_threads", self.coord._get_task("reviews", str(pr.number)))
 
     def test_feishu_failure_does_not_affect_issue_delivery_review_or_hold(self) -> None:
         self._enable_feishu()
