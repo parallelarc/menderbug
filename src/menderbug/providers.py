@@ -33,6 +33,7 @@ class ProviderError(RuntimeError):
 class Actor:
     id: int | str
     login: str
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -291,7 +292,11 @@ class GitHubProvider(BaseProvider):
     def _actor(raw: object) -> Actor:
         if not isinstance(raw, dict):
             return Actor(id=0, login="")
-        return Actor(id=raw.get("id", 0), login=str(raw.get("login") or ""))
+        return Actor(
+            id=raw.get("id", 0),
+            login=str(raw.get("login") or ""),
+            name=str(raw.get("name") or "").strip(),
+        )
 
     def _assignees(self, row: dict) -> tuple[Actor, ...]:
         rows = row.get("assignees") or ([] if not row.get("assignee") else [row["assignee"]])
@@ -501,7 +506,11 @@ class GitLabProvider(BaseProvider):
     def _actor(raw: object) -> Actor:
         if not isinstance(raw, dict):
             return Actor(id=0, login="")
-        return Actor(id=raw.get("id", 0), login=str(raw.get("username") or ""))
+        return Actor(
+            id=raw.get("id", 0),
+            login=str(raw.get("username") or ""),
+            name=str(raw.get("name") or "").strip(),
+        )
 
     def _assignees(self, row: dict) -> tuple[Actor, ...]:
         rows = row.get("assignees") or ([] if not row.get("assignee") else [row["assignee"]])

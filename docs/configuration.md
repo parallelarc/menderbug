@@ -20,6 +20,7 @@ feishu_receive_ids = [            # 可选：为该仓库单独配置 1~N 个飞
   "oc_example_group",
   "ou_example_user",
 ]
+feishu_mentions = { "parallelarc" = "ou_example_user" } # 可选：Git 用户名 -> 飞书 open_id/链接/群内姓名（GitLab 同名自动 @）
 busy_notify_seconds = 120         # 写锁连续占用提醒阈值，整数 >= 0；0 表示首次检测即提醒
 test_command = "./tests/run"      # 在 mb.py context 中展示给 Agent 的推荐测试命令
 network_access = false            # 默认关闭 Codex 工作区沙箱直连外网；平台交互统一走 mb.py
@@ -59,6 +60,7 @@ PYTHONPATH=src python3 -m menderbug secret feishu host < /private/path/host
 - `.env` 中 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与接收目标（`.env` 的 `FEISHU_RECEIVE_ID` 或仓库级 `feishu_receive_ids`）均未配置时不通知，缺少部分字段则报错。完整配置默认对所有仓库生效，无需修改 `features`；兼容其中的 `"feishu"`，显式 `feishu_notify = false` 或 `feishu_receive_ids = []` 优先。
 - **单仓库多目标**：可在 `projects.toml` 对应 `[[projects]]` 下配置 `feishu_receive_ids = [...]`（覆盖 `.env` 中的 `FEISHU_RECEIVE_ID`），或在 `.env` 中用英文逗号分隔多个目标（如 `FEISHU_RECEIVE_ID=oc_a,ou_b`）。每次通知会逐一向所有目标发送，单个群/联系人失败仅记日志，不影响其余可达目标。
 - **支持飞书链接与自动类型识别**：每个目标可直接填写 `oc_...`（群）、`ou_...`（用户）、`on_...`、邮箱、`user_id`，或直接粘贴包含 `openChatId=` / `openId=` / `unionId=` / `userId=` / `email=` 参数的飞书/Lark 链接（如 `https://applink.feishu.cn/client/chat/open?openChatId=oc_xxx`），也支持显式前缀如 `user_id:staff_001`。未设置 `FEISHU_RECEIVE_ID_TYPE` 时依次按链接参数、显式前缀、`ou_`/`oc_`/`on_`、`@` 邮箱、`user_id` 推断。
+- **群聊自动 `@` 责任人**：发往群聊（`chat_id`）时，宿主机自动定位独立 PR/MR 作者（或 Issue 提交人）：优先读取可选表 `feishu_mentions = { "git_login" = "ou_xxx 或飞书姓名" }`，未配置时通过 `im/v1/chats/{chat_id}/members` 缓存群成员列表并按姓名（如 GitLab `author.name`）精确唯一匹配生成 `<at user_id="ou_...">`；重名或未入群时优雅降级为纯文本 `@姓名 (login)`，且对摘要内容做防 `<at>` 注入转义。
 - `FEISHU_HOST` 默认 `open.feishu.cn`，Lark 使用 `open.larksuite.com`。自定义值只填受信任的主机名，不带协议、端口或路径。宿主机通过 HTTPS 直连，并把主机加入 `NO_PROXY`。
 - 以上五个键均可在私有 `.env` 中加 `_<project_id>` 后缀，逐项覆盖全局值。例如 `FEISHU_RECEIVE_ID_67890=oc_a,ou_b` 只改变项目 `67890` 的接收目标。接收人会看到仓库路径、任务链接和脱敏后的摘要，请注意群聊可见范围。
 

@@ -116,6 +116,7 @@ class ProjectConfig:
     feishu_receive_id: str = ""
     feishu_receive_id_type: str = ""
     feishu_targets: tuple[FeishuTarget, ...] = ()
+    feishu_mentions: tuple[tuple[str, str], ...] = ()
     feishu_host: str = "open.feishu.cn"
     feishu_notify: bool = False
     busy_notify_seconds: int = 120
@@ -264,6 +265,67 @@ def _parse_feishu_target(raw: str, default_type: str, idx: int) -> FeishuTarget:
     return FeishuTarget(item, kind)
 
 
+_FEISHU_MENTION_ID_TYPES = frozenset(("open_id", "union_id", "user_id"))
+_FEISHU_MENTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _parse_feishu_mentions(row: dict, idx: int) -> tuple[tuple[str, str], ...]:
+    if "feishu_mentions" not in row:
+        return ()
+    raw_map = row.get("feishu_mentions")
+    if not isinstance(raw_map, dict):
+        raise ConfigError(f"projects[{idx}]: feishu_mentions must be a table mapping Git logins to Feishu users")
+    parsed_items: dict[str, str] = {}
+    for raw_login, raw_target in raw_map.items():
+        if not isinstance(raw_login, str) or not isinstance(raw_target, str):
+            raise ConfigError(f"projects[{idx}]: feishu_mentions keys and values must be strings")
+        login = raw_login.strip()
+        target = raw_target.strip()
+        if not login or not _LOGIN_RE.fullmatch(login) or not target:
+            raise ConfigError(f"projects[{idx}]: invalid entry in feishu_mentions for {raw_login!r}")
+
+        normalized: str
+        if target.lower().startswith(_FEISHU_LINK_SCHEMES):
+            t = _parse_feishu_target(target, "", idx)
+            if t.receive_id_type not in _FEISHU_MENTION_ID_TYPES:
+                raise ConfigError(
+                    f"projects[{idx}]: feishu_mentions[{raw_login!r}] link must point to openId/unionId/userId, not {t.receive_id_type}"
+                )
+            if t.receive_id.casefold() == "all" or not _FEISHU_MENTION_ID_RE.fullmatch(t.receive_id):
+                raise ConfigError(f"projects[{idx}]: invalid Feishu user ID in feishu_mentions[{raw_login!r}]")
+            normalized = f"{t.receive_id_type}:{t.receive_id}"
+        elif ":" in target:
+            prefix, uid = (part.strip() for part in target.split(":", 1))
+            kind = prefix.lower()
+            if kind in _FEISHU_RECEIVE_ID_TYPES:
+                if kind not in _FEISHU_MENTION_ID_TYPES:
+                    raise ConfigError(
+                        f"projects[{idx}]: feishu_mentions[{raw_login!r}] supports open_id/union_id/user_id or display name, not {kind}"
+                    )
+                if not uid or uid.casefold() == "all" or not _FEISHU_MENTION_ID_RE.fullmatch(uid):
+                    raise ConfigError(f"projects[{idx}]: invalid Feishu user ID in feishu_mentions[{raw_login!r}]")
+                normalized = f"{kind}:{uid}"
+            elif kind == "name":
+                if not uid:
+                    raise ConfigError(f"projects[{idx}]: empty name in feishu_mentions[{raw_login!r}]")
+                normalized = f"name:{uid}"
+            else:
+                normalized = f"name:{target}"
+        elif target[:3] in ("ou_", "on_"):
+            if not _FEISHU_MENTION_ID_RE.fullmatch(target):
+                raise ConfigError(f"projects[{idx}]: invalid Feishu user ID in feishu_mentions[{raw_login!r}]")
+            normalized = f"{_FEISHU_PREFIXES[target[:3]]}:{target}"
+        elif target[:3] == "oc_" or target.casefold() == "all":
+            raise ConfigError(
+                f"projects[{idx}]: feishu_mentions[{raw_login!r}] must map to a user ID/link or display name, not {target!r}"
+            )
+        else:
+            normalized = f"name:{target}"
+
+        parsed_items[login.casefold()] = normalized
+    return tuple(parsed_items.items())
+
+
 def _feishu_settings(env: dict[str, str], project_id: int, row: dict, idx: int) -> dict:
     def setting(name: str) -> str:
         key = f"FEISHU_{name}"
@@ -315,6 +377,7 @@ def _feishu_settings(env: dict[str, str], project_id: int, row: dict, idx: int) 
             seen.add(dedup_key)
             targets.append(parsed_target)
 
+    mentions = _parse_feishu_mentions(row, idx)
     first = targets[0] if targets else FeishuTarget("", default_type or "user_id")
     return {
         "feishu_app_id": core["APP_ID"],
@@ -322,6 +385,7 @@ def _feishu_settings(env: dict[str, str], project_id: int, row: dict, idx: int) 
         "feishu_receive_id": first.receive_id,
         "feishu_receive_id_type": first.receive_id_type,
         "feishu_targets": tuple(targets),
+        "feishu_mentions": mentions,
         "feishu_host": host,
         "feishu_notify": enabled and notify and bool(targets),
         "busy_notify_seconds": seconds,

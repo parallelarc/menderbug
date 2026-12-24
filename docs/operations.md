@@ -45,14 +45,15 @@ GitLab MR 处于 `locked` 状态时，守护进程会跳过本轮处理，保留
 
 ## 飞书提醒与排查
 
-启用[飞书应用通知](configuration.md#飞书应用通知)后，只有以下事件会提醒维护者：
+启用[飞书应用通知](configuration.md#飞书应用通知)后，宿主机以语义色交互卡片（`interactive`）发送提醒；发往群聊时自动 `@` 对应 PR/MR 作者或 Issue 提交人，且同一任务的后续提醒会自动挂在首次创建的原话题下回复（`reply_in_thread`，原话题若被删除则自动回退新建话题卡片）。只有以下需要人工介入的事件会提醒：
 
 - `ask-human`：在消息链接指向的 Issue 或 PR/MR 主控串回复裁决意见。
 - `review --approve`：核对短 SHA 和结论后手动合并。
+- 独立 PR/MR `review --request-changes`：人类原生 PR/MR 指派给机器人审查并给出修改意见后，直接通知并 `@` 作者处理（Issue 托管 PR 在未达 `max_rounds` 前由 `Dev Agent` 自动返工，保持静默）。
 - 写锁占用：轮询发现等待达到 `busy_notify_seconds` 时提醒一次。释放对应会话即可自动恢复。发送失败会在仍被占用的后续轮询重试。
 - 任务挂起：达到 `max_rounds` 或 Issue 连续 3 次执行失败后，在主控串回复。独立 PR/MR 对同一提交与最新白名单评论组合失败 3 次后仅提醒一次，新提交或新白名单评论可重新触发审查。
 
-接手、普通交接、未达上限的返工与短暂重试均不通知。发送失败仅在 `logs/menderbug.log` 留下 `Feishu notification failed` 警告，不增加任务错误数或撤回已发布的评论。运行 `--check` 排查应用凭证；若鉴权通过但收不到消息，再核对目标 ID、类型、机器人权限和应用可见范围。
+接手、Issue 托管 PR 未达上限的自动返工与短暂重试均不通知。发送失败仅在 `logs/menderbug.log` 留下 `Feishu notification failed` 警告，不增加任务错误数或撤回已发布的评论。运行 `--check` 排查应用凭证；若鉴权通过但收不到消息，再核对目标 ID、类型、机器人权限和应用可见范围。
 
 ## 本地数据目录结构
 

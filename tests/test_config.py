@@ -189,15 +189,49 @@ features = ["issues"]
             projects.write_text(base + "feishu_receive_ids = []\n")
             self.assertFalse(load().feishu_notify)
 
-            # Invalid feishu_receive_ids or unsupported Feishu link fails fast.
-            for invalid in (
-                'feishu_receive_ids = "oc_not_a_list"\n',
-                'feishu_receive_ids = [""]\n',
-                'feishu_receive_ids = ["https://applink.feishu.cn/T/invite_only"]\n',
+            # Invalid feishu_receive_ids or unsupported Feishu link fails fast with targeted error message.
+            for invalid, pattern in (
+                ('feishu_receive_ids = "oc_not_a_list"\n', "feishu_receive_ids"),
+                ('feishu_receive_ids = [""]\n', "feishu_receive_ids"),
+                ('feishu_receive_ids = ["https://applink.feishu.cn/T/invite_only"]\n', "unsupported Feishu link"),
             ):
                 projects.write_text(base + invalid)
-                with self.assertRaises(ConfigError):
+                with self.assertRaisesRegex(ConfigError, pattern):
                     load()
+
+            # Invalid feishu_mentions (tested WITH valid feishu_receive_ids so feishu_mentions validation runs!).
+            with_target = base + 'feishu_receive_ids = ["oc_group1"]\n'
+            for invalid_mention in (
+                'feishu_mentions = ["not-a-table"]\n',
+                'feishu_mentions = { "alice" = "oc_group_is_not_user" }\n',
+                'feishu_mentions = { "alice" = "all" }\n',
+                'feishu_mentions = { "alice" = "user_id:all" }\n',
+                'feishu_mentions = { "alice" = "chat_id:oc_group1" }\n',
+                'feishu_mentions = { "alice" = "https://applink.feishu.cn/client/chat/open?openChatId=oc_g1" }\n',
+            ):
+                projects.write_text(with_target + invalid_mention)
+                with self.assertRaisesRegex(ConfigError, "feishu_mentions"):
+                    load()
+
+            projects.write_text(
+                base
+                + 'feishu_receive_ids = ["oc_group1"]\n'
+                + '[projects.feishu_mentions]\n'
+                + '"Alice" = "ou_alice123"\n'
+                + '"bob" = "https://applink.feishu.cn/client/chat/open?openId=ou_bob456"\n'
+                + '"charlie" = "查理"\n'
+                + '"dave" = "user_id:staff_789"\n'
+            )
+            mapped_cfg = load()
+            self.assertEqual(
+                dict(mapped_cfg.feishu_mentions),
+                {
+                    "alice": "open_id:ou_alice123",
+                    "bob": "open_id:ou_bob456",
+                    "charlie": "name:查理",
+                    "dave": "user_id:staff_789",
+                },
+            )
 
     def test_redact_secrets_scrubs_known_and_pattern_tokens(self) -> None:
         raw = "Error with customSecretToken98765 and ghp_ABCDEF1234567890abcdef and glpat-xyz12345678"
