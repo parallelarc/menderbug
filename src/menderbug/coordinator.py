@@ -420,7 +420,10 @@ class ProjectCoordinator:
             label = f"{self.config.mr_kind} #{target.number}"
         bucket, key = task_ref if task_ref is not None else default_ref
         sha = commit_sha or (target.head_sha[:12] if isinstance(target, ChangeRequest) and target.head_sha else "")
-        subject = target.title
+        author_trusted = self.provider.is_trusted_login(target.author.login) or (
+            isinstance(target, ChangeRequest) and _is_bot_author(target.author, self.provider.bot_actor())
+        )
+        subject = target.title if author_trusted else ""
         resolved_mentions = self._eligible_mentions(*(mentions if mentions is not None else (target.author,)))
 
         def send() -> None:

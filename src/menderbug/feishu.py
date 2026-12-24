@@ -17,6 +17,7 @@ from menderbug.config import ConfigError, FeishuTarget, ProjectConfig, redact_se
 
 log = logging.getLogger(__name__)
 _INVALID_TOKEN = {99991661, 99991663, 99991668}
+_STALE_THREAD_ROOT_CODES = {230011, 230020, 230027, 232006, 99992354}
 _MEMBER_CACHE_TTL = 900.0
 _MEMBER_REFRESH_COOLDOWN = 60.0
 _MAX_MEMBER_PAGES = 10
@@ -46,9 +47,23 @@ def _safe_reason(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _is_stale_thread_root(exc: Exception) -> bool:
+    """Return True only when Feishu confirms the root message was recalled, deleted, or permanently gone."""
+    if isinstance(exc, FeishuError):
+        return exc.code in _STALE_THREAD_ROOT_CODES
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (404, 410)
+    return False
+
+
 def _neutralize_at_tags(text: str) -> str:
     """Prevent untrusted or agent-authored text from forging Feishu <at> / @all tags."""
     return _AT_TAG_RE.sub(r"＜\1at", text)
+
+
+def _escape_plain_markdown(text: str) -> str:
+    """Neutralize Markdown link/image syntax in plain-text metadata fields like titles."""
+    return text.replace("[", "［").replace("]", "］")
 
 
 def _format_markdown_summary(raw: str, limit: int = 500) -> str:
@@ -141,7 +156,7 @@ class FeishuClient:
         self._lock = threading.Lock()
         self._token = ""
         self._refresh_at = 0.0
-        self._member_cache: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {}
+        self._member_cache: dict[str, tuple[float, tuple[tuple[str, str], ...], bool]] = {}
         self._mentions_map: dict[str, tuple[str, str]] = {
             login.strip().casefold(): _normalize_mention_rule(val)
             for login, val in config.feishu_mentions
@@ -222,19 +237,20 @@ class FeishuClient:
 
     def _chat_members(
         self, chat_id: str, token: str, *, force_refresh: bool = False
-    ) -> tuple[tuple[tuple[str, str], ...], str]:
+    ) -> tuple[tuple[tuple[str, str], ...], bool, str]:
         now = time.monotonic()
         with self._lock:
             cached = self._member_cache.get(chat_id)
         if cached is not None:
-            fetched_at, items = cached
+            fetched_at, items, is_complete = cached
             if not force_refresh and (now - fetched_at) < _MEMBER_CACHE_TTL:
-                return items, token
+                return items, is_complete, token
             if force_refresh and (now - fetched_at) < _MEMBER_REFRESH_COOLDOWN:
-                return items, token
+                return items, is_complete, token
 
         collected: list[tuple[str, str]] = []
         page_token = ""
+        complete = False
         encoded_chat = urllib.parse.quote(chat_id, safe="")
         try:
             for _ in range(_MAX_MEMBER_PAGES):
@@ -261,21 +277,27 @@ class FeishuClient:
                     mname = str(row.get("name") or "").strip()
                     if mid and mname and mid.casefold() != "all" and _SAFE_USER_ID_RE.fullmatch(mid):
                         collected.append((mid, mname))
-                if not data.get("has_more") or not data.get("page_token"):
+                if not data.get("has_more"):
+                    complete = True
                     break
-                page_token = str(data["page_token"]).strip()
+                next_token = str(data.get("page_token") or "").strip()
+                if not next_token:
+                    break
+                page_token = next_token
         except Exception as exc:
             log.debug(
                 "Feishu chat member lookup skipped project=%s reason=%s",
                 self.config.key,
                 _safe_reason(exc),
             )
-            return (cached[1] if cached is not None else ()), token
+            if cached is not None:
+                return cached[1], cached[2], token
+            return (), False, token
 
-        frozen = tuple(collected)
+        frozen = tuple(collected) if complete else ()
         with self._lock:
-            self._member_cache[chat_id] = (time.monotonic(), frozen)
-        return frozen, token
+            self._member_cache[chat_id] = (time.monotonic(), frozen, complete)
+        return frozen, complete, token
 
     @staticmethod
     def _match_member_by_names(
@@ -320,18 +342,17 @@ class FeishuClient:
                     rendered.append(f'<at id="{uid}"></at>')
                     continue
 
-            candidates: list[str] = []
             if mapped is not None and mapped[0] == "name" and mapped[1].strip():
-                candidates.append(mapped[1].strip())
-            if display_name:
-                candidates.append(display_name)
-            candidates.append(login)
+                # Explicit display-name mapping is authoritative; never fall back to Git name/login and risk @-ing someone else.
+                candidates = [mapped[1].strip()]
+            else:
+                candidates = [c for c in (display_name, login) if c]
 
-            members, token = self._chat_members(chat_id, token)
-            matched = self._match_member_by_names(members, candidates)
-            if matched is None and members:
-                refreshed, token = self._chat_members(chat_id, token, force_refresh=True)
-                if refreshed != members:
+            members, complete, token = self._chat_members(chat_id, token)
+            matched = self._match_member_by_names(members, candidates) if complete else None
+            if complete and matched is None and members:
+                refreshed, refreshed_complete, token = self._chat_members(chat_id, token, force_refresh=True)
+                if refreshed_complete and refreshed != members:
                     matched = self._match_member_by_names(refreshed, candidates)
             if matched is not None:
                 mid, _ = matched
@@ -360,7 +381,7 @@ class FeishuClient:
         safe_title = " ".join(_neutralize_at_tags(self.redact(title)).split())
         safe_target = " ".join(_neutralize_at_tags(self.redact(target)).split())
         safe_url = self.redact(url).strip()
-        safe_subject = " ".join(_neutralize_at_tags(self.redact(subject)).split())
+        safe_subject = _escape_plain_markdown(" ".join(_neutralize_at_tags(self.redact(subject)).split()))
         safe_sha = " ".join(_neutralize_at_tags(self.redact(commit_sha)).split())
         repo_short = self.config.path.rsplit("/", 1)[-1]
 
@@ -491,8 +512,16 @@ class FeishuClient:
                             token = self._access_token(rejected=token)
                     continue
                 except Exception as exc:
+                    if not _is_stale_thread_root(exc):
+                        log.warning(
+                            "Feishu notification failed project=%s target_type=%s reason=%s",
+                            self.config.key,
+                            dest.receive_id_type,
+                            _safe_reason(exc),
+                        )
+                        continue
                     log.info(
-                        "Feishu thread reply failed project=%s reason=%s; falling back to new topic card",
+                        "Feishu thread root stale project=%s reason=%s; rebuilding topic card",
                         self.config.key,
                         _safe_reason(exc),
                     )

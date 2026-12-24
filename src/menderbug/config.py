@@ -315,6 +315,10 @@ def _parse_feishu_mentions(row: dict, idx: int) -> tuple[tuple[str, str], ...]:
             if not _FEISHU_MENTION_ID_RE.fullmatch(target):
                 raise ConfigError(f"projects[{idx}]: invalid Feishu user ID in feishu_mentions[{raw_login!r}]")
             normalized = f"{_FEISHU_PREFIXES[target[:3]]}:{target}"
+        elif target[:3] == "oc_" or target.casefold() == "all":
+            raise ConfigError(
+                f"projects[{idx}]: feishu_mentions[{raw_login!r}] must map to a user ID/link or display name, not {target!r}"
+            )
         else:
             normalized = f"name:{target}"
 

@@ -283,3 +283,139 @@ class FeishuTests(unittest.TestCase):
         # Empty URL omits button action element so Feishu Card schema stays valid.
         fallback_card = json.loads(json.loads(reqs[4].data)["content"])
         self.assertFalse(any(el.get("tag") == "action" for el in fallback_card["elements"]))
+
+    def test_explicit_name_does_not_fallback_to_git_name_and_incomplete_roster_degrades_safely(self) -> None:
+        # 1. Explicit display name mapping "alice" -> "乙", while Git display name is "甲" and group only has another "甲".
+        cfg_mapped = ProjectConfig(
+            provider="gitlab", project_id=669, path="team/repo", token="example-pat",
+            bot_login="bot", trusted_users=frozenset({"alice"}), features=frozenset({"review"}),
+            feishu_notify=True, feishu_app_id="app", feishu_app_secret="example-secret",
+            feishu_receive_id="oc_topic", feishu_receive_id_type="chat_id",
+            feishu_mentions=(("alice", "name:乙"),),
+            feishu_host="chat.example.test",
+        )
+        client_mapped = FeishuClient(cfg_mapped)
+        only_jia = _FakeHttpResponse(
+            200,
+            {
+                "code": 0,
+                "data": {
+                    "items": [{"member_id": "ou_other_jia", "name": "甲", "is_agent": False}],
+                    "has_more": False,
+                },
+            },
+        )
+        with patch("urllib.request.urlopen", side_effect=[self.auth, only_jia, self.success]) as http:
+            with patch("menderbug.feishu.time.monotonic", return_value=300.0):
+                self.assertTrue(
+                    client_mapped.send(
+                        "审查需修改", "MR !1", "https://gitlab.test/1", "请修改",
+                        mentions=(FeishuMention(login="alice", name="甲"),),
+                    )
+                )
+        sent_md = _card_markdown(http.call_args_list[-1].args[0].data)
+        self.assertNotIn("ou_other_jia", sent_md)
+        self.assertNotIn("<at ", sent_md)
+        self.assertIn("@甲 (alice)", sent_md)
+
+        # 2. Incomplete pagination (page cap reached with has_more=True) degrades to plain text instead of @-ing page-1 match.
+        client_paginated = FeishuClient(self.config)
+        endless_pages = [
+            _FakeHttpResponse(
+                200,
+                {
+                    "code": 0,
+                    "data": {
+                        "items": ([{"member_id": "ou_page1_zhang", "name": "张三", "is_agent": False}] if i == 0 else []),
+                        "has_more": True,
+                        "page_token": f"next_{i + 1}",
+                    },
+                },
+            )
+            for i in range(10)
+        ]
+        with patch("urllib.request.urlopen", side_effect=[self.auth, *endless_pages, self.success]) as http2:
+            with patch("menderbug.feishu.time.monotonic", return_value=400.0):
+                self.assertTrue(
+                    client_paginated.send(
+                        "审查需修改", "MR !2", "https://gitlab.test/2", "请修改",
+                        mentions=(FeishuMention(login="zhangsan", name="张三"),),
+                    )
+                )
+        sent_md2 = _card_markdown(http2.call_args_list[-1].args[0].data)
+        self.assertNotIn("ou_page1_zhang", sent_md2)
+        self.assertNotIn("<at ", sent_md2)
+        self.assertIn("@张三 (zhangsan)", sent_md2)
+
+    def test_transient_reply_failure_preserves_root_topic_and_continues_other_targets(self) -> None:
+        multi_cfg = ProjectConfig(
+            provider="github", project_id=42, path="owner/repo", token="example-pat",
+            bot_login="owner", trusted_users=frozenset({"owner"}), features=frozenset({"review"}),
+            feishu_notify=True, feishu_app_id="app", feishu_app_secret="example-secret",
+            feishu_receive_id="oc_g1", feishu_receive_id_type="chat_id",
+            feishu_targets=(
+                FeishuTarget("oc_g1", "chat_id"),
+                FeishuTarget("oc_g2", "chat_id"),
+            ),
+            feishu_host="chat.example.test",
+        )
+        client = FeishuClient(multi_cfg)
+        root_g1 = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_g1_root"}})
+        root_g2 = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_g2_root"}})
+        reply_ok = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_reply"}})
+
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[
+                self.auth,
+                root_g1,
+                root_g2,
+                TimeoutError("g1 reply timeout"),
+                reply_ok,
+                TimeoutError("g1 reply timeout again"),
+                TimeoutError("g2 reply timeout"),
+                reply_ok,
+                reply_ok,
+            ],
+        ) as http:
+            ok1, roots1 = client.send_with_threads("审查需修改", "PR #1", "https://example.test/1", "第一轮")
+            self.assertTrue(ok1)
+            self.assertEqual(roots1, {"chat_id:oc_g1": "om_g1_root", "chat_id:oc_g2": "om_g2_root"})
+
+            # g1 times out on /reply, g2 succeeds -> must NOT rebuild new root on g1, must keep om_g1_root!
+            with self.assertLogs("menderbug.feishu", "WARNING"):
+                ok2, roots2 = client.send_with_threads(
+                    "Review 请求人工裁决", "PR #1", "https://example.test/1", "第二轮", thread_roots=roots1
+                )
+            self.assertTrue(ok2)
+            self.assertEqual(roots2, {"chat_id:oc_g1": "om_g1_root", "chat_id:oc_g2": "om_g2_root"})
+
+            # Both g1 and g2 time out -> returns False, AND still preserves both original root IDs!
+            with self.assertLogs("menderbug.feishu", "WARNING"):
+                ok3, roots3 = client.send_with_threads(
+                    "Review 请求人工裁决", "PR #1", "https://example.test/1", "重试轮", thread_roots=roots2
+                )
+            self.assertFalse(ok3)
+            self.assertEqual(roots3, {"chat_id:oc_g1": "om_g1_root", "chat_id:oc_g2": "om_g2_root"})
+
+            # Next notification after recovery still replies in-thread on BOTH original root IDs!
+            ok4, roots4 = client.send_with_threads(
+                "审查通过，待人工合并", "PR #1", "https://example.test/1", "已通过", thread_roots=roots3
+            )
+            self.assertTrue(ok4)
+            self.assertEqual(roots4, {"chat_id:oc_g1": "om_g1_root", "chat_id:oc_g2": "om_g2_root"})
+
+        urls = [call.args[0].full_url for call in http.call_args_list[1:]]
+        self.assertEqual(
+            urls,
+            [
+                "https://chat.example.test/open-apis/im/v1/messages?receive_id_type=chat_id",
+                "https://chat.example.test/open-apis/im/v1/messages?receive_id_type=chat_id",
+                "https://chat.example.test/open-apis/im/v1/messages/om_g1_root/reply",
+                "https://chat.example.test/open-apis/im/v1/messages/om_g2_root/reply",
+                "https://chat.example.test/open-apis/im/v1/messages/om_g1_root/reply",
+                "https://chat.example.test/open-apis/im/v1/messages/om_g2_root/reply",
+                "https://chat.example.test/open-apis/im/v1/messages/om_g1_root/reply",
+                "https://chat.example.test/open-apis/im/v1/messages/om_g2_root/reply",
+            ],
+        )
