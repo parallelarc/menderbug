@@ -284,6 +284,49 @@ class FeishuTests(unittest.TestCase):
         fallback_card = json.loads(json.loads(reqs[4].data)["content"])
         self.assertFalse(any(el.get("tag") == "action" for el in fallback_card["elements"]))
 
+        # Verify HTTP 400 Feishu codes: 230020 (rate limit) & 230027 (permission) keep root without extra create,
+        # while 230019 (topic does not exist) rebuilds and saves new root.
+        def http400(code: int) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(
+                "https://chat.example.test",
+                400,
+                "bad request",
+                {},
+                io.BytesIO(json.dumps({"code": code, "msg": f"err-{code}"}).encode()),
+            )
+
+        for recoverable_code in (230020, 230027):
+            with patch("urllib.request.urlopen", side_effect=[http400(recoverable_code), reply_ok]) as rec_http:
+                with self.assertLogs("menderbug.feishu", "WARNING"):
+                    ok_err, kept_roots = self.client.send_with_threads(
+                        "Review 请求人工裁决", "MR !10", "https://example.test/10", "限流或权限波动",
+                        thread_roots={"chat_id:oc_sample": "om_root_2"},
+                    )
+                self.assertFalse(ok_err)
+                self.assertEqual(kept_roots, {"chat_id:oc_sample": "om_root_2"})
+                self.assertEqual(rec_http.call_count, 1)
+
+                ok_after, after_roots = self.client.send_with_threads(
+                    "审查通过，待人工合并", "MR !10", "https://example.test/10", "恢复后继续回复原话题",
+                    thread_roots=kept_roots,
+                )
+                self.assertTrue(ok_after)
+                self.assertEqual(after_roots, {"chat_id:oc_sample": "om_root_2"})
+                self.assertEqual(rec_http.call_count, 2)
+                self.assertIn("/im/v1/messages/om_root_2/reply", rec_http.call_args.args[0].full_url)
+
+        root_3 = _FakeHttpResponse(200, {"code": 0, "data": {"message_id": "om_root_3"}})
+        with patch("urllib.request.urlopen", side_effect=[http400(230019), root_3]) as topic_http:
+            ok_rebuilt, rebuilt_roots = self.client.send_with_threads(
+                "审查通过，待人工合并", "MR !10", "https://example.test/10", "原话题不存在时重建",
+                thread_roots={"chat_id:oc_sample": "om_root_2"},
+            )
+            self.assertTrue(ok_rebuilt)
+            self.assertEqual(rebuilt_roots, {"chat_id:oc_sample": "om_root_3"})
+            self.assertEqual(topic_http.call_count, 2)
+            self.assertIn("/im/v1/messages/om_root_2/reply", topic_http.call_args_list[0].args[0].full_url)
+            self.assertIn("/im/v1/messages?receive_id_type=chat_id", topic_http.call_args_list[1].args[0].full_url)
+
     def test_explicit_name_does_not_fallback_to_git_name_and_incomplete_roster_degrades_safely(self) -> None:
         # 1. Explicit display name mapping "alice" -> "乙", while Git display name is "甲" and group only has another "甲".
         cfg_mapped = ProjectConfig(
