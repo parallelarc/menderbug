@@ -16,6 +16,10 @@ auto_assign = true                # 自动将机器人创建的 PR/MR 指派给 
 max_rounds = 3                    # 自动 Dev <-> Review 交手轮次硬上限（超限自动挂起等人类）
 poll_seconds = 20                 # 出站轮询间隔（秒），每轮也会重试被占用的会话
 feishu_notify = true              # 飞书凭证齐全时默认开启，设为 false 可单独关闭
+feishu_receive_ids = [            # 可选：为该仓库单独配置 1~N 个飞书接收目标（群/个人 ID、邮箱或带 openChatId/openId 的飞书链接）
+  "oc_example_group",
+  "ou_example_user",
+]
 busy_notify_seconds = 120         # 写锁连续占用提醒阈值，整数 >= 0；0 表示首次检测即提醒
 test_command = "./tests/run"      # 在 mb.py context 中展示给 Agent 的推荐测试命令
 network_access = false            # 默认关闭 Codex 工作区沙箱直连外网；平台交互统一走 mb.py
@@ -52,10 +56,11 @@ PYTHONPATH=src python3 -m menderbug secret feishu receive-id-type < /private/pat
 PYTHONPATH=src python3 -m menderbug secret feishu host < /private/path/host
 ```
 
-- `.env` 中 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_RECEIVE_ID` 三项均未配置时不通知，缺少部分字段则报错。完整配置默认对所有仓库生效，无需修改 `features`；兼容其中的 `"feishu"`，显式 `feishu_notify = false` 优先。
-- `FEISHU_RECEIVE_ID_TYPE` 可指定 `open_id`、`chat_id`、`union_id`、`email` 或 `user_id`。省略时依次按 `ou_`、`oc_`、`on_` 前缀推断前三种；其余含 `@` 的按邮箱处理，否则使用 `user_id`。
+- `.env` 中 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与接收目标（`.env` 的 `FEISHU_RECEIVE_ID` 或仓库级 `feishu_receive_ids`）均未配置时不通知，缺少部分字段则报错。完整配置默认对所有仓库生效，无需修改 `features`；兼容其中的 `"feishu"`，显式 `feishu_notify = false` 或 `feishu_receive_ids = []` 优先。
+- **单仓库多目标**：可在 `projects.toml` 对应 `[[projects]]` 下配置 `feishu_receive_ids = [...]`（覆盖 `.env` 中的 `FEISHU_RECEIVE_ID`），或在 `.env` 中用英文逗号分隔多个目标（如 `FEISHU_RECEIVE_ID=oc_a,ou_b`）。每次通知会逐一向所有目标发送，单个群/联系人失败仅记日志，不影响其余可达目标。
+- **支持飞书链接与自动类型识别**：每个目标可直接填写 `oc_...`（群）、`ou_...`（用户）、`on_...`、邮箱、`user_id`，或直接粘贴包含 `openChatId=` / `openId=` / `unionId=` / `userId=` / `email=` 参数的飞书/Lark 链接（如 `https://applink.feishu.cn/client/chat/open?openChatId=oc_xxx`），也支持显式前缀如 `user_id:staff_001`。未设置 `FEISHU_RECEIVE_ID_TYPE` 时依次按链接参数、显式前缀、`ou_`/`oc_`/`on_`、`@` 邮箱、`user_id` 推断。
 - `FEISHU_HOST` 默认 `open.feishu.cn`，Lark 使用 `open.larksuite.com`。自定义值只填受信任的主机名，不带协议、端口或路径。宿主机通过 HTTPS 直连，并把主机加入 `NO_PROXY`。
-- 以上五个键均可在私有 `.env` 中加 `_<project_id>` 后缀，逐项覆盖全局值。例如 `FEISHU_RECEIVE_ID_67890=oc_example` 只改变项目 `67890` 的接收人。接收人会看到仓库路径、任务链接和脱敏后的摘要，请注意群聊可见范围。
+- 以上五个键均可在私有 `.env` 中加 `_<project_id>` 后缀，逐项覆盖全局值。例如 `FEISHU_RECEIVE_ID_67890=oc_a,ou_b` 只改变项目 `67890` 的接收目标。接收人会看到仓库路径、任务链接和脱敏后的摘要，请注意群聊可见范围。
 
 导入后运行 `PYTHONPATH=src python3 -m menderbug --check` 并重启服务。预检只换取 `tenant_access_token`，不会发测试消息，也不能确认接收人权限。
 

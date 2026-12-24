@@ -13,6 +13,7 @@ features = ["review", "issues"]   # Combine any of: "review", "issues"
 # auto_assign = true              # Auto-assign bot-created PRs to bot_login
 # max_rounds = 3                  # Hard circuit breaker for automatic Dev <-> Review rounds
 # feishu_notify = true            # Enabled with complete app credentials; false opts out
+# feishu_receive_ids = ["oc_example_group", "ou_example_user"] # Optional per-repo list of IDs or Feishu links
 # busy_notify_seconds = 120       # One alert per continuous write lock; 0 alerts immediately
 # poll_seconds = 20               # Poll interval in seconds, including retries for busy threads (uses ETag 304 caching)
 # test_command = "./tests/run"    # Canonical test command shown in `mb.py context`

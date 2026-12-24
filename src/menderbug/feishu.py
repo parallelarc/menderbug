@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 
-from menderbug.config import ConfigError, ProjectConfig, redact_secrets
+from menderbug.config import ConfigError, FeishuTarget, ProjectConfig, redact_secrets
 
 log = logging.getLogger(__name__)
 _INVALID_TOKEN = {99991661, 99991663, 99991668}
@@ -89,26 +89,49 @@ class FeishuClient:
         except Exception as exc:
             raise ConfigError(f"{self.config.key}: Feishu tenant_access_token check failed ({_safe_reason(exc)})") from None
 
+    def _targets(self) -> tuple[FeishuTarget, ...]:
+        if self.config.feishu_targets:
+            return self.config.feishu_targets
+        if self.config.feishu_receive_id:
+            return (FeishuTarget(self.config.feishu_receive_id, self.config.feishu_receive_id_type),)
+        return ()
+
     def send(self, title: str, target: str, url: str, summary: str) -> bool:
+        targets = self._targets()
+        if not targets:
+            return False
         try:
             token = self._access_token()
-            path = f"im/v1/messages?receive_id_type={self.config.feishu_receive_id_type}"
-            detail = " ".join(self.redact(summary).split())
-            if len(detail) > 500:
-                detail = detail[:499] + "…"
-            text = f"【{title}】\n{self.config.path} · {target}\n{url}\n{detail}"
-            for attempt in range(2):
-                try:
-                    self._post(path, {
-                        "receive_id": self.config.feishu_receive_id,
-                        "msg_type": "text",
-                        "content": json.dumps({"text": self.redact(text)}, ensure_ascii=False),
-                    }, token)
-                    return True
-                except FeishuError as exc:
-                    if attempt or exc.code not in _INVALID_TOKEN:
-                        raise
-                    token = self._access_token(rejected=token)
         except Exception as exc:
             log.warning("Feishu notification failed project=%s reason=%s", self.config.key, _safe_reason(exc))
-        return False
+            return False
+
+        detail = " ".join(self.redact(summary).split())
+        if len(detail) > 500:
+            detail = detail[:499] + "…"
+        text = f"【{title}】\n{self.config.path} · {target}\n{url}\n{detail}"
+        delivered = 0
+        for dest in targets:
+            path = f"im/v1/messages?receive_id_type={dest.receive_id_type}"
+            try:
+                for attempt in range(2):
+                    try:
+                        self._post(path, {
+                            "receive_id": dest.receive_id,
+                            "msg_type": "text",
+                            "content": json.dumps({"text": self.redact(text)}, ensure_ascii=False),
+                        }, token)
+                        delivered += 1
+                        break
+                    except FeishuError as exc:
+                        if attempt or exc.code not in _INVALID_TOKEN:
+                            raise
+                        token = self._access_token(rejected=token)
+            except Exception as exc:
+                log.warning(
+                    "Feishu notification failed project=%s target_type=%s reason=%s",
+                    self.config.key,
+                    dest.receive_id_type,
+                    _safe_reason(exc),
+                )
+        return delivered > 0
