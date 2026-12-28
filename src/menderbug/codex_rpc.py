@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import logging
 import os
-from pathlib import Path
 import queue
 import shutil
 import subprocess
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
 
 from menderbug import __version__
+
+try:
+    from websockets.exceptions import WebSocketException
+    from websockets.sync.client import unix_connect
+except ImportError:
+    unix_connect = None
+    _IO_ERRORS = (OSError, ValueError)
+else:
+    _IO_ERRORS = (OSError, ValueError, WebSocketException)
 
 log = logging.getLogger("menderbug.codex")
 
@@ -146,7 +155,7 @@ def normalize_host_proxy(proxy: str) -> str:
 
 
 class CodexAppClient:
-    """Thread-safe JSON-RPC 2.0 client talking to `codex app-server` over newline-delimited JSON."""
+    """Thread-safe JSON-RPC 2.0 client talking to `codex app-server` over Unix WebSocket or stdio."""
 
     def __init__(
         self,
@@ -163,6 +172,8 @@ class CodexAppClient:
         self._https_proxy = normalize_host_proxy(https_proxy)
         self._denied_paths = tuple(denied_paths)
         self._proc: subprocess.Popen[str] | None = None
+        self._ws = None
+        self._reader: threading.Thread | None = None
         self._conn_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -171,56 +182,83 @@ class CodexAppClient:
         self._turn_events: dict[str, queue.Queue[dict]] = {}
         self._server_info: dict = {}
 
-    def _select_command(self) -> list[str]:
-        if self._explicit_command is not None:
-            return list(self._explicit_command)
-        binary = shutil.which(self.codex_bin)
-        if not binary:
-            raise CodexRpcError(f"Codex CLI binary {self.codex_bin!r} not found on PATH")
-        control_sock = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
-        if self._prefer_daemon_proxy and control_sock.exists():
-            return [binary, "app-server", "proxy"]
-        return [binary, "app-server", "--stdio"]
-
     def _ensure_connected(self) -> None:
         with self._conn_lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self._reader is not None and self._reader.is_alive():
                 return
             self._close_locked()
-            cmd = self._select_command()
-            sub_env = sanitize_subprocess_env(dict(os.environ))
-            if self._https_proxy:
-                sub_env.setdefault("HTTPS_PROXY", self._https_proxy)
-                sub_env.setdefault("HTTP_PROXY", self._https_proxy)
+            cmd = self._explicit_command
+            if cmd is None:
+                control_sock = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+                if self._prefer_daemon_proxy and control_sock.exists() and self._connect_shared(control_sock):
+                    return
+                binary = shutil.which(self.codex_bin)
+                if not binary:
+                    raise CodexRpcError(f"Codex CLI binary {self.codex_bin!r} not found on PATH")
+                cmd = [binary, "app-server", "--stdio"]
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=sub_env,
-                    text=True,
-                    bufsize=1,
-                )
-            except OSError as exc:
-                raise CodexRpcError(f"Failed to start {' '.join(cmd)}: {exc}") from None
-            self._proc = proc
-            threading.Thread(
-                target=self._reader_loop, args=(proc,), name="codex-rpc-reader", daemon=True
-            ).start()
-            threading.Thread(
-                target=self._stderr_loop, args=(proc,), name="codex-rpc-stderr", daemon=True
-            ).start()
-            info = self._call_unlocked(
-                "initialize",
-                {
-                    "clientInfo": {"name": "menderbug", "version": __version__},
-                    "capabilities": {"experimentalApi": True},
-                },
-                timeout=15.0,
+                self._connect_stdio(cmd)
+            except CodexRpcError:
+                self._close_locked()
+                raise
+
+    def _connect_shared(self, control_sock: Path) -> bool:
+        if unix_connect is None:
+            log.warning("Codex shared socket requires websockets.sync, using --stdio")
+            return False
+        # app-server proxy forwards bytes verbatim. The daemon expects a WebSocket upgrade and framed JSON.
+        try:
+            self._ws = unix_connect(
+                str(control_sock), "ws://localhost/", open_timeout=5, close_timeout=2, max_size=32 * 1024 * 1024
             )
-            self._server_info = info if isinstance(info, dict) else {}
-            self._notify_unlocked("initialized", {})
+            self._initialize(self._ws)
+        except (*_IO_ERRORS, CodexRpcError) as exc:
+            self._close_locked()
+            log.warning("Codex shared handshake failed (%s), retrying with --stdio", exc)
+            return False
+        log.info("Codex transport=unix-websocket")
+        return True
+
+    def _connect_stdio(self, cmd: list[str]) -> None:
+        sub_env = sanitize_subprocess_env(dict(os.environ))
+        if self._https_proxy:
+            sub_env.setdefault("HTTPS_PROXY", self._https_proxy)
+            sub_env.setdefault("HTTP_PROXY", self._https_proxy)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=sub_env,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise CodexRpcError(f"Failed to start {' '.join(cmd)}: {exc}") from None
+        self._proc = proc
+        threading.Thread(
+            target=self._stderr_loop, args=(proc,), name="codex-rpc-stderr", daemon=True
+        ).start()
+        assert proc.stdout is not None
+        self._initialize(proc.stdout)
+        log.info("Codex transport=stdio")
+
+    def _initialize(self, messages: Iterable[str | bytes]) -> None:
+        self._reader = threading.Thread(
+            target=self._reader_loop, args=(messages,), name="codex-rpc-reader", daemon=True
+        )
+        self._reader.start()
+        info = self._call_unlocked(
+            "initialize",
+            {
+                "clientInfo": {"name": "menderbug", "version": __version__},
+                "capabilities": {"experimentalApi": True},
+            },
+            timeout=15.0,
+        )
+        self._server_info = info if isinstance(info, dict) else {}
+        self._notify_unlocked("initialized", {})
 
     def _stderr_loop(self, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
@@ -233,10 +271,11 @@ class CodexAppClient:
         except (OSError, ValueError):
             return
 
-    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
-        assert proc.stdout is not None
+    def _reader_loop(self, messages: Iterable[str | bytes]) -> None:
         try:
-            for raw_line in proc.stdout:
+            for raw_line in messages:
+                if self._reader is not threading.current_thread():
+                    break
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -256,14 +295,19 @@ class CodexAppClient:
                     self._handle_server_request(msg)
                 elif "method" in msg:
                     self._handle_notification(msg)
-        except (OSError, ValueError):
-            pass
+        except (*_IO_ERRORS, CodexRpcError) as exc:
+            log.debug("Codex reader stopped: %s", exc)
         finally:
             with self._state_lock:
-                for waiter in self._pending.values():
-                    waiter.put({"error": {"message": "codex app-server connection closed"}})
-                for turn_q in self._turn_events.values():
-                    turn_q.put({"_closed": True})
+                # A late EOF must not cancel a new handshake.
+                if self._reader is threading.current_thread():
+                    for waiter in self._pending.values():
+                        try:
+                            waiter.put_nowait({"error": {"message": "codex app-server connection closed"}})
+                        except queue.Full:
+                            pass
+                    for turn_q in self._turn_events.values():
+                        turn_q.put({"_closed": True})
 
     def _handle_server_request(self, msg: dict) -> None:
         """Auto-decline unexpected interactive approval prompts so headless turns never deadlock."""
@@ -292,13 +336,17 @@ class CodexAppClient:
 
     def _send_raw(self, payload: dict) -> None:
         with self._write_lock:
-            proc = self._proc
-            if proc is None or proc.stdin is None or proc.poll() is not None:
-                raise CodexRpcError("codex app-server is not connected")
+            proc, ws = self._proc, self._ws
+            data = json.dumps(payload, ensure_ascii=False)
             try:
-                proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-            except OSError as exc:
+                if ws is not None:
+                    ws.send(data)
+                elif proc is not None and proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write(data + "\n")
+                    proc.stdin.flush()
+                else:
+                    raise CodexRpcError("codex app-server is not connected")
+            except _IO_ERRORS as exc:
                 raise CodexRpcError(f"Failed writing to codex app-server: {exc}") from None
 
     def _notify_unlocked(self, method: str, params: dict) -> None:
@@ -519,15 +567,12 @@ class CodexAppClient:
             log.debug("Archiving thread %s skipped: %s", thread_id, exc)
 
     def _close_locked(self) -> None:
-        proc = self._proc
-        self._proc = None
+        ws, self._ws = self._ws, None
+        proc, self._proc = self._proc, None
+        if ws is not None:
+            ws.close()
         if proc is not None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            # Closing stdout first can wait forever for a blocked reader's lock.
             try:
                 proc.terminate()
                 proc.wait(timeout=3)
@@ -537,6 +582,16 @@ class CodexAppClient:
                     proc.wait(timeout=1)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+            self._reader = None
 
     def close(self) -> None:
         with self._conn_lock:

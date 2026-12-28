@@ -4,10 +4,12 @@
 
 ## 1. 检查本机环境
 
-Menderbug 采用零第三方依赖的宿主机原生架构，只需：
+独立运行 Menderbug 需要以下环境：
 - **Python 3.11+**（支持 `.venv/bin/python`、系统 `python3.11+` 或 `uv`）
 - **Git**
 - **Codex CLI**（已登录 `~/.codex/auth.json`，与桌面端 `Codex.app` 共享本机 `app-server`）
+
+如需复用已运行的共享 Codex 服务，在守护进程所用的 Python 环境中安装可选包 `websockets`（提供 `websockets.sync.client.unix_connect`）。例如，已有项目虚拟环境时可运行 `uv pip install --python .venv/bin/python websockets`。连接方式和验收日志见[启动与预检](docs/operations.md#启动与预检)。
 
 ```sh
 umask 077

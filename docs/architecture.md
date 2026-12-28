@@ -1,6 +1,6 @@
 # 源码导览与架构说明
 
-Menderbug 采用 **「极薄协调外壳（Thin Harness）+ 宿主机原生持久 Codex 会话（Fat Agent）」** 架构，总代码量约 1,800 行，无任何第三方 Python 依赖。
+Menderbug 采用 **「极薄协调外壳（Thin Harness）+ 宿主机原生持久 Codex 会话（Fat Agent）」** 架构，独立运行仅需 Python 标准库，复用共享服务时使用可选的 `websockets` 包。
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,7 @@ flowchart LR
 | `src/menderbug/feishu.py` | 宿主机飞书客户端：线程安全缓存并提前刷新租户令牌，令牌失效时重试一次。协调器为每个项目串行异步发送，Codex 子进程不继承 `FEISHU_*`。 |
 | `src/menderbug/providers.py` | GitHub 与 GitLab 统一 REST 接口适配，支持 `ETag` `304` 缓存、分页及可选的 GitHub HMAC Webhook 即时唤醒。 |
 | `src/menderbug/worktrees.py` | 维护无磁盘令牌的本地裸仓库缓存（`state/repos/`），为每个 `Dev` 与 `Review` 会话分配物理隔离的本地克隆工作区（`state/worktrees/`）。 |
-| `src/menderbug/codex_rpc.py` | 连接本机 `codex app-server`（优先复用 `proxy` 控制套接字，自动回退 `--stdio`），管理持久线程的 `thread/start`、`thread/name/set`、`thread/resume`、`turn/start`、`turn/interrupt`、`thread/unsubscribe` 与 `thread/archive`。 |
+| `src/menderbug/codex_rpc.py` | 连接本机 `codex app-server`（优先通过 Unix WebSocket 连接共享服务，自动回退 `--stdio`），管理持久线程的 `thread/start`、`thread/name/set`、`thread/resume`、`turn/start`、`turn/interrupt`、`thread/unsubscribe` 与 `thread/archive`。 |
 | `src/menderbug/mb.py` | 免安装纯标准库脚本（兼容 Python 3.9+），供 Agent 在沙箱工作区内通过 `.git/menderbug-mailbox` 指向的专属 `state/mailboxes/` 原子文件信箱调用 `context`、`deliver`、`review` 和 `ask-human`。 |
 | `src/menderbug/coordinator.py` | 核心单飞调度与状态机：按 `trusted_users` 提取唯一主控串、执行 `Single-Flight + Dirty` 事件合并、兑现 `Dev` 拒修挂起权（`ask-human`）以及 `max_rounds` 硬上限熔断。 |
 | `src/menderbug/__main__.py` | 命令行入口：常驻服务、只读预检 `--check` 与标准输入导密 `secret`。 |

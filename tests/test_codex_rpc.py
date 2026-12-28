@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from menderbug.codex_rpc import (
     PROFILE_ID,
@@ -115,6 +116,55 @@ MOCK_SERVER_CODE = textwrap.dedent(
 
 
 class CodexRpcTests(unittest.TestCase):
+    def test_shared_socket_uses_websocket_frames_and_reuses_connection(self) -> None:
+        incoming = queue.Queue()
+        ws = MagicMock()
+        ws.__iter__.return_value = iter(incoming.get, None)
+        ws.close.side_effect = lambda: incoming.put(None)
+
+        def respond(frame):
+            request = json.loads(frame)
+            if "id" in request:
+                incoming.put(json.dumps({"id": request["id"], "result": {"method": request["method"]}}))
+
+        ws.send.side_effect = respond
+        with patch("menderbug.codex_rpc.unix_connect", return_value=ws) as connect, patch.object(
+            Path, "exists", return_value=True
+        ):
+            client = CodexAppClient(codex_bin="unused")
+            try:
+                self.assertEqual(client.preflight(), {"method": "initialize"})
+                self.assertEqual(client.call("thread/loaded/list", {}), {"method": "thread/loaded/list"})
+                connect.assert_called_once()
+                self.assertEqual(connect.call_args.args[1], "ws://localhost/")
+                frames = [call.args[0] for call in ws.send.call_args_list]
+                self.assertEqual(
+                    [json.loads(f)["method"] for f in frames], ["initialize", "initialized", "thread/loaded/list"]
+                )
+                self.assertTrue(all(not f.endswith("\n") for f in frames))
+            finally:
+                client.close()
+            ws.close.assert_called_once()
+
+    def test_failed_shared_initialize_closes_socket_and_falls_back_once(self) -> None:
+        ws = MagicMock()
+        incoming = queue.Queue()
+        ws.__iter__.return_value = iter(incoming.get, None)
+        ws.send.side_effect = lambda frame: incoming.put(
+            json.dumps({"id": json.loads(frame)["id"], "error": {"message": "rejected"}})
+        )
+        ws.close.side_effect = lambda: incoming.put(None)
+        client = CodexAppClient(codex_bin=sys.executable)
+        with patch("menderbug.codex_rpc.unix_connect", return_value=ws), patch.object(
+            Path, "exists", return_value=True
+        ), patch.object(client, "_connect_stdio", side_effect=CodexRpcError("stdio failed")) as stdio:
+            with self.assertRaisesRegex(CodexRpcError, "stdio failed"):
+                client.preflight()
+            ws.close.assert_called_once()
+            stdio.assert_called_once_with([sys.executable, "app-server", "--stdio"])
+            self.assertIsNone(client._reader)
+            self.assertIsNone(client._ws)
+
     def test_resume_only_replaces_missing_threads(self) -> None:
         client = CodexAppClient()
 
