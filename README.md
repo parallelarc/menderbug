@@ -27,7 +27,7 @@
 
 ## Design
 
-Menderbug replaces brittle container-in-container JSON harnesses with a **thin deterministic coordinator + full native Codex threads** (~1,800 lines of zero-dependency Python):
+Menderbug replaces brittle container-in-container JSON harnesses with a **thin deterministic coordinator + full native Codex threads** (no required third-party Python packages):
 
 1. **Live `Codex.app` Visibility**: Every `Dev Agent` and `Review Agent` is a persistent native thread on your local `codex app-server`—preserving all your local Skills, `AGENTS.md` conventions, and subagent capabilities. Watch searches, tests, and diffs in `Codex.app`. Menderbug releases the writer lock after each turn so you can continue in the desktop app. While the app holds the lock, Menderbug retries the same thread on each poll and preserves its history. Threads auto-archive on merge or closure.
 2. **Whitelisted Control Thread (Physical Prompt-Injection Defense)**: Stranger comments never enter model context. Agents run in `workspace-write` sandboxes without platform tokens in `.git/config` or env, reading purified context from `trusted_users` and submitting actions exclusively through the zero-install stdlib script `mb.py`.
@@ -60,6 +60,8 @@ PYTHONPATH=src python3 -m menderbug secret token github 67890 < /private/path/gi
 PYTHONPATH=src python3 -m menderbug --check
 PYTHONPATH=src python3 -m menderbug
 ```
+
+With the optional `websockets` package, Menderbug connects to the shared Codex daemon over a Unix WebSocket. If the package or daemon is unavailable, Menderbug starts `codex app-server --stdio`. See [operations](docs/operations.md#启动与预检).
 
 Run offline regression tests anytime with `./tests/run`.
 

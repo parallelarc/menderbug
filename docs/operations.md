@@ -12,6 +12,12 @@
   ```
   服务在 `state/listener.lock` 上持有排他文件锁，防止同一状态目录重复启动两个守护进程。
 
+预检和常驻服务使用同一套连接逻辑。存在 `~/.codex/app-server-control/app-server-control.sock` 并且当前 Python 环境提供 `websockets.sync.client.unix_connect` 时，Menderbug 先在 Unix 套接字上完成 WebSocket 握手，再按帧收发 JSON-RPC。直接把换行分隔的 JSON 交给 `codex app-server proxy` 会导致服务端拒绝 WebSocket 握手。
+
+如果缺少套接字或可选包、WebSocket 建连失败，或 Codex 初始化失败（超时 15 秒），Menderbug 会启动独立的 `codex app-server --stdio`。独立连接也失败时启动报错退出。只在建连时切换，不重放已发出的任务。
+
+常驻服务日志中的 `Codex transport=unix-websocket` 表示已接入共享服务，`Codex transport=stdio` 表示使用独立进程。看到 `CODEX_CONNECTED` 和各仓库的 `READY` 后即可确认监听已启动。独立进程的会话可能无法在桌面端实时显示。
+
 ## 在桌面端 `Codex.app` 中实时监听
 
 Menderbug 通过本机 `codex app-server` 创建持久化的原生 Codex 线程，并自动设置直观标题：

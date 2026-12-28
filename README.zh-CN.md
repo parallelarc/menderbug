@@ -27,7 +27,7 @@
 
 ## 核心设计
 
-Menderbug 摒弃了笨重的容器嵌套与死板的大 JSON 输入输出脚手架，采用 **「极薄确定性护栏 + 原生持久 Codex 会话」** 架构（零第三方 Python 依赖）：
+Menderbug 摒弃了笨重的容器嵌套与死板的大 JSON 输入输出脚手架，采用 **「极薄确定性护栏 + 原生持久 Codex 会话」** 架构（无必装的第三方 Python 依赖）：
 
 1. **`Codex.app` 实时可见的持久会话**：每个任务的 `Dev Agent` 与 `Review Agent` 都是通过本机 `codex app-server` 创建的真实持久线程（完整保留你本机配置的 Skills、`AGENTS.md` 与并行子 Agent 能力），打开 `Codex.app` 即可实时观看推理、检索与测试过程。每回合结束后，守护进程会释放写锁，方便你在桌面端继续对话。桌面端占用写锁时，守护进程会在每次轮询时重试原会话，保留历史记录。任务合并或关闭后自动归档。
 2. **唯一白名单主控串（物理防提示词注入）**：外部路人的评论永远无法进入模型上下文。所有需求与讨论由协调器按 `trusted_users` 白名单过滤提取，Agent 在无令牌工作区内统一通过免安装纯标准库脚本 `mb.py` 获取上下文并提交动作。
@@ -60,6 +60,8 @@ PYTHONPATH=src python3 -m menderbug secret token github 67890 < /private/path/gi
 PYTHONPATH=src python3 -m menderbug --check
 PYTHONPATH=src python3 -m menderbug
 ```
+
+安装可选的 `websockets` 包后，Menderbug 通过 Unix WebSocket 连接共享 Codex 服务。缺少该包或共享服务不可用时，自动启动本机 `codex app-server --stdio`，详见[启动与预检](docs/operations.md#启动与预检)。
 
 ## 可选：飞书 / Lark 应用通知
 
